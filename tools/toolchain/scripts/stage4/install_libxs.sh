@@ -6,8 +6,8 @@
 [ "${BASH_SOURCE[0]}" ] && SCRIPT_NAME="${BASH_SOURCE[0]}" || SCRIPT_NAME=$0
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_NAME")/.." && pwd -P)"
 
-libxs_ver="cc9188a"
-libxs_sha256="df7ce1ea8087663cff31e0ac9d018b8406d4489bd86f2923bf27147de62f33e5"
+libxs_ver="6b91d68"
+libxs_sha256="a066e66ff816d68d635425c8e1e1e8b95c4e41fafaea7670236855d24469dcd7"
 source "${SCRIPT_DIR}"/common_vars.sh
 source "${SCRIPT_DIR}"/tool_kit.sh
 source "${SCRIPT_DIR}"/signal_trap.sh
