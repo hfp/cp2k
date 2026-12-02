@@ -57,17 +57,18 @@ MODULE cp_control_utils
         do_se_is_slater, do_se_lr_ewald, do_se_lr_ewald_gks, do_se_lr_ewald_r3, do_se_lr_none, &
         gapw_1c_large, gapw_1c_medium, gapw_1c_orb, gapw_1c_small, gapw_1c_very_large, &
         gaussian_env, gfn1xtb, gfn_tblite, kg_tnadd_embed, kg_tnadd_embed_ri, no_admm_type, &
-        numerical, ramp_env, real_time_propagation, rtp_method_bse, rtp_method_bse_linearized, &
-        sccs_andreussi, sccs_derivative_cd3, sccs_derivative_cd5, sccs_derivative_cd7, &
-        sccs_derivative_fft, sccs_fattebert_gygi, sccs_saa_andreussi, sic_ad, sic_eo, &
-        sic_list_all, sic_list_unpaired, sic_mauri_spz, sic_mauri_us, sic_none, slater, &
+        numerical, ramp_env, real_time_propagation, rtp_bse_screening_alpha, rtp_method_bse, &
+        rtp_method_bse_linearized, sccs_andreussi, sccs_derivative_cd3, sccs_derivative_cd5, &
+        sccs_derivative_cd7, sccs_derivative_fft, sccs_fattebert_gygi, sccs_saa_andreussi, sic_ad, &
+        sic_eo, sic_list_all, sic_list_unpaired, sic_mauri_spz, sic_mauri_us, sic_none, slater, &
         tblite_cli_born_kernel_auto, tblite_cli_solution_state_gsolv, tblite_cli_solvation_alpb, &
         tblite_cli_solvation_cpcm, tblite_cli_solvation_gb, tblite_cli_solvation_gbe, &
         tblite_cli_solvation_gbsa, tblite_guess_ceh, tblite_mixer_memory_inherit, &
         tblite_scc_mixer_auto, tblite_scc_mixer_cp2k, tblite_scc_mixer_none, &
         tblite_scc_mixer_tblite, tblite_solver_gvd, tblite_solver_gvr, tddfpt_dipole_length, &
         tddfpt_kernel_stda, use_mom_ref_user, xtb_vdw_type_d3, xtb_vdw_type_d4, xtb_vdw_type_none
-   USE input_cp2k_check,                ONLY: xc_functionals_expand
+   USE input_cp2k_check,                ONLY: rtbse_kernel_defaults,&
+                                              xc_functionals_expand
    USE input_cp2k_dft,                  ONLY: create_dft_section
    USE input_enumeration_types,         ONLY: enum_i2c,&
                                               enumeration_type
@@ -97,7 +98,7 @@ MODULE cp_control_utils
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'cp_control_utils'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'cp_control_utils'
 
    PUBLIC :: read_dft_control, &
              read_rixs_control, &
@@ -121,7 +122,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: dft_section
       TYPE(cell_type), OPTIONAL, POINTER                 :: cell
 
-      CHARACTER(len=default_path_length)                 :: basis_set_file_name, gauxc_model_name, &
+      CHARACTER(LEN=default_path_length)                 :: basis_set_file_name, gauxc_model_name, &
                                                             intensities_file_name, &
                                                             potential_file_name
       CHARACTER(LEN=default_string_length)               :: line
@@ -963,7 +964,7 @@ CONTAINS
       TYPE(qs_control_type), INTENT(INOUT)               :: qs_control
       TYPE(section_vals_type), POINTER                   :: dft_section
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'read_mgrid_section'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'read_mgrid_section'
 
       INTEGER                                            :: handle, igrid_level, interp_kind, &
                                                             ngrid_level
@@ -1059,7 +1060,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: qs_section
       TYPE(cell_type), OPTIONAL, POINTER                 :: cell
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'read_qs_section'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'read_qs_section'
 
       CHARACTER(LEN=2)                                   :: element_symbol
       CHARACTER(LEN=default_string_length)               :: cval
@@ -2491,12 +2492,12 @@ CONTAINS
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(section_vals_type), POINTER                   :: dft_section
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'write_dft_control'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'write_dft_control'
 
       CHARACTER(LEN=20)                                  :: tmpStr
       INTEGER                                            :: handle, i, i_rep, max_mtlr_iter, n_rep, &
                                                             output_unit
-      REAL(kind=dp)                                      :: density_cut, density_smooth_cut_range, &
+      REAL(KIND=dp)                                      :: density_cut, density_smooth_cut_range, &
                                                             eps_u_j_loop, gradient_cut, tau_cut
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(enumeration_type), POINTER                    :: enum
@@ -2893,7 +2894,7 @@ CONTAINS
       TYPE(xtb_control_type), POINTER                    :: xtb_control
       TYPE(section_vals_type), POINTER                   :: dft_section
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'write_xtb_control'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'write_xtb_control'
 
       CHARACTER(LEN=16)                                  :: scc_mixer_name, solver_name
       INTEGER                                            :: handle, output_unit
@@ -3017,9 +3018,9 @@ CONTAINS
       TYPE(qs_control_type), INTENT(IN)                  :: qs_control
       TYPE(section_vals_type), POINTER                   :: dft_section
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'write_qs_control'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'write_qs_control'
 
-      CHARACTER(len=20)                                  :: method, quadrature
+      CHARACTER(LEN=20)                                  :: method, quadrature
       INTEGER                                            :: handle, i, igrid_level, ngrid_level, &
                                                             output_unit
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -3382,7 +3383,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: efield_section
       TYPE(cell_type), OPTIONAL, POINTER                 :: cell
 
-      CHARACTER(len=default_path_length)                 :: file_name
+      CHARACTER(LEN=default_path_length)                 :: file_name
       INTEGER                                            :: i, io, j, n, unit_nr
       LOGICAL                                            :: amplitude_explicit, intensity_explicit
       REAL(KIND=dp), DIMENSION(:), POINTER               :: tmp_vals
@@ -3492,7 +3493,8 @@ CONTAINS
       TYPE(dft_control_type), INTENT(INOUT)              :: dft_control
       TYPE(section_vals_type), POINTER                   :: rtp_section
 
-      INTEGER                                            :: i, j, n_elems
+      INTEGER                                            :: default_energies, default_screening, i, &
+                                                            j, n_elems
       INTEGER, DIMENSION(:), POINTER                     :: tmp
       LOGICAL                                            :: is_present, linearize_bse_propagation, &
                                                             local_moment_possible
@@ -3523,6 +3525,47 @@ CONTAINS
                           "'&RTBSE' or '&RTBSE RTBSE', not '&RTBSE TDDFT'.")
          END IF
          dft_control%rtp_control%rtp_method = rtp_method_bse_linearized
+      END IF
+
+      ! &KERNEL: ENERGIES and SCREENING not set explicitly follow the header
+      CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%_SECTION_PARAMETERS_", &
+                                i_val=dft_control%rtp_control%rtbse_kernel_header)
+      CALL rtbse_kernel_defaults(dft_control%rtp_control%rtbse_kernel_header, default_energies, default_screening)
+      CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%ENERGIES", explicit=is_present)
+      IF (is_present) THEN
+         CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%ENERGIES", &
+                                   i_val=dft_control%rtp_control%rtbse_energies)
+      ELSE
+         dft_control%rtp_control%rtbse_energies = default_energies
+      END IF
+      CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%SCREENING", explicit=is_present)
+      IF (is_present) THEN
+         CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%SCREENING", &
+                                   i_val=dft_control%rtp_control%rtbse_screening)
+      ELSE
+         dft_control%rtp_control%rtbse_screening = default_screening
+      END IF
+      IF (dft_control%rtp_control%rtbse_screening == rtp_bse_screening_alpha) THEN
+         CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%ALPHA", &
+                                   r_val=dft_control%rtp_control%rtbse_alpha)
+      END IF
+      ! warned here, not in check_cp2k_input, which runs twice per run and would print each twice
+      IF (dft_control%rtp_control%rtp_method == rtp_method_bse_linearized) THEN
+         CALL section_vals_val_get(rtp_section, "RTBSE%KERNEL%ALPHA", explicit=is_present)
+         IF (is_present .AND. dft_control%rtp_control%rtbse_screening /= rtp_bse_screening_alpha) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%ALPHA has no effect without "// &
+                         "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%SCREENING ALPHA: remove ALPHA, or set "// &
+                         "SCREENING ALPHA under the header BSE, RPA or TDHF")
+         END IF
+         ! ALPHA 1 is the bare interaction of SCREENING BARE
+         IF (dft_control%rtp_control%rtbse_screening == rtp_bse_screening_alpha .AND. &
+             dft_control%rtp_control%rtbse_alpha > 1.0_dp) THEN
+            CALL cp_warn(__LOCATION__, &
+                         "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%ALPHA above 1 makes the interaction stronger "// &
+                         "than the bare Coulomb interaction of SCREENING BARE, which no physical screening does; "// &
+                         "the run nevertheless uses the ALPHA given")
+         END IF
       END IF
 
       CALL section_vals_val_get(rtp_section, "PROPAGATOR", &
@@ -3684,13 +3727,13 @@ CONTAINS
 
       INTEGER                                            :: i, i_nonzero, n_nonzero
       LOGICAL                                            :: pol_vector_known
-      REAL(kind=dp), DIMENSION(3)                        :: pol_vector
+      REAL(KIND=dp), DIMENSION(3)                        :: pol_vector
 
       pol_vector_known = .FALSE.
 
       ! TODO : More relevant elements for magnetic pulse?
       IF (dftc%rtp_control%apply_delta_pulse .OR. dftc%rtp_control%apply_delta_pulse_mag) THEN
-         pol_vector(:) = REAL(dftc%rtp_control%delta_pulse_direction(:), kind=dp)
+         pol_vector(:) = REAL(dftc%rtp_control%delta_pulse_direction(:), KIND=dp)
       ELSE
          ! Maybe RT field is applied?
          IF (.NOT. ASSOCIATED(dftc%efield_fields)) THEN

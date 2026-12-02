@@ -78,7 +78,7 @@ MODULE qs_fxc
    PUBLIC :: qs_fxc_create, qs_fxc_prep, qs_fxc_apply
    PUBLIC :: qs_fxc_fdiff
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'qs_fxc'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'qs_fxc'
 
 ! **************************************************************************************************
 
@@ -132,7 +132,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(3, 3), INTENT(INOUT), &
          OPTIONAL                                        :: virial_xc
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_create'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_create'
 
       INTEGER                                            :: handle, ispin, nspins, nsteps, order, vdw
       LOGICAL                                            :: do_virial, do_w, ret_uf, uf_grid, vdw_nl
@@ -396,7 +396,7 @@ CONTAINS
          OPTIONAL                                        :: virial_xc
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_calculate'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_calculate'
 
       INTEGER                                            :: handle, ispin, mspins, nspins
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -496,7 +496,7 @@ CONTAINS
          CALL xc_rho_set_update(rho1_set, rho1_r, rho1_g, tau1_r, needs, &
                                 section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                                 section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
-                                auxbas_pw_pool, spinflip=do_sf)
+                                auxbas_pw_pool, spinflip=do_sf, ground_state_rho_set=rho0_set)
       ELSE
          CALL xc_prep_2nd_deriv(xc_deriv_set, rho0_set, rho0_r, auxbas_pw_pool, weights, &
                                 xc_section=xc_section, tau_r=tau0_r)
@@ -511,7 +511,7 @@ CONTAINS
          CALL xc_rho_set_update(rho1_set, rho1_r, rho1_g, tau1_r, needs, &
                                 section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                                 section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
-                                auxbas_pw_pool, spinflip=do_sf)
+                                auxbas_pw_pool, spinflip=do_sf, ground_state_rho_set=rho0_set)
       END IF
 
       IF (mspins == 1 .AND. do_triplet .AND. do_analytic) THEN
@@ -572,7 +572,7 @@ CONTAINS
       TYPE(pw_env_type), OPTIONAL, POINTER               :: pw_env_ext
       LOGICAL, INTENT(IN), OPTIONAL                      :: is_triplet
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_prep'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_prep'
 
       INTEGER                                            :: handle, ispin, nspins
       LOGICAL                                            :: uf_grid
@@ -684,7 +684,7 @@ CONTAINS
       TYPE(pw_pool_type), POINTER                        :: auxbas_pw_pool
       LOGICAL, INTENT(IN), OPTIONAL                      :: is_triplet
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_deriv'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_deriv'
 
       INTEGER                                            :: handle
       LOGICAL                                            :: do_triplet
@@ -770,7 +770,7 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(3, 3), INTENT(INOUT), &
          OPTIONAL                                        :: virial_xc
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_apply'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_apply'
 
       INTEGER                                            :: handle, ispin, nspins
       LOGICAL                                            :: do_virial, uf_grid
@@ -966,7 +966,7 @@ CONTAINS
          OPTIONAL                                        :: virial_xc
       TYPE(qs_environment_type), POINTER                 :: qs_env
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_eval'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_eval'
 
       INTEGER                                            :: handle, ispin, mspins, nspins
       INTEGER, DIMENSION(2, 3)                           :: bo
@@ -1064,7 +1064,7 @@ CONTAINS
       CALL xc_rho_set_update(rho1_set, rho1_r, rho1_g, tau1_r, needs, &
                              section_get_ival(xc_section, "XC_GRID%XC_DERIV"), &
                              section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO"), &
-                             auxbas_pw_pool, spinflip=do_sf)
+                             auxbas_pw_pool, spinflip=do_sf, ground_state_rho_set=xc_rho_set)
 
       IF (mspins == 1 .AND. do_triplet .AND. do_analytic) THEN
 
@@ -1136,7 +1136,7 @@ CONTAINS
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: fxc_rho, fxc_tau
       LOGICAL, INTENT(IN), OPTIONAL                      :: is_triplet, spinflip
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'qs_fxc_fdiff'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_fxc_fdiff'
       REAL(KIND=dp), PARAMETER                           :: epsrho = 5.e-4_dp
 
       INTEGER                                            :: handle, ispin, istep, nspins, nstep

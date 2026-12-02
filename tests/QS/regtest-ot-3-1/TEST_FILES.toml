@@ -13,14 +13,14 @@
 "Al-kpoint-diag-reference.inp"         = [{matcher = "E_total", tol = 1e-9, ref = -2.90676279169855}]
 "Al-kpoint-otdiag.inp"                 = [
   {matcher = "E_total", tol = 1e-8, ref = -2.06393459533834},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the first band"},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the last band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the first band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the last band"},
 ]
 "Al-kpoint-otdiag-strict-full-all.inp" = [
   {matcher = "E_total", tol = 1e-8, ref = -2.17113259942325},
-  {matcher = "NO_TEXT", text = "Complex STRICT tangent metric is not positive definite"},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the first band"},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the last band"},
+  {matcher = "TextAbsent", text = "Complex STRICT tangent metric is not positive definite"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the first band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the last band"},
 ]
 "Al-kpoint-mermin-smoke.inp"           = [
   {matcher = "E_total", tol = 1e-9, ref = -2.90676279158771},
@@ -29,12 +29,12 @@
 ]
 "Al-kpoint-mermin-fermi-low-rank.inp"  = [
   {matcher = "E_total", tol = 1e-9, ref = -2.17112914886035},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the first band"},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the last band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the first band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the last band"},
 ]
 "Al-kpoint-mermin-covariant.inp"       = [
   {matcher = "E_total", tol = 1e-9, ref = -2.97938415867663},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the first band"},
-  {matcher = "NO_TEXT", text = "K-point smearing includes the last band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the first band"},
+  {matcher = "TextAbsent", text = "K-point smearing includes the last band"},
 ]
 #EOF

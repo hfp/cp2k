@@ -11,49 +11,51 @@
 !> \date 07.2023
 ! **************************************************************************************************
 MODULE post_scf_bandstructure_types
-   USE basis_set_types,                 ONLY: gto_basis_set_p_type
-   USE cp_cfm_types,                    ONLY: cp_cfm_release,&
-                                              cp_cfm_type
-   USE cp_dbcsr_api,                    ONLY: dbcsr_p_type,&
-                                              dbcsr_release
-   USE cp_dbcsr_operations,             ONLY: dbcsr_deallocate_matrix_set
-   USE cp_fm_types,                     ONLY: cp_fm_release,&
-                                              cp_fm_type
-   USE dbt_api,                         ONLY: dbt_destroy,&
-                                              dbt_type
-   USE gw_auto_ri_types,                ONLY: auto_ri_release,&
-                                              auto_ri_type
-   USE gw_nevanlinna,                   ONLY: gw_nevanlinna_env_type
-   USE gw_ri_rs_small_cell_full_kp_types,ONLY: gwkp_type
-   USE hfx_types,                       ONLY: dealloc_containers,&
-                                              hfx_compression_type
-   USE input_constants,                 ONLY: G0W0,&
-                                              cohsex_off,&
-                                              gw_ac_nevanlinna,&
-                                              tensor_small_cell_full_kp
-   USE integral_library_types,          ONLY: coulomb_operator_type
-   USE kinds,                           ONLY: default_path_length,&
-                                              default_string_length,&
-                                              dp,&
-                                              int_4,&
-                                              int_8
-   USE kpoint_types,                    ONLY: kpoint_release,&
-                                              kpoint_type
-   USE message_passing,                 ONLY: mp_para_env_release,&
-                                              mp_para_env_type
-   USE physcon,                         ONLY: evolt
-   USE qs_tensors_types,                ONLY: neighbor_list_3c_type
-   USE ri_rs_types,                     ONLY: ri_rs_env,&
-                                              ri_rs_release
-   USE time_frequency_grids,            ONLY: time_frequency_grid_release,&
-                                              time_frequency_grid_type
+   USE basis_set_types,                   ONLY: gto_basis_set_p_type
+   USE cp_cfm_types,                      ONLY: cp_cfm_release,&
+                                                cp_cfm_type
+   USE cp_dbcsr_api,                      ONLY: dbcsr_p_type,&
+                                                dbcsr_release
+   USE cp_dbcsr_operations,               ONLY: dbcsr_deallocate_matrix_set
+   USE cp_fm_struct,                      ONLY: cp_fm_struct_release,&
+                                                cp_fm_struct_type
+   USE cp_fm_types,                       ONLY: cp_fm_release,&
+                                                cp_fm_type
+   USE dbt_api,                           ONLY: dbt_destroy,&
+                                                dbt_type
+   USE gw_auto_ri_types,                  ONLY: auto_ri_release,&
+                                                auto_ri_type
+   USE gw_ri_rs_small_cell_full_kp_types, ONLY: gwkp_type
+   USE gw_utils_nevanlinna,               ONLY: gw_nevanlinna_env_type
+   USE hfx_types,                         ONLY: dealloc_containers,&
+                                                hfx_compression_type
+   USE input_constants,                   ONLY: G0W0,&
+                                                cohsex_off,&
+                                                gw_ac_nevanlinna,&
+                                                tensor_small_cell_full_kp
+   USE integral_library_types,            ONLY: coulomb_operator_type
+   USE kinds,                             ONLY: default_path_length,&
+                                                default_string_length,&
+                                                dp,&
+                                                int_4,&
+                                                int_8
+   USE kpoint_types,                      ONLY: kpoint_release,&
+                                                kpoint_type
+   USE message_passing,                   ONLY: mp_para_env_release,&
+                                                mp_para_env_type
+   USE physcon,                           ONLY: evolt
+   USE qs_tensors_types,                  ONLY: neighbor_list_3c_type
+   USE ri_rs_types,                       ONLY: ri_rs_env,&
+                                                ri_rs_release
+   USE time_frequency_grids,              ONLY: time_frequency_grid_release,&
+                                                time_frequency_grid_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'post_scf_bandstructure_types'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'post_scf_bandstructure_types'
 
    PUBLIC :: post_scf_bandstructure_type, band_edges_type, bs_env_release, store_3c_release, &
              store_3c_type
@@ -110,9 +112,14 @@ MODULE post_scf_bandstructure_types
                                                          eigenval_G0W0, &
                                                          eigenval_evGW0, &
                                                          eigenval_HF
-      TYPE(band_edges_type)                           :: band_edges_scf = band_edges_type(), &
-                                                         band_edges_GW = band_edges_type(), &
-                                                         band_edges_HF = band_edges_type()
+      ! the Nevanlinna marks (band, k-point, spin) of eigenval_GW, printed as * and m beside it;
+      ! gw_marks_assessed stays false where no level was assessed (Pade, COHSEX)
+      LOGICAL, DIMENSION(:, :, :), ALLOCATABLE        :: gw_multi_solution, &
+                                                         gw_unreliable
+      LOGICAL                                         :: gw_marks_assessed = .FALSE.
+      TYPE(band_edges_type)                         :: band_edges_scf = band_edges_type(), &
+                                                       band_edges_GW = band_edges_type(), &
+                                                       band_edges_HF = band_edges_type()
 
       ! parameters that influence the GW flavor
       LOGICAL                                         :: do_hedin_shift = .FALSE.
@@ -233,6 +240,9 @@ MODULE post_scf_bandstructure_types
                                                       eps_eigval_mat_RI = -1.0_dp, &
                                                       input_regularization_RI = -1.0_dp, &
                                                       regularization_RI = -1.0_dp
+      ! metric_pinv: periodic Gamma-only RI-RS GW inverts the RI metric M(0) as a pseudo-inverse
+      ! with relative eigenvalue cut regularization_RI (no Tikhonov shift); see compute_Minv_Gamma
+      LOGICAL                                      :: metric_pinv = .FALSE.
 
       ! global full cfm_1d used in GW
       TYPE(cp_fm_type)                             :: fm_s_Gamma = cp_fm_type(), &
@@ -251,6 +261,8 @@ MODULE post_scf_bandstructure_types
                                                       fm_W_MIC_freq_zero = cp_fm_type()
       TYPE(cp_cfm_type)                            :: cfm_work_mo = cp_cfm_type(), &
                                                       cfm_work_mo_2 = cp_cfm_type()
+      ! layout of the dense n_RI x n_RI matrices, kept for use after fm_RI_RI is released
+      TYPE(cp_fm_struct_type), POINTER             :: fm_struct_RI_RI => NULL()
 
       ! global dbcsr cfm_1d used in GW
       TYPE(dbcsr_p_type)                           :: mat_ao_ao = dbcsr_p_type(), &
@@ -466,6 +478,8 @@ CONTAINS
       IF (ALLOCATED(bs_env%eigenval_GW)) DEALLOCATE (bs_env%eigenval_GW)
       IF (ALLOCATED(bs_env%eigenval_G0W0)) DEALLOCATE (bs_env%eigenval_G0W0)
       IF (ALLOCATED(bs_env%eigenval_HF)) DEALLOCATE (bs_env%eigenval_HF)
+      IF (ALLOCATED(bs_env%gw_unreliable)) DEALLOCATE (bs_env%gw_unreliable)
+      IF (ALLOCATED(bs_env%gw_multi_solution)) DEALLOCATE (bs_env%gw_multi_solution)
       IF (ALLOCATED(bs_env%eigenval_evGW0)) DEALLOCATE (bs_env%eigenval_evGW0)
       IF (ALLOCATED(bs_env%i_ao_start_from_atom)) DEALLOCATE (bs_env%i_ao_start_from_atom)
       IF (ALLOCATED(bs_env%i_ao_end_from_atom)) DEALLOCATE (bs_env%i_ao_end_from_atom)
@@ -515,6 +529,7 @@ CONTAINS
       CALL cp_fm_release(bs_env%fm_work_mo(3))
       CALL cp_fm_release(bs_env%fm_work_mo(4))
       CALL cp_fm_release(bs_env%fm_RI_RI)
+      CALL cp_fm_struct_release(bs_env%fm_struct_RI_RI)
       CALL cp_fm_release(bs_env%fm_Minv_Gamma)
       CALL cp_fm_release(bs_env%fm_chi_Gamma_freq)
       CALL cp_fm_release(bs_env%fm_W_MIC_freq)

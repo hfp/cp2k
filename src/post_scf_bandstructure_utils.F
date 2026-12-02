@@ -152,7 +152,7 @@ MODULE post_scf_bandstructure_utils
              rsmat_to_kp, create_operator_kpoints, soc, get_VBM_CBM_bandgaps, &
              get_all_VBM_CBM_bandgaps, diagonalize_ks_matrix, gw_flavour_label, write_band_edges
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'post_scf_bandstructure_utils'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'post_scf_bandstructure_utils'
 
 CONTAINS
 
@@ -2004,7 +2004,7 @@ CONTAINS
 
       CHARACTER(LEN=18)                                  :: print_format
       CHARACTER(LEN=4)                                   :: print_format_1, print_format_2
-      CHARACTER(len=default_string_length)               :: fname
+      CHARACTER(LEN=default_string_length)               :: fname
       INTEGER                                            :: handle, i_E, i_x, i_x_end, i_x_start, &
                                                             i_y, i_y_end, i_y_start, iunit, n_E, &
                                                             n_x, n_y
@@ -2918,7 +2918,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: ikp, ispin
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
 
-      CHARACTER(len=3)                                   :: occ_vir
+      CHARACTER(LEN=3)                                   :: occ_vir
       INTEGER                                            :: i_mo, ikp_for_file, iunit
 
       IF (.NOT. bs_env%para_env%is_source()) RETURN
@@ -2970,7 +2970,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'write_SOC_eigenvalues'
 
-      CHARACTER(len=3)                                   :: occ_vir
+      CHARACTER(LEN=3)                                   :: occ_vir
       CHARACTER(LEN=40)                                  :: gw_soc_column
       CHARACTER(LEN=default_string_length)               :: fname, gw_label
       INTEGER                                            :: handle, i_mo, iunit, n_occ_spinor
@@ -3457,7 +3457,7 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_from_bf_index
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
       INTEGER, DIMENSION(:, :), POINTER                  :: index_to_cell
-      REAL(KIND=dp)                                      :: contribution, weight_im, weight_re, &
+      REAL(KIND=dp)                                      :: contribution, phase_im, phase_re, &
                                                             wkp_of_ikp
       REAL(KIND=dp), DIMENSION(3, 3)                     :: hmat
       REAL(KIND=dp), DIMENSION(:), POINTER               :: wkp
@@ -3521,10 +3521,14 @@ CONTAINS
                END SELECT
             END IF
 
+            ! Minimum-image phase of the atom pair for unit weight, cached per atom pair:
+            !   phase_re + i phase_im = (1/n) sum_{R equidistant} exp(2 pi i k.R) .
+            ! The k-point weight depends on l_P + l_Q, so it is applied per matrix element:
+            !   W^MIC_PQ += w_k(l_P + l_Q) * [phase_re Re W_PQ(k) + phase_im Im W_PQ(k)] .
             IF (iatom /= iatom_old .OR. jatom /= jatom_old) THEN
 
-               CALL compute_weight_re_im(weight_re, weight_im, &
-                                         num_cells, iatom, jatom, xkp(1:3, ikp), wkp_of_ikp, &
+               CALL compute_weight_re_im(phase_re, phase_im, &
+                                         num_cells, iatom, jatom, xkp(1:3, ikp), 1.0_dp, &
                                          cell, index_to_cell, hmat, particle_set)
 
                iatom_old = iatom
@@ -3532,8 +3536,8 @@ CONTAINS
 
             END IF
 
-            contribution = weight_re*REAL(cfm_W_ikp_freq_j%local_data(irow, jcol)) + &
-                           weight_im*AIMAG(cfm_W_ikp_freq_j%local_data(irow, jcol))
+            contribution = wkp_of_ikp*(phase_re*REAL(cfm_W_ikp_freq_j%local_data(irow, jcol)) + &
+                                       phase_im*AIMAG(cfm_W_ikp_freq_j%local_data(irow, jcol)))
 
             fm_W_MIC_freq_j%local_data(irow, jcol) = fm_W_MIC_freq_j%local_data(irow, jcol) &
                                                      + contribution
@@ -4177,7 +4181,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_and_write_spin_texture'
       REAL(KIND=dp), PARAMETER                           :: degen_tol = 1.0E-5_dp
 
-      CHARACTER(len=3)                                   :: occ_vir
+      CHARACTER(LEN=3)                                   :: occ_vir
       COMPLEX(KIND=dp)                                   :: w_conj, wx, wx_shift
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: c_full, c_t1, c_t2, d_full, d_proj
       COMPLEX(KIND=dp), DIMENSION(2, 2)                  :: M, U, V

@@ -28,7 +28,7 @@ class GenericMatcher(Matcher):
     def __init__(
         self,
         pattern: str,
-        col: int,
+        column: int,
         regex: bool = False,
         abs_value: bool = False,
         first: bool = False,
@@ -41,11 +41,11 @@ class GenericMatcher(Matcher):
             for c in r"[]()|+*?":
                 pattern = pattern.replace(c, f"\\{c}")
         self.regex = re.compile(pattern)
-        self.col = col
+        self.column = column
 
     def run(self, output: str, **kwargs: Any) -> MatchResult:
         tol, ref = kwargs["tol"], kwargs["ref"]
-        assert isinstance(tol, float) or isinstance(ref, int)
+        assert isinstance(tol, float) or isinstance(tol, int)
         assert isinstance(ref, float) or isinstance(ref, int)
         # grep result
         lines = output.split("\n")
@@ -55,7 +55,7 @@ class GenericMatcher(Matcher):
                 if self.regex_mode and match.groups():
                     value_str = match.group(1)
                 else:
-                    value_str = line.split()[self.col - 1]
+                    value_str = line.split()[self.column - 1]
                 break
         else:
             error = f"Result not found: '{self.pattern}'.\n"
@@ -86,15 +86,15 @@ class GenericMatcher(Matcher):
 
 # ======================================================================================
 class TraceResponseMatcher(Matcher):
-    """Change of column col of a time trace from its t = 0 line to its last line.
+    """Change of column of a time trace from its t = 0 line to its last line.
 
     Data lines start with the token prefix, then the time; headers do not. With one line
     per spin at each time, the last line and the last t = 0 line are the same spin's.
     """
 
-    def __init__(self, prefix: str, col: int):
+    def __init__(self, prefix: str, column: int):
         self.prefix = prefix
-        self.col = col
+        self.column = column
 
     def run(self, output: str, **kwargs: Any) -> MatchResult:
         tol, ref = kwargs["tol"], kwargs["ref"]
@@ -105,7 +105,7 @@ class TraceResponseMatcher(Matcher):
             rows = [
                 (
                     float(f[1].replace("D", "E")),
-                    float(f[self.col - 1].replace("D", "E")),
+                    float(f[self.column - 1].replace("D", "E")),
                 )
                 for f in map(str.split, output.split("\n"))
                 if f and f[0] == self.prefix
@@ -138,28 +138,23 @@ class TraceResponseMatcher(Matcher):
 
 
 # ======================================================================================
-class TextPresenceMatcher(Matcher):
-    def __init__(self, text: str):
+class TextMatcher(Matcher):
+    def __init__(
+        self,
+        text: str = "",
+        present: bool = True,
+    ):
         self.text = text
-
-    def run(self, output: str, **kwargs: Any) -> MatchResult:
-        if self.text not in output:
-            return MatchResult(
-                "WRONG RESULT", f"Text not found: '{self.text}'.\n", value=None
-            )
-        return MatchResult("OK", error=None, value=None)
-
-
-# ======================================================================================
-class TextAbsenceMatcher(Matcher):
-    def __init__(self, text: Optional[str] = None):
-        self.text = text
+        self.present = present
 
     def run(self, output: str, **kwargs: Any) -> MatchResult:
         text = kwargs.get("text", self.text)
+        # Note: TOML formatter recognizes only true/false, not True/False
+        present = kwargs.get("present", self.present)
         assert isinstance(text, str) and text
+        assert isinstance(present, bool)
         count = output.count(text)
-        if count > 0:
+        if count > 0 and not present:
             first_context = ""
             for line_nr, line in enumerate(output.splitlines(), start=1):
                 if text in line:
@@ -171,6 +166,10 @@ class TextAbsenceMatcher(Matcher):
                 "WRONG RESULT",
                 f"Forbidden text found {count} time(s): '{text}'.\n{first_context}",
                 value=None,
+            )
+        if count == 0 and present:
+            return MatchResult(
+                "WRONG RESULT", f"Text not found: '{text}'.\n", value=None
             )
         return MatchResult("OK", error=None, value=None)
 
@@ -253,8 +252,7 @@ class GWOrbitalSelfEnergyMatcher(Matcher):
 # ======================================================================================
 MATCHER_CLASSES: Dict[str, Callable[..., Matcher]] = {
     "GenericMatcher": GenericMatcher,
-    "TextPresenceMatcher": TextPresenceMatcher,
-    "TextAbsenceMatcher": TextAbsenceMatcher,
+    "TextMatcher": TextMatcher,
     "TraceResponseMatcher": TraceResponseMatcher,
     "GWOrbitalSelfEnergyMatcher": GWOrbitalSelfEnergyMatcher,
 }

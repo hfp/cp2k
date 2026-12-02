@@ -44,6 +44,7 @@ MODULE rt_bse_linearized
                                               dbcsr_set
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
                                               copy_fm_to_dbcsr
+   USE cp_external_control,             ONLY: external_control
    USE cp_fm_basic_linalg,              ONLY: cp_fm_scale_and_add,&
                                               cp_fm_transpose
    USE cp_fm_types,                     ONLY: cp_fm_create,&
@@ -63,12 +64,16 @@ MODULE rt_bse_linearized
                                               cp_rm_iter_level
    USE dbt_api,                         ONLY: dbt_copy_matrix_to_tensor
    USE force_env_methods,               ONLY: force_env_calc_energy_force
-   USE force_env_types,                 ONLY: force_env_type
-   USE input_constants,                 ONLY: evGW0,&
-                                              rtp_bse_ham_gw,&
-                                              use_mom_ref_zero,&
-                                              use_rt_restart
-   USE kinds,                           ONLY: dp
+   USE force_env_types,                 ONLY: force_env_get,&
+                                              force_env_type
+   USE global_types,                    ONLY: global_environment_type
+   USE input_constants,                 ONLY: &
+        do_potential_truncated, evGW0, rtp_bse_ham_gw, rtp_bse_header_bse, rtp_bse_header_ipa, &
+        rtp_bse_header_rpa, rtp_bse_header_tdhf, rtp_bse_screening_alpha, rtp_bse_screening_bare, &
+        rtp_bse_screening_none, rtp_bse_screening_screened, use_mom_ref_zero, use_rt_restart
+   USE input_cp2k_check,                ONLY: rtbse_kernel_defaults
+   USE kinds,                           ONLY: default_string_length,&
+                                              dp
    USE machine,                         ONLY: m_walltime
    USE mathconstants,                   ONLY: gaussi,&
                                               twopi,&
@@ -77,7 +82,8 @@ MODULE rt_bse_linearized
                                               z_zero
    USE moments_utils,                   ONLY: get_reference_point
    USE parallel_gemm_api,               ONLY: parallel_gemm
-   USE physcon,                         ONLY: evolt,&
+   USE physcon,                         ONLY: angstrom,&
+                                              evolt,&
                                               seconds
    USE qs_environment_types,            ONLY: get_qs_env
    USE qs_moments,                      ONLY: build_local_moment_matrix
@@ -86,10 +92,10 @@ MODULE rt_bse_linearized
                                               init_hartree,&
                                               rho_metric
    USE rt_bse_io,                       ONLY: &
-        check_restart_eps_consistency, check_restart_files_before_scf, output_field, &
-        output_moments, output_mos_contravariant, output_restart_linearized, &
-        print_rk4_timestep_info, read_restart_C, read_restart_density, read_restart_info, &
-        read_restart_trace, restart_step_count
+        check_restart_eps_consistency, check_restart_files_before_scf, &
+        initialize_restart_moments_shift, output_field, output_moments, output_mos_contravariant, &
+        output_restart_linearized, print_rk4_timestep_info, read_restart_C, read_restart_density, &
+        read_restart_info, read_restart_trace, restart_step_count, trim_restart_marker
    USE rt_bse_ri_rs,                    ONLY: compute_hartree_ri_rs,&
                                               compute_hartree_ri_rs_complex,&
                                               compute_hartree_ri_rs_from_diag_complex,&
@@ -101,13 +107,16 @@ MODULE rt_bse_linearized
                                               release_rtbse_env,&
                                               rtbse_env_type
    USE rt_propagation_output,           ONLY: print_ft
+
+!$ USE OMP_LIB, ONLY: omp_get_max_threads
+
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'rt_bse_linearized'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'rt_bse_linearized'
 
    PUBLIC :: run_propagation_linearized_bse
 
@@ -120,16 +129,19 @@ CONTAINS
    SUBROUTINE run_propagation_linearized_bse(force_env)
       TYPE(force_env_type), POINTER                      :: force_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'run_propagation_linearized_bse'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'run_propagation_linearized_bse'
 
-      INTEGER                                            :: handle, i, j
-      LOGICAL                                            :: restart_found
-      REAL(kind=dp)                                      :: t_phys, t_start, timestep_walltime, &
+      INTEGER                                            :: handle, i, j, n_records, restart_set
+      LOGICAL                                            :: restart_found, should_stop
+      REAL(KIND=dp)                                      :: longest_iteration, run_start, t_phys, &
+                                                            t_start, target_time, &
+                                                            timestep_walltime, &
                                                             timestep_walltime_start
-      REAL(kind=dp), DIMENSION(2)                        :: enum_re
+      REAL(KIND=dp), DIMENSION(2)                        :: enum_re
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_lab
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(global_environment_type), POINTER             :: globenv
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
       ! Per-spin (alpha/beta) electron numbers; only 1:n_spin entries are used.
@@ -139,19 +151,21 @@ CONTAINS
       ! Steps:
       !   1. Check the restart files, run the SCF and create rtbse_env
       !   2. Fix the frequency window, the time step and the traces, and print the header
-      !   3. Set up C_active, the moments, the overlap and ρ^0, and load a restart density
+      !   3. Set up C_active, the moments, the overlap and ρ^0, and load a restart density and its dipole shift
       !   4. Set up the single-particle Hamiltonian, check it against a restart, set up the kernels
       !   5. Run the Liouvillian eigenvalue diagnostic, if requested
       !   6. Write the t = 0 field and moments and apply the delta kick
-      !   7. Propagate: an RK4 step, then the output and restart files of that step
-      !   8. Fourier transform the traces and release rtbse_env
+      !   7. Propagate: an RK4 step, then the output and restart files of that step, until STEPS or a stop
+      !   8. Fourier transform the traces, or after a stop hint at the continuation, and release rtbse_env
 
       ! 1. Check the restart files, run the SCF and create rtbse_env
+      ! the start of this run's setup time in the restart sets' history
+      run_start = m_walltime()
       CALL cite_reference(Marek2025)
       CALL cite_reference(Graml2026b)
 
       ! the restart files are checked against the input before the SCF and GW
-      CALL check_restart_files_before_scf(force_env, restart_found)
+      CALL check_restart_files_before_scf(force_env, restart_found, restart_set, n_records)
 
       CALL cp_warn(__LOCATION__, &
                    "Linearized RT-BSE is under active development. Make sure you understand "// &
@@ -164,12 +178,16 @@ CONTAINS
 
       ! Allocate all persistant storage and read input that does not need further processing
       CALL create_rtbse_env(rtbse_env, force_env, linearized=.TRUE.)
+      ! the set the readers open, chosen before the SCF
+      rtbse_env%restart_set = restart_set
 
       ! 2. Fix the frequency window, the time step and the traces, and print the header
       ! Restart phase 1a: read sim_start + the original run's dt (from the trace header) BEFORE
       ! AUTO_TIMESTEP, so the continuation inherits that dt instead of a window-dependent one.
       IF (restart_found) THEN
-         CALL read_restart_info(rtbse_env)
+         CALL read_restart_info(rtbse_env, n_records)
+         ! after a fallback, the marker drops the newer sets that failed the size test before this run writes
+         CALL trim_restart_marker(rtbse_env)
       END IF
 
       CALL initialize_frequency_window(rtbse_env)
@@ -177,8 +195,8 @@ CONTAINS
 
       ! the FT traces hold one entry per step, so they wait until AUTO_TIMESTEP has fixed STEPS
       ALLOCATE (rtbse_env%moments_trace(rtbse_env%n_spin, 3, rtbse_env%sim_nsteps + 1), &
-                source=CMPLX(0.0_dp, 0.0_dp, kind=dp))
-      ALLOCATE (rtbse_env%field_trace(3, rtbse_env%sim_nsteps + 1), source=CMPLX(0.0_dp, 0.0_dp, kind=dp))
+                source=CMPLX(0.0_dp, 0.0_dp, KIND=dp))
+      ALLOCATE (rtbse_env%field_trace(3, rtbse_env%sim_nsteps + 1), source=CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       ALLOCATE (rtbse_env%time_trace(rtbse_env%sim_nsteps + 1), source=0.0_dp)
 
       ! Restart phase 1b: load the trace prefix now that AUTO_TIMESTEP has sized the trace arrays.
@@ -188,7 +206,7 @@ CONTAINS
 
       CALL print_linrtbse_header_info(rtbse_env)
 
-      ! 3. Set up C_active, the moments, the overlap and ρ^0, and load a restart density
+      ! 3. Set up C_active, the moments, the overlap and ρ^0, and load a restart density and its dipole shift
       ! Build the truncated MO coefficient slabs C_active(:, first_active_mo..last_active_mo)
       ! used by all AO<->MO transforms in the linearized path.
       CALL populate_C_active(rtbse_env)
@@ -202,12 +220,15 @@ CONTAINS
       CALL get_qs_env(rtbse_env%qs_env, matrix_s=matrix_s)
       CALL copy_dbcsr_to_fm(matrix_s(1)%matrix, rtbse_env%S_fm)
 
-      !  - populates the fresh SCF density matrix rho^0
+      !  - populates the fresh SCF density matrix ρ^0
       CALL initialize_density_matrix(rtbse_env)
 
-      ! Restart phase 2: overwrite rho from the lab-frame restart files, bridge into this run's MO
-      ! gauge, then enter this run's rotating frame (rotate_rho_phase is a no-op when omega_shift=0)
+      ! Restart phase 2: set the dipole shift, overwrite rho from the lab-frame restart files, bridge
+      ! into this run's MO gauge, then enter this run's rotating frame (rotate_rho_phase is a no-op
+      ! when omega_shift=0)
       IF (restart_found) THEN
+         ! rho is still this run's ρ^0, whose dipole the shift compares with the trace's t = 0 record
+         CALL initialize_restart_moments_shift(rtbse_env)
          CALL read_restart_density(rtbse_env)
          CALL apply_restart_basis_bridge(rtbse_env)
          t_start = REAL(rtbse_env%sim_start, dp)*rtbse_env%sim_dt
@@ -249,7 +270,19 @@ CONTAINS
          CALL apply_delta_pulse_mo(rtbse_env)
       END IF
 
-      ! 7. Propagate: an RK4 step, then the output and restart files of that step
+      ! 7. Propagate: an RK4 step, then the output and restart files of that step, until STEPS or a stop
+      ! this run's row in the history of each restart set it writes: steps, ranks, threads, setup time
+      rtbse_env%restart_loop_start = m_walltime()
+      rtbse_env%restart_run%first_step = rtbse_env%sim_start
+      rtbse_env%restart_run%n_ranks = logger%para_env%num_pe
+      rtbse_env%restart_run%n_threads = 1
+!$    rtbse_env%restart_run%n_threads = omp_get_max_threads()
+      rtbse_env%restart_run%setup_time = rtbse_env%restart_loop_start - run_start
+      ! an EXIT file or GLOBAL%WALLTIME stops the run between two steps; last=.TRUE. lets the restart key's
+      ! ADD_LAST write a set of that step
+      CALL force_env_get(force_env, globenv=globenv)
+      longest_iteration = 0.0_dp
+      should_stop = .FALSE.
       ! ********************** Start the time loop **********************
       ! NOTE : Time-loop starts at index sim_start = 0, unless restarted or configured otherwise
       DO i = rtbse_env%sim_start, rtbse_env%sim_nsteps - 1
@@ -262,8 +295,23 @@ CONTAINS
          CALL solve_rk4_timestep(rtbse_env, rtbse_env%rho, rtbse_env%rho_new)
          CALL get_electron_number_mo(rtbse_env, rtbse_env%rho_new, enum_re(1:rtbse_env%n_spin))
          timestep_walltime = m_walltime() - timestep_walltime_start
+         ! against which output_restart_linearized weighs the time of its writes
+         rtbse_env%restart_rk4_walltime = rtbse_env%restart_rk4_walltime + timestep_walltime
          CALL print_rk4_timestep_info(rtbse_env, i, enum_re(1:rtbse_env%n_spin), timestep_walltime)
-         CALL cp_iterate(logger%iter_info, iter_nr=i, last=(i == rtbse_env%sim_nsteps - 1))
+         ! GLOBAL%WALLTIME stays as given: the run stops once the time left no longer holds this step's restart
+         ! write and one more iteration, each at most the longest so far (the first knows only its RK4 time);
+         ! external_control skips a target that is not positive, which an empty WALLTIME gives (-1), so a run
+         ! past its margin gets the smallest positive target instead
+         longest_iteration = MAX(longest_iteration, timestep_walltime)
+         IF (globenv%cp2k_target_time > 0.0_dp) THEN
+            target_time = MAX(globenv%cp2k_target_time - 2.0_dp*longest_iteration, TINY(0.0_dp))
+         ELSE
+            target_time = globenv%cp2k_target_time
+         END IF
+         CALL external_control(should_stop, "MD", target_time=target_time, start_time=globenv%cp2k_start_time)
+         ! at the last step the run is complete, so it still transforms its traces
+         should_stop = should_stop .AND. i < rtbse_env%sim_nsteps - 1
+         CALL cp_iterate(logger%iter_info, iter_nr=i, last=(i == rtbse_env%sim_nsteps - 1 .OR. should_stop))
 
          ! Update rho
          DO j = 1, rtbse_env%n_spin
@@ -279,20 +327,34 @@ CONTAINS
          CALL output_mos_contravariant(rtbse_env, rho_lab, rtbse_env%rho_section)
          ! Also handles outputting to memory
          CALL output_moments(rtbse_env, rho_lab)
-         ! Output restart files, so that the restart resumes at the step recorded in .info
+         ! Output restart files, so that a restart resumes at the newest complete set the marker <base>.info names
          CALL output_restart_linearized(rtbse_env, rho_lab)
+         longest_iteration = MAX(longest_iteration, m_walltime() - timestep_walltime_start)
+         IF (should_stop) EXIT
       END DO
       ! ********************** End the time loop **********************
 
       CALL cp_rm_iter_level(logger, "MD")
 
-      ! 8. Fourier transform the traces and release rtbse_env
-      CALL print_ft(rtbse_env%rtp_section, &
-                    rtbse_env%moments_trace, &
-                    rtbse_env%time_trace, &
-                    rtbse_env%field_trace, &
-                    rtbse_env%dft_control%rtp_control, &
-                    info_opt=rtbse_env%unit_nr)
+      ! 8. Fourier transform the traces, or after a stop hint at the continuation, and release rtbse_env
+      ! a stopped run's traces end early: the run that reaches MOTION%MD%STEPS transforms them
+      IF (should_stop) THEN
+         CALL cp_hint(__LOCATION__, &
+                      "Linearized RT-BSE stopped after step "//TRIM(ADJUSTL(cp_to_string(rtbse_env%sim_step)))// &
+                      " of "//TRIM(ADJUSTL(cp_to_string(rtbse_env%sim_nsteps)))//" on an EXIT file or with "// &
+                      "less than two iterations left before GLOBAL%WALLTIME, before "// &
+                      "DFT%REAL_TIME_PROPAGATION%PRINT%MOMENTS_FT and POLARIZABILITY; with "// &
+                      "DFT%REAL_TIME_PROPAGATION%PRINT%RESTART on and its ADD_LAST not NO, both the default, "// &
+                      "it wrote a restart set there, which DFT%REAL_TIME_PROPAGATION%INITIAL_WFN RT_RESTART "// &
+                      "continues")
+      ELSE
+         CALL print_ft(rtbse_env%rtp_section, &
+                       rtbse_env%moments_trace, &
+                       rtbse_env%time_trace, &
+                       rtbse_env%field_trace, &
+                       rtbse_env%dft_control%rtp_control, &
+                       info_opt=rtbse_env%unit_nr)
+      END IF
 
       ! Deallocate everything
       CALL release_rtbse_env(rtbse_env)
@@ -313,12 +375,12 @@ CONTAINS
    SUBROUTINE initialize_frequency_window(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_frequency_window'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_frequency_window'
 
       INTEGER                                            :: handle, i_first, i_last, ispin
-      REAL(kind=dp) :: eps_max_ai, eps_min_ai, eps_occ_max, eps_occ_min, eps_virt_max, &
+      REAL(KIND=dp) :: eps_max_ai, eps_min_ai, eps_occ_max, eps_occ_min, eps_virt_max, &
          eps_virt_min, eps_window_max, eps_window_min, omega_max
-      REAL(kind=dp), DIMENSION(:), POINTER               :: eps_s
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eps_s
 
       CALL timeset(routineN, handle)
 
@@ -392,7 +454,7 @@ CONTAINS
             omega_max = eps_max_ai - eps_min_ai
             IF (rtbse_env%unit_nr > 0) THEN
                WRITE (rtbse_env%unit_nr, '(A)') &
-                  " RTBSE| ---------- First-peak shift diagnostics (TDA, active OV pairs) ----------"
+                  " RTBSE| ---------- First-peak shift diagnostics (TDA, active OV pairs) ---------"
                WRITE (rtbse_env%unit_nr, '(A,F14.6,A,F14.6)') &
                   " RTBSE|   eps_occ  [eV] min / max =", eps_occ_min*evolt, &
                   " /", eps_occ_max*evolt
@@ -428,19 +490,21 @@ CONTAINS
    SUBROUTINE initialize_timestep(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_timestep'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_timestep'
 
-      CHARACTER(len=256)                                 :: hint_msg
+      CHARACTER(LEN=256)                                 :: hint_msg
       INTEGER                                            :: handle, n_steps_new, n_steps_old
-      REAL(kind=dp)                                      :: grace_factor, sim_dt_as, total_time
+      LOGICAL                                            :: continuation
+      REAL(KIND=dp)                                      :: grace_factor, sim_dt_as, total_time
 
       CALL timeset(routineN, handle)
 
       ! Steps:
       !   1. t* = 2√2 / Ω_max; refuse a non-positive Ω_max or TIMESTEP
-      !   2. AUTO_TIMESTEP: the window STEPS*TIMESTEP and the grace factor g, 1 in TDA and 4 in ABBA
+      !   2. The grace factor g, 1 in TDA and 4 in ABBA, whether this run continues one, the AUTO_TIMESTEP window
       !   3. Continuation: inherit the stored dt and rescale STEPS to the window
       !   4. Fresh run: the largest dt ≤ t*/g that tiles the window
+      !   5. Continuation: refuse a dt above this run's t*, warn above t*/g
 
       ! 1. t* = 2√2 / Ω_max; refuse a non-positive Ω_max or TIMESTEP
       IF (rtbse_env%omega_max > 0.0_dp) THEN
@@ -458,19 +522,21 @@ CONTAINS
                        "Linearized RT-BSE needs a positive MOTION%MD%TIMESTEP")
       END IF
 
-      ! 2. AUTO_TIMESTEP: the window STEPS*TIMESTEP and the grace factor g, 1 in TDA and 4 in ABBA
+      ! 2. The grace factor g, 1 in TDA and 4 in ABBA, whether this run continues one, the AUTO_TIMESTEP window
       n_steps_old = MAX(0, rtbse_env%sim_nsteps)
+      ! ABBA takes a quarter of t*, a margin chosen by hand; TDA takes t*
+      IF (rtbse_env%tda_active) THEN
+         grace_factor = 1.0_dp
+      ELSE
+         grace_factor = 4.0_dp
+      END IF
+      ! a continuation, whose trace header gave the dt of the run being continued
+      continuation = rtbse_env%dft_control%rtp_control%initial_wfn == use_rt_restart .AND. &
+                     rtbse_env%sim_dt_restart > 0.0_dp
 
       IF (rtbse_env%auto_timestep) THEN
          total_time = REAL(n_steps_old, dp)*rtbse_env%sim_dt
-         ! ABBA takes a quarter of t*, a margin chosen by hand; TDA takes t*
-         IF (rtbse_env%tda_active) THEN
-            grace_factor = 1.0_dp
-         ELSE
-            grace_factor = 4.0_dp
-         END IF
-         IF (rtbse_env%dft_control%rtp_control%initial_wfn == use_rt_restart .AND. &
-             rtbse_env%sim_dt_restart > 0.0_dp) THEN
+         IF (continuation) THEN
             ! 3. Continuation: inherit the stored dt and rescale STEPS to the window
             ! Continuation: dt is frozen in the trace, so inherit it and only rescale the step count
             ! to the requested window. Recomputing dt from the (longer) window would desync the trace
@@ -484,14 +550,6 @@ CONTAINS
                'AUTO_TIMESTEP on restart: inheriting original TIMESTEP ', sim_dt_as, &
                ' as and setting STEPS to ', n_steps_new, '.'
             CALL cp_hint(__LOCATION__, TRIM(hint_msg))
-            ! The inherited dt kept the original run's bound; warn only if this run's bound t*/g shrank
-            ! below it (e.g. the recomputed GW eigenvalues shifted the gap).
-            IF (rtbse_env%sim_dt > rtbse_env%maximum_timestep/grace_factor) THEN
-               CALL cp_warn(__LOCATION__, &
-                            "AUTO_TIMESTEP restart: inherited dt exceeds this run's AUTO_TIMESTEP bound (the "// &
-                            "estimated RK4 stability limit, a quarter of it without TDA), which the "// &
-                            "recomputed Hamiltonian lowered.")
-            END IF
          ELSE
             ! 4. Fresh run: the largest dt ≤ t*/g that tiles the window
             n_steps_new = MAX(1, CEILING(total_time/(rtbse_env%maximum_timestep/grace_factor)))
@@ -505,21 +563,48 @@ CONTAINS
          END IF
       END IF
 
+      ! 5. Continuation: refuse a dt above this run's t*, warn above t*/g
+      ! the dt of the run being continued is fixed by its trace, and this run's eigenvalues set t*: a changed
+      ! TDA_SHIFT_TO_FIRST_PEAK or active window can lower t* below that dt, and RK4 then diverges
+      IF (continuation) THEN
+         IF (rtbse_env%sim_dt > rtbse_env%maximum_timestep) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "RT_RESTART: the time step of the run being continued ("// &
+                          TRIM(ADJUSTL(cp_to_string(rtbse_env%sim_dt*seconds*1e18_dp, '(F12.4)')))// &
+                          " as) exceeds this run's RK4 stability limit ("// &
+                          TRIM(ADJUSTL(cp_to_string(rtbse_env%maximum_timestep*seconds*1e18_dp, '(F12.4)')))// &
+                          " as); set DFT%REAL_TIME_PROPAGATION%RTBSE%TDA_SHIFT_TO_FIRST_PEAK, ENERGY_CUTOFF_OCC "// &
+                          "and ENERGY_CUTOFF_EMPTY as in that run, or start again with AUTO_TIMESTEP or a "// &
+                          "MOTION%MD%TIMESTEP of at most "// &
+                          TRIM(ADJUSTL(cp_to_string(rtbse_env%maximum_timestep*seconds*1e18_dp, '(F12.4)')))//" as")
+         ELSE IF (rtbse_env%sim_dt > rtbse_env%maximum_timestep/grace_factor) THEN
+            ! reached only without TDA: with g = 1 a dt above t*/g aborts above
+            CALL cp_warn(__LOCATION__, &
+                         "RT_RESTART: this continuation's time step ("// &
+                         TRIM(ADJUSTL(cp_to_string(rtbse_env%sim_dt*seconds*1e18_dp, '(F12.4)')))// &
+                         " as), that of the run being continued, exceeds "// &
+                         TRIM(ADJUSTL(cp_to_string(rtbse_env%maximum_timestep/grace_factor*seconds*1e18_dp, &
+                                                   '(F12.4)')))//" as, a quarter of this run's estimated RK4 "// &
+                         "stability limit and the margin AUTO_TIMESTEP keeps without TDA; the run nevertheless "// &
+                         "propagates at that time step")
+         END IF
+      END IF
+
       CALL timestop(handle)
    END SUBROUTINE initialize_timestep
 
 ! **************************************************************************************************
-!> \brief Prints the linRTBSE run header to stdout: active-MO window (first/last/count) and the
-!>        occupied/virtual energy cutoffs.
+!> \brief Prints the linRTBSE run header to stdout: active-MO window (first/last/count), the
+!>        occupied/virtual energy cutoffs and the kernel that runs.
 !> \param rtbse_env Entry point - rtbse environment
 ! **************************************************************************************************
    SUBROUTINE print_linrtbse_header_info(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
       INTEGER                                            :: ispin, n_steps
-      REAL(kind=dp)                                      :: e_first, e_last, fft_resolution, &
+      REAL(KIND=dp)                                      :: e_first, e_last, fft_resolution, &
                                                             nyquist_frequency, total_time
-      REAL(kind=dp), DIMENSION(:), POINTER               :: eps_s
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eps_s
 
       ! Steps:
       !   1. Propagation window, FFT resolution and Nyquist frequency
@@ -527,6 +612,7 @@ CONTAINS
       !   3. Time step, propagation time and frequency limits
       !   4. Single-particle eigenvalues the propagation uses
       !   5. Active MO window and its KS and QP edges
+      !   6. The kernel that runs, with its warnings on every rank
 
       ! 1. Propagation window, FFT resolution and Nyquist frequency
       n_steps = MAX(0, rtbse_env%sim_nsteps)
@@ -595,7 +681,7 @@ CONTAINS
             END IF
          ELSE
             WRITE (rtbse_env%unit_nr, '(A,T75,A6)') &
-               ' Single-particle eigenvalues used in RT-BSE:', '    KS'
+               ' Single-particle eigenvalues used in RT-BSE:', '   SCF'
          END IF
 
          ! 5. Active MO window and its KS and QP edges
@@ -640,7 +726,168 @@ CONTAINS
          END IF
       END IF
 
+      ! 6. The kernel that runs, with its warnings on every rank
+      CALL print_kernel_choice(rtbse_env)
+
    END SUBROUTINE print_linrtbse_header_info
+
+! **************************************************************************************************
+!> \brief Prints the kernel the linearized RT-BSE runs, with a warning or hint where its input goes
+!>        unused or unvalidated.
+!> \param rtbse_env RT-BSE environment with its kernel switches, screening and RI choice set
+!> \author Maximilian Graml
+! **************************************************************************************************
+   SUBROUTINE print_kernel_choice(rtbse_env)
+      TYPE(rtbse_env_type), POINTER                      :: rtbse_env
+
+      CHARACTER(LEN=24)                                  :: exchange
+      CHARACTER(LEN=8)                                   :: energies_name, header_name, &
+                                                            screening_name
+      CHARACTER(LEN=default_string_length)               :: departure_text, kernel_text, &
+                                                            screening_source
+      INTEGER                                            :: default_energies, default_screening, &
+                                                            header
+      LOGICAL                                            :: bare_v
+
+      ! Steps:
+      !   1. Names of the header, ENERGIES and SCREENING, and the header's defaults
+      !   2. The KERNEL lines, ALPHA under SCREENING ALPHA, and DEBUG_DISABLE_HARTREE where set
+      !   3. Where ENERGIES or SCREENING departs from the header's default: what runs
+      !   4. The V the exchange kernel takes under SCREENING BARE or ALPHA
+      !   5. Warnings and the hint, on every rank
+
+      ! 1. Names of the header, ENERGIES and SCREENING, and the header's defaults
+      header = rtbse_env%dft_control%rtp_control%rtbse_kernel_header
+      CALL rtbse_kernel_defaults(header, default_energies, default_screening)
+      bare_v = rtbse_env%screening == rtp_bse_screening_bare .OR. &
+               rtbse_env%screening == rtp_bse_screening_alpha
+      SELECT CASE (header)
+      CASE (rtp_bse_header_bse)
+         header_name = "BSE"
+      CASE (rtp_bse_header_rpa)
+         header_name = "RPA"
+      CASE (rtp_bse_header_tdhf)
+         header_name = "TDHF"
+      CASE DEFAULT
+         header_name = "IPA"
+      END SELECT
+      IF (rtbse_env%ham_reference_type == rtp_bse_ham_gw) THEN
+         energies_name = "GW"
+      ELSE
+         energies_name = "SCF"
+      END IF
+      ! the SCREENING keyword value and the exchange kernel it runs, as step 3's departure line names them
+      SELECT CASE (rtbse_env%screening)
+      CASE (rtp_bse_screening_screened)
+         screening_name = "SCREENED"
+         exchange = "screened exchange"
+      CASE (rtp_bse_screening_bare)
+         screening_name = "BARE"
+         exchange = "bare exchange"
+      CASE (rtp_bse_screening_alpha)
+         screening_name = "ALPHA"
+         exchange = "alpha-scaled exchange"
+      CASE DEFAULT
+         screening_name = "NONE"
+         exchange = "no exchange"
+      END SELECT
+
+      ! 2. The KERNEL lines, ALPHA under SCREENING ALPHA, and DEBUG_DISABLE_HARTREE where set
+      IF (rtbse_env%unit_nr > 0) THEN
+         WRITE (rtbse_env%unit_nr, '(A)') ''
+         WRITE (rtbse_env%unit_nr, '(A,T71,A10)') ' RTBSE| KERNEL header', ADJUSTR(header_name)
+         WRITE (rtbse_env%unit_nr, '(A,T71,A10)') ' RTBSE| KERNEL%ENERGIES', ADJUSTR(energies_name)
+         WRITE (rtbse_env%unit_nr, '(A,T71,A10)') ' RTBSE| KERNEL%SCREENING', ADJUSTR(screening_name)
+         IF (rtbse_env%screening == rtp_bse_screening_alpha) THEN
+            WRITE (rtbse_env%unit_nr, '(A,T71,F10.4)') ' RTBSE| KERNEL%ALPHA', rtbse_env%alpha_screening
+         END IF
+         ! outside IPA only DEBUG_DISABLE_HARTREE turns the Hartree kernel off
+         IF (.NOT. rtbse_env%kernel_hartree .AND. header /= rtp_bse_header_ipa) THEN
+            WRITE (rtbse_env%unit_nr, '(A,T71,A10)') ' RTBSE| DEBUG_DISABLE_HARTREE', 'T'
+         END IF
+         ! 3. Where ENERGIES or SCREENING departs from the header's default: what runs
+         IF (rtbse_env%ham_reference_type /= default_energies .OR. &
+             rtbse_env%screening /= default_screening) THEN
+            IF (rtbse_env%ham_reference_type /= default_energies) THEN
+               departure_text = TRIM(energies_name)//" energies"
+            ELSE
+               departure_text = ""
+            END IF
+            IF (rtbse_env%screening /= default_screening) THEN
+               IF (LEN_TRIM(departure_text) > 0) departure_text = TRIM(departure_text)//" and"
+               departure_text = TRIM(departure_text)//" "//TRIM(exchange)
+            END IF
+            departure_text = TRIM(header_name)//" header with "//TRIM(ADJUSTL(departure_text))//":"
+            IF (.NOT. rtbse_env%kernel_hartree .AND. .NOT. rtbse_env%kernel_exchange) THEN
+               kernel_text = "no kernel"
+            ELSE IF (.NOT. rtbse_env%kernel_exchange) THEN
+               kernel_text = "Hartree only"
+            ELSE IF (.NOT. rtbse_env%kernel_hartree) THEN
+               kernel_text = TRIM(exchange)//" only"
+            ELSE
+               kernel_text = "Hartree and "//TRIM(exchange)
+            END IF
+            kernel_text = TRIM(kernel_text)//" on "//TRIM(energies_name)//" energies"
+            ! one line where it fits 80 columns, else the departure and what runs on two
+            IF (LEN(' RTBSE| ') + LEN_TRIM(departure_text) + 1 + LEN_TRIM(kernel_text) <= 80) THEN
+               WRITE (rtbse_env%unit_nr, '(A)') ' RTBSE| '//TRIM(departure_text)//' '//TRIM(kernel_text)
+            ELSE
+               WRITE (rtbse_env%unit_nr, '(A)') ' RTBSE| '//TRIM(departure_text)
+               WRITE (rtbse_env%unit_nr, '(A)') ' RTBSE|   '//TRIM(kernel_text)
+            END IF
+         END IF
+         ! 4. The V the exchange kernel takes under SCREENING BARE or ALPHA
+         ! scaled by ALPHA under SCREENING ALPHA
+         IF (bare_v) THEN
+            IF (.NOT. rtbse_env%rirs_kernel) THEN
+               WRITE (rtbse_env%unit_nr, '(A)') &
+                  ' RTBSE| Exchange V, KERNEL_RI AO: untruncated Coulomb, [M^-1 V M^-1]_PQ'
+            ELSE IF (rtbse_env%bs_env%trunc_coulomb%potential_type == do_potential_truncated) THEN
+               WRITE (rtbse_env%unit_nr, '(A,T71,F10.3)') &
+                  ' RTBSE| Exchange V, KERNEL_RI RS: truncated Coulomb, radius [angstrom]', &
+                  rtbse_env%bs_env%trunc_coulomb%cutoff_radius*angstrom
+            ELSE
+               WRITE (rtbse_env%unit_nr, '(A)') &
+                  ' RTBSE| Exchange V, KERNEL_RI RS: untruncated Coulomb, [M^-1 V M^-1]_PQ'
+            END IF
+         END IF
+         WRITE (rtbse_env%unit_nr, '(A)') ''
+      END IF
+
+      ! 5. Warnings and the hint, on every rank
+      IF (bare_v .AND. rtbse_env%rirs_kernel .AND. rtbse_env%cutoff_radius_w0 > 0.0_dp) THEN
+         CALL cp_warn(__LOCATION__, &
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE%CUTOFF_RADIUS_W0 cuts the unscreened V of "// &
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%SCREENING "//TRIM(screening_name)// &
+                      " on the RI-RS grid, while the cut is validated on the screened W only: compare with a "// &
+                      "run without CUTOFF_RADIUS_W0")
+      END IF
+      IF (rtbse_env%cutoff_radius_w0 > 0.0_dp .AND. &
+          (rtbse_env%screening == rtp_bse_screening_none .OR. header == rtp_bse_header_ipa)) THEN
+         CALL cp_warn(__LOCATION__, &
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE%CUTOFF_RADIUS_W0 has no effect under "// &
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%SCREENING NONE or the KERNEL header IPA, "// &
+                      "which run no exchange kernel: remove CUTOFF_RADIUS_W0")
+      ELSE IF (rtbse_env%cutoff_radius_w0 > 0.0_dp .AND. .NOT. rtbse_env%rirs_kernel) THEN
+         CALL cp_warn(__LOCATION__, &
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE%CUTOFF_RADIUS_W0 has no effect with the atomic-orbital "// &
+                      "RI kernel (DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL_RI AO, or DEFAULT without "// &
+                      "PROPERTIES%BANDSTRUCTURE%GW%RI_RS), since the cut acts on the RI-RS grid only: set "// &
+                      "KERNEL_RI RS, or remove CUTOFF_RADIUS_W0")
+      END IF
+      IF (rtbse_env%screening /= rtp_bse_screening_screened) THEN
+         ! IPA sets SCREENING NONE itself and refuses an explicit one, so the hint names the header there
+         IF (header == rtp_bse_header_ipa) THEN
+            screening_source = "the DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL header IPA"
+         ELSE
+            screening_source = "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%SCREENING "//TRIM(screening_name)
+         END IF
+         CALL cp_hint(__LOCATION__, &
+                      "PROPERTIES%BANDSTRUCTURE%GW computes the correlation W^c of W = V + W^c, which "// &
+                      TRIM(screening_source)//" leaves unused")
+      END IF
+
+   END SUBROUTINE print_kernel_choice
 
 ! **************************************************************************************************
 !> \brief Populates rtbse_env%C_active(ispin) (n_ao x mo_active) by extracting columns
@@ -651,7 +898,7 @@ CONTAINS
    SUBROUTINE populate_C_active(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'populate_C_active'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'populate_C_active'
 
       INTEGER                                            :: handle, i
 
@@ -680,10 +927,10 @@ CONTAINS
    SUBROUTINE initialize_moments(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_moments'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_moments'
 
       INTEGER                                            :: handle, ispin, k
-      REAL(kind=dp), DIMENSION(3)                        :: rpoint
+      REAL(KIND=dp), DIMENSION(3)                        :: rpoint
       TYPE(cp_fm_type)                                   :: tmp_ao
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s, moments_dbcsr_p
 
@@ -761,7 +1008,7 @@ CONTAINS
    SUBROUTINE initialize_density_matrix(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_density_matrix'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_density_matrix'
 
       INTEGER                                            :: handle, i, i_row_global, ii, &
                                                             j_col_global, jj, ncol_local, &
@@ -808,10 +1055,10 @@ CONTAINS
    SUBROUTINE initialize_singleparticle_hamiltonian(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_singleparticle_hamiltonian'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_singleparticle_hamiltonian'
 
       INTEGER                                            :: handle, i, n_occ_active
-      REAL(kind=dp), DIMENSION(:), POINTER               :: eps_s
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eps_s
 
       CALL timeset(routineN, handle)
 
@@ -841,7 +1088,7 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Sets up the Hartree kernel the propagation and the diagnostic apply: on RI-RS the V^aux
 !>        kernel and the grid-density harvest arrays, on AO-RI the bare RI Coulomb v_dbcsr, which the
-!>        AO-RI screened exchange also reads (W = V + W^c).
+!>        AO-RI screened exchange also reads (W = V + W^c under SCREENED).
 !> \param rtbse_env RT-BSE environment
 !> \author Stepan Marek (09.24)
 !> \author Maximilian Graml (03.26)
@@ -849,7 +1096,7 @@ CONTAINS
    SUBROUTINE initialize_hartree_potential(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_hartree_potential'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_hartree_potential'
 
       INTEGER                                            :: handle, n_grid
 
@@ -858,12 +1105,10 @@ CONTAINS
       ! Make sure the RI-RS V^aux kernel is available if we need it for Hartree.
       IF (rtbse_env%rirs_kernel) CALL rt_bse_ri_rs_ensure_V_aux(rtbse_env, rtbse_env%qs_env)
 
-      ! Spin-summed grid-density accumulators for the RI-RS Hartree reuse (diag(φρφ^T) harvested in SEX;
-      ! mat_phi_mu_l is grid x AO, so its row count is n_grid). Allocated ONLY for RI-RS + Hartree, so the
-      ! get_sigma harvest calls (passed unconditionally below) see an absent optional and self-disable on
-      ! AO-RI / Hartree-off, the imaginary one also for ABBA (F2008 unallocated-allocatable -> absent
-      ! optional). Sole allocator, runs once.
-      IF (rtbse_env%rirs_kernel .AND. (.NOT. rtbse_env%debug_disable_hartree)) THEN
+      ! the grid density diag(φρφ^T) of the exchange kernel, which the RI-RS Hartree reuses: allocated only
+      ! where both run on RI-RS; elsewhere get_sigma receives the unallocated arrays as absent optionals and
+      ! harvests nothing. mat_phi_mu_l is grid x AO, so its row count is n_grid
+      IF (rtbse_env%rirs_kernel .AND. rtbse_env%kernel_hartree .AND. rtbse_env%kernel_exchange) THEN
          CALL dbcsr_get_info(rtbse_env%bs_env%ri_rs%mat_phi_mu_l, nfullrows_total=n_grid)
          ALLOCATE (rtbse_env%hartree_diag_re(n_grid))
          ! only non-Hermitian input, a TDA stage or a TDA diagnostic probe, has an imaginary grid density
@@ -872,18 +1117,18 @@ CONTAINS
          END IF
       END IF
 
-      ! The RI-RS Hartree normally reuses the grid density harvested by the SEX kernel. With SEX
-      ! disabled but Hartree on, that diagonal is never produced, so the Hartree must rebuild the full
-      ! real-space density grid itself every RK4 stage - much slower. Warn once (this is a debug-only
-      ! configuration); the rebuild fallback lives in the use_sex branches of the Hartree kernels.
-      IF (rtbse_env%rirs_kernel .AND. (.NOT. rtbse_env%debug_disable_hartree) .AND. rtbse_env%debug_disable_sex) THEN
+      ! without the exchange kernel no grid density is built to reuse, so compute_hartree_ri_rs builds
+      ! φρφ^T for its diagonal at every RK4 stage; warn once
+      IF (rtbse_env%rirs_kernel .AND. rtbse_env%kernel_hartree .AND. .NOT. rtbse_env%kernel_exchange) THEN
          CALL cp_warn(__LOCATION__, &
-                      "RI-RS Hartree rebuilds the full density grid every RK4 stage because SEX is "// &
-                      "disabled (DEBUG_DISABLE_SEX) and no SEX-harvested diagonal is available to reuse. "// &
-                      "This slows down the Hartree computation considerably.")
+                      "DFT%REAL_TIME_PROPAGATION%RTBSE runs the Hartree kernel on the RI-RS grid without an "// &
+                      "exchange kernel (KERNEL%SCREENING NONE, the default of the header RPA): every RK4 stage "// &
+                      "then builds the full grid density for its diagonal alone, which an exchange kernel would "// &
+                      "provide from its own build. This costs run time, not accuracy, and EPS_FILTER_RHO has no "// &
+                      "effect. Without PROPERTIES%BANDSTRUCTURE%GW%AUTO_RI, KERNEL_RI AO avoids the grid")
       END IF
 
-      ! v_dbcsr serves the AO-RI Hartree and the AO-RI SEX (W = V + W^c assembly)
+      ! v_dbcsr serves the AO-RI Hartree and the AO-RI SEX (the W of KERNEL%SCREENING)
       IF (.NOT. rtbse_env%rirs_kernel) THEN
          CALL init_hartree(rtbse_env, rtbse_env%v_dbcsr)
       END IF
@@ -893,7 +1138,9 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Sets up the screened-exchange kernel the propagation and the diagnostic apply: on RI-RS
-!>        the W^0 grid kernel, on AO-RI W = V + W^c(ω=0) in w_dbcsr and its copy screened_dbt.
+!>        the W^0 grid kernel when the SEX kernel runs, on AO-RI the W of KERNEL%SCREENING in
+!>        w_dbcsr and its copy screened_dbt, W = V + W^c(ω=0) under SCREENED, V under BARE, αV
+!>        under ALPHA.
 !> \param rtbse_env RT-BSE environment
 !> \author Stepan Marek (09.24)
 !> \author Maximilian Graml (03.26)
@@ -901,38 +1148,45 @@ CONTAINS
    SUBROUTINE initialize_sex_selfenergy(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'initialize_sex_selfenergy'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'initialize_sex_selfenergy'
 
       INTEGER                                            :: handle
+      REAL(KIND=dp)                                      :: v_scale
 
       CALL timeset(routineN, handle)
 
-      ! W(omega=0) feeds the RI-RS W^0 grid and the AO-RI W of a GW reference; only some GW variants
-      ! keep it, and the static COHSEX, which does not, is refused before SCF
-      IF (rtbse_env%rirs_kernel .OR. rtbse_env%ham_reference_type == rtp_bse_ham_gw) THEN
+      ! W(ω=0) feeds the SEX kernel under SCREENED on both backends; only some GW variants keep
+      ! it, and the static COHSEX, which does not, is refused before SCF
+      IF (rtbse_env%kernel_exchange .AND. rtbse_env%screening == rtp_bse_screening_screened) THEN
          IF (.NOT. ASSOCIATED(rtbse_env%bs_env%fm_W_MIC_freq_zero%matrix_struct)) THEN
             CALL cp_abort(__LOCATION__, &
                           "Linearized RT-BSE needs, for its screened-exchange kernel, the screened "// &
                           "interaction W(omega=0), which the GW variant selected in "// &
-                          "PROPERTIES%BANDSTRUCTURE%GW did not build")
+                          "PROPERTIES%BANDSTRUCTURE%GW did not build: run a GW that keeps it, or set "// &
+                          "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL%SCREENING to BARE, ALPHA or NONE")
          END IF
       END IF
 
-      ! Make sure the RI-RS W0_grid kernel is available if we need it for SEX.
-      IF (rtbse_env%rirs_kernel) CALL rt_bse_ri_rs_ensure_W0_grid(rtbse_env, rtbse_env%qs_env)
+      ! the RI-RS W0 grid serves the SEX kernel only, so KERNEL RPA and SCREENING NONE skip its build
+      IF (rtbse_env%rirs_kernel .AND. rtbse_env%kernel_exchange) CALL rt_bse_ri_rs_ensure_W0_grid(rtbse_env, rtbse_env%qs_env)
 
       ! w_dbcsr and screened_dbt are needed for get_sigma routines (AO-RI path only).
-      ! For RI-RS the W = V + W^c kernel is on the real-space grid in rtbse_env%mat_W0_grid.
+      ! For RI-RS the W kernel of KERNEL%SCREENING is on the real-space grid in rtbse_env%mat_W0_grid.
       IF (.NOT. rtbse_env%rirs_kernel) THEN
-         IF (rtbse_env%ham_reference_type == rtp_bse_ham_gw) THEN
-            ! In a non-HF calculation, copy the actual correlation part of the interaction
+         ! the correlation W^c(ω=0) only under SCREENED; every other SCREENING keeps none
+         IF (rtbse_env%screening == rtp_bse_screening_screened) THEN
             CALL copy_fm_to_dbcsr(rtbse_env%bs_env%fm_W_MIC_freq_zero, rtbse_env%w_dbcsr)
          ELSE
-            ! In HF, correlation is set to zero
             CALL dbcsr_set(rtbse_env%w_dbcsr, 0.0_dp)
          END IF
-         ! W = V + W^c: add the bare Coulomb V, then copy W into screened_dbt
-         CALL dbcsr_add(rtbse_env%w_dbcsr, rtbse_env%v_dbcsr, 1.0_dp, 1.0_dp)
+         IF (rtbse_env%screening == rtp_bse_screening_alpha) THEN
+            v_scale = rtbse_env%alpha_screening
+         ELSE
+            v_scale = 1.0_dp
+         END IF
+         ! W_PQ = W^c_PQ(ω=0) + s V_PQ, W^c only under SCREENED, s = α under ALPHA, else 1;
+         ! v_dbcsr stays the Hartree's unscaled V
+         CALL dbcsr_add(rtbse_env%w_dbcsr, rtbse_env%v_dbcsr, 1.0_dp, v_scale)
          CALL dbt_copy_matrix_to_tensor(rtbse_env%w_dbcsr, rtbse_env%screened_dbt)
       END IF
 
@@ -953,7 +1207,7 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_start, rho_end
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'solve_rk4_timestep'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'solve_rk4_timestep'
 
       INTEGER                                            :: handle, i
 
@@ -1028,8 +1282,8 @@ CONTAINS
    SUBROUTINE do_rk4_stage(rtbse_env, rho_eval, rho_base, rho_end, result_weight, advance_weight)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_eval, rho_base, rho_end
-      REAL(kind=dp), INTENT(IN)                          :: result_weight
-      REAL(kind=dp), INTENT(IN), OPTIONAL                :: advance_weight
+      REAL(KIND=dp), INTENT(IN)                          :: result_weight
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: advance_weight
 
       INTEGER                                            :: i
 
@@ -1047,19 +1301,19 @@ CONTAINS
       CALL apply_liouvillian(rtbse_env, rho_eval, rtbse_env%eps_active, rtbse_env%rk4_coefficients)
       DO i = 1, rtbse_env%n_spin
          ! k = -i L(rho_eval)
-         CALL cp_cfm_scale(CMPLX(0.0_dp, -1.0_dp, kind=dp), rtbse_env%rk4_coefficients(i))
+         CALL cp_cfm_scale(CMPLX(0.0_dp, -1.0_dp, KIND=dp), rtbse_env%rk4_coefficients(i))
          ! keep the OV/VO response only, so OO/VV orbital-energy spreads stay out of the RK4 bound
          CALL mask_mo_block_ovvo(rtbse_env, rtbse_env%rk4_coefficients(i), i)
       END DO
       ! Fold each spin's k into the RK4 result and (unless last stage) form the next stage density.
       ! The dt factor lives here so the call sites carry the bare RK4 weights.
       DO i = 1, rtbse_env%n_spin
-         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rho_end(i), &
-                                   CMPLX(result_weight*rtbse_env%sim_dt, 0.0_dp, kind=dp), rtbse_env%rk4_coefficients(i))
+         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rho_end(i), &
+                                   CMPLX(result_weight*rtbse_env%sim_dt, 0.0_dp, KIND=dp), rtbse_env%rk4_coefficients(i))
          IF (PRESENT(advance_weight)) THEN
             CALL cp_cfm_to_cfm(rho_base(i), rtbse_env%rho_workspace(i))
-            CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%rho_workspace(i), &
-                                      CMPLX(advance_weight*rtbse_env%sim_dt, 0.0_dp, kind=dp), rtbse_env%rk4_coefficients(i))
+            CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%rho_workspace(i), &
+                                      CMPLX(advance_weight*rtbse_env%sim_dt, 0.0_dp, KIND=dp), rtbse_env%rk4_coefficients(i))
          END IF
       END DO
    END SUBROUTINE do_rk4_stage
@@ -1073,8 +1327,8 @@ CONTAINS
 !>        ρ^grid_ll' = sum_µν φ_µ(r_l) ρ_µν φ_ν(r_l'), ρ taken after EPS_FILTER_RHO's block filter.
 !>        On RI-RS with SEX and Hartree on, it sums the grid density n_l = ρ^grid_ll over spins for
 !>        build_shared_hartree: Re(n_l) into hartree_diag_re and, in TDA, whose OV-only input is
-!>        non-Hermitian, Im(n_l) into hartree_diag_im. With SEX off (debug_disable_sex) only the
-!>        staging runs.
+!>        non-Hermitian, Im(n_l) into hartree_diag_im. With SEX off (KERNEL%SCREENING NONE, the
+!>        default of the headers RPA and IPA) only the staging runs.
 !> \param rtbse_env RT-BSE environment; tda_active selects the mask, and hartree_diag_im, allocated
 !>        in TDA only, the Im harvest
 !> \param rho_stage Per-spin MO density: the RK4 stage density or the diagnostic's probe
@@ -1084,14 +1338,14 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_stage
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'build_shared_sex'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'build_shared_sex'
 
       INTEGER                                            :: handle, ispin
       LOGICAL                                            :: use_hartree, use_sex
 
       CALL timeset(routineN, handle)
-      use_hartree = .NOT. rtbse_env%debug_disable_hartree
-      use_sex = .NOT. rtbse_env%debug_disable_sex
+      use_hartree = rtbse_env%kernel_hartree
+      use_sex = rtbse_env%kernel_exchange
 
       ! Pre-zero the RI-RS spin-summed grid-diagonal accumulators (the SEX harvest target);
       ! the imaginary one exists only for TDA's non-Hermitian input.
@@ -1133,7 +1387,7 @@ CONTAINS
 !>        The imaginary channel runs only in TDA, whose OV-only input is non-Hermitian; on RI-RS
 !>        with SEX on it reads the hartree_diag_im build_shared_sex harvested. For ABBA's Hermitian
 !>        input Im(ρ) is antisymmetric and the Coulomb factors are symmetric, so V^H[Im(ρ)] = 0.
-!>        With Hartree off (debug_disable_hartree) it writes nothing.
+!>        With Hartree off (KERNEL IPA, or DEBUG_DISABLE_HARTREE) it writes nothing.
 !> \param rtbse_env RT-BSE environment; tda_active selects the imaginary channel, on the RI-RS
 !>        harvest arm through hartree_diag_im, allocated in TDA only
 !> \author Maximilian Graml (11.26)
@@ -1141,7 +1395,7 @@ CONTAINS
    SUBROUTINE build_shared_hartree(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'build_shared_hartree'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'build_shared_hartree'
 
       INTEGER                                            :: handle, ispin
       LOGICAL                                            :: use_hartree, use_sex
@@ -1153,8 +1407,8 @@ CONTAINS
       !   2. Otherwise: ρ^total_µν = sum_σ ρ_σ,µν
       !   3. V^H[ρ^total] on RI-RS or AO-RI, complex in TDA, real in ABBA
 
-      use_hartree = .NOT. rtbse_env%debug_disable_hartree
-      use_sex = .NOT. rtbse_env%debug_disable_sex
+      use_hartree = rtbse_env%kernel_hartree
+      use_sex = rtbse_env%kernel_exchange
       ! Shared cross-spin Hartree, emitted BARE (no spin_degeneracy — consumer scales g on output).
       ! RI-RS reuses the spin-summed grid diagonal; AO-RI contracts rho_total = sum_σ ρ_σ.
       ! ABBA's Hermitian input: real Hartree path (Im ≡ 0); TDA's non-Hermitian input: complex.
@@ -1167,10 +1421,10 @@ CONTAINS
                                                          rtbse_env%hartree_total_ao, n_im=rtbse_env%hartree_diag_im)
          ELSE
             ! 2. Otherwise: ρ^total_µν = sum_σ ρ_σ,µν
-            CALL cp_cfm_set_all(rtbse_env%rho_total_ao_scratch, CMPLX(0.0_dp, 0.0_dp, kind=dp))
+            CALL cp_cfm_set_all(rtbse_env%rho_total_ao_scratch, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
             DO ispin = 1, rtbse_env%n_spin
-               CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%rho_total_ao_scratch, &
-                                         CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%rho_ao_scratch(ispin))
+               CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%rho_total_ao_scratch, &
+                                         CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%rho_ao_scratch(ispin))
             END DO
             ! 3. V^H[ρ^total] on RI-RS or AO-RI, complex in TDA, real in ABBA
             IF (rtbse_env%rirs_kernel) THEN
@@ -1226,10 +1480,10 @@ CONTAINS
    SUBROUTINE apply_liouvillian(rtbse_env, drho, eps, l_drho)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: drho
-      REAL(kind=dp), DIMENSION(:, :), INTENT(IN)         :: eps
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: eps
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: l_drho
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'apply_liouvillian'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'apply_liouvillian'
 
       INTEGER                                            :: col_global, handle, i_local, ispin, &
                                                             j_local, ncol_local, nrow_local, &
@@ -1245,8 +1499,8 @@ CONTAINS
       !   3. Per spin: the AO kernel K_µν = Σ^SEX_µν + g V^H_µν
       !   4. Per spin: K in the MO basis, read out with (f_n - f_m), added to l_drho
 
-      use_hartree = .NOT. rtbse_env%debug_disable_hartree
-      use_sex = .NOT. rtbse_env%debug_disable_sex
+      use_hartree = rtbse_env%kernel_hartree
+      use_sex = rtbse_env%kernel_exchange
 
       ! 1. Per-spin SEX and the shared cross-spin bare Hartree of the masked input
       CALL build_shared_sex(rtbse_env, drho)
@@ -1261,7 +1515,7 @@ CONTAINS
             DO i_local = 1, nrow_local
                row_global = row_indices(i_local)
                l_drho(ispin)%local_data(i_local, j_local) = &
-                  CMPLX(eps(row_global, ispin) - eps(col_global, ispin), 0.0_dp, kind=dp)* &
+                  CMPLX(eps(row_global, ispin) - eps(col_global, ispin), 0.0_dp, KIND=dp)* &
                   drho(ispin)%local_data(i_local, j_local)
             END DO
          END DO
@@ -1270,11 +1524,11 @@ CONTAINS
          IF (use_sex) THEN
             CALL cp_cfm_to_cfm(rtbse_env%sigma_SEX_ao(ispin), rtbse_env%kernel_ao)
          ELSE
-            CALL cp_cfm_set_all(rtbse_env%kernel_ao, CMPLX(0.0_dp, 0.0_dp, kind=dp))
+            CALL cp_cfm_set_all(rtbse_env%kernel_ao, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
          END IF
          IF (use_hartree) THEN
-            CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%kernel_ao, &
-                                      CMPLX(rtbse_env%spin_degeneracy, 0.0_dp, kind=dp), &
+            CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%kernel_ao, &
+                                      CMPLX(rtbse_env%spin_degeneracy, 0.0_dp, KIND=dp), &
                                       rtbse_env%hartree_total_ao)
          END IF
          ! 4. Per spin: K in the MO basis, read out with (f_n - f_m), added to l_drho
@@ -1282,8 +1536,8 @@ CONTAINS
          CALL transform_ao_to_mo_covariant_cfm(rtbse_env, rtbse_env%kernel_ao, &
                                                rtbse_env%ham_workspace(1), ispin)
          CALL apply_kernel_readout(rtbse_env, rtbse_env%ham_workspace(1), ispin)
-         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), l_drho(ispin), &
-                                   CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%ham_workspace(1))
+         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), l_drho(ispin), &
+                                   CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%ham_workspace(1))
       END DO
       CALL timestop(handle)
    END SUBROUTINE apply_liouvillian
@@ -1304,7 +1558,7 @@ CONTAINS
       TYPE(cp_cfm_type), INTENT(INOUT)                   :: k_mo
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'apply_kernel_readout'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'apply_kernel_readout'
 
       INTEGER                                            :: handle
 
@@ -1313,8 +1567,8 @@ CONTAINS
          ! K <- K_ov + K_ov^†, the VO block from the conjugate transpose (scratch rho_delta_mo)
          CALL mask_mo_block_ov(rtbse_env, k_mo, ispin)
          CALL cp_cfm_transpose(k_mo, 'C', rtbse_env%rho_delta_mo)
-         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), k_mo, &
-                                   CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%rho_delta_mo)
+         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), k_mo, &
+                                   CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%rho_delta_mo)
       END IF
       ! k_mo_mn <- (f_n - f_m) K_mn
       CALL transform_mo_occupation_factor_diff_cfm(rtbse_env, k_mo, ispin)
@@ -1343,12 +1597,12 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE assemble_abba_blocks(rtbse_env, eps)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
-      REAL(kind=dp), DIMENSION(:, :), INTENT(IN)         :: eps
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: eps
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'assemble_abba_blocks'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'assemble_abba_blocks'
 
-      COMPLEX(kind=dp), ALLOCATABLE, DIMENSION(:, :)     :: ov_block
-      COMPLEX(kind=dp), DIMENSION(2)                     :: probe_ov
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: ov_block
+      COMPLEX(KIND=dp), DIMENSION(2)                     :: probe_ov
       INTEGER                                            :: b, handle, i_probe, j, k_col, k_local, &
                                                             n_ov_joint, n_probes, sigma_out, &
                                                             sigma_probe
@@ -1366,7 +1620,7 @@ CONTAINS
 
       ! 1. Probe values: e_ia in TDA, P and Q in ABBA
       ! OV element of each probe; the VO element of an ABBA probe is its conjugate, so P and Q are Hermitian
-      probe_ov = [CMPLX(1.0_dp, 0.0_dp, kind=dp), CMPLX(0.0_dp, 1.0_dp, kind=dp)]
+      probe_ov = [CMPLX(1.0_dp, 0.0_dp, KIND=dp), CMPLX(0.0_dp, 1.0_dp, KIND=dp)]
       IF (rtbse_env%tda_active) THEN
          n_probes = 1
       ELSE
@@ -1385,7 +1639,7 @@ CONTAINS
                DO i_probe = 1, n_probes
                   ! 3. Set the probe density, Hermitian in ABBA
                   DO sigma_out = 1, rtbse_env%n_spin
-                     CALL cp_cfm_set_all(rtbse_env%drho_probe(sigma_out), CMPLX(0.0_dp, 0.0_dp, kind=dp))
+                     CALL cp_cfm_set_all(rtbse_env%drho_probe(sigma_out), CMPLX(0.0_dp, 0.0_dp, KIND=dp))
                   END DO
                   CALL cp_cfm_set_element(rtbse_env%drho_probe(sigma_probe), &
                                           j - rtbse_env%first_active_mo + 1, &
@@ -1453,19 +1707,19 @@ CONTAINS
    SUBROUTINE check_abba_matrix(rtbse_env, abba_matrix, label, check_real)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), INTENT(IN)                      :: abba_matrix
-      CHARACTER(len=*), INTENT(IN)                       :: label
+      CHARACTER(LEN=*), INTENT(IN)                       :: label
       LOGICAL, INTENT(IN)                                :: check_real
 
       LOGICAL                                            :: rho_filtered
-      REAL(kind=dp)                                      :: residual_hermitian, residual_real
+      REAL(KIND=dp)                                      :: residual_hermitian, residual_real
 
-      ! EPS_FILTER_RHO filters the RI-RS probe density, which breaks the symmetries first
-      rho_filtered = rtbse_env%rirs_kernel .AND. rtbse_env%eps_filter_rho >= 0.0_dp
+      ! EPS_FILTER_RHO filters the RI-RS probe density, inside the SEX kernel, which breaks the symmetries first
+      rho_filtered = rtbse_env%rirs_kernel .AND. rtbse_env%kernel_exchange .AND. rtbse_env%eps_filter_rho >= 0.0_dp
 
       ! X^H - X
       CALL cp_cfm_transpose(abba_matrix, 'C', rtbse_env%eigvecs_pairs)
-      CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%eigvecs_pairs, &
-                                CMPLX(-1.0_dp, 0.0_dp, kind=dp), abba_matrix)
+      CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%eigvecs_pairs, &
+                                CMPLX(-1.0_dp, 0.0_dp, KIND=dp), abba_matrix)
       residual_hermitian = cp_cfm_norm(rtbse_env%eigvecs_pairs, 'M')
       IF (rtbse_env%unit_nr > 0) THEN
          WRITE (rtbse_env%unit_nr, '(A,T65,ES16.6)') &
@@ -1483,8 +1737,8 @@ CONTAINS
       IF (check_real) THEN
          ! X^T - X
          CALL cp_cfm_transpose(abba_matrix, 'T', rtbse_env%eigvecs_pairs)
-         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, kind=dp), rtbse_env%eigvecs_pairs, &
-                                   CMPLX(-1.0_dp, 0.0_dp, kind=dp), abba_matrix)
+         CALL cp_cfm_scale_and_add(CMPLX(1.0_dp, 0.0_dp, KIND=dp), rtbse_env%eigvecs_pairs, &
+                                   CMPLX(-1.0_dp, 0.0_dp, KIND=dp), abba_matrix)
          residual_real = cp_cfm_norm(rtbse_env%eigvecs_pairs, 'M')
          IF (rtbse_env%unit_nr > 0) THEN
             WRITE (rtbse_env%unit_nr, '(A,T65,ES16.6)') &
@@ -1514,7 +1768,7 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       INTEGER, INTENT(IN)                                :: eig_unit, n_ov_joint
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'print_liouvillian_spectrum'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'print_liouvillian_spectrum'
 
       INTEGER                                            :: handle, n
 
@@ -1559,13 +1813,13 @@ CONTAINS
    SUBROUTINE diagnose_liouvillian_eigenvalues(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'diagnose_liouvillian_eigenvalues'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'diagnose_liouvillian_eigenvalues'
 
-      CHARACTER(len=4)                                   :: mode_label
+      CHARACTER(LEN=4)                                   :: mode_label
       INTEGER                                            :: eig_unit, handle, ispin, n_ov_joint
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: n_act_occ, n_act_virt, n_ov, off
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_reference
-      REAL(kind=dp), DIMENSION(:), POINTER               :: eps_s
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eps_reference
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: eps_s
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
@@ -1623,15 +1877,15 @@ CONTAINS
       ! 3. Create the target blocks
       ! eigvecs_pairs receives the eigenvectors and the symmetry residuals of both modes
       CALL cp_cfm_create(rtbse_env%eigvecs_pairs, rtbse_env%fm_struct_ov_pairs)
-      CALL cp_cfm_set_all(rtbse_env%eigvecs_pairs, CMPLX(0.0_dp, 0.0_dp, kind=dp))
+      CALL cp_cfm_set_all(rtbse_env%eigvecs_pairs, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       IF (rtbse_env%tda_active) THEN
          CALL cp_cfm_create(rtbse_env%L_pairs, rtbse_env%fm_struct_ov_pairs)
-         CALL cp_cfm_set_all(rtbse_env%L_pairs, CMPLX(0.0_dp, 0.0_dp, kind=dp))
+         CALL cp_cfm_set_all(rtbse_env%L_pairs, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       ELSE
          CALL cp_cfm_create(rtbse_env%AmB_scratch, rtbse_env%fm_struct_ov_pairs)
          CALL cp_cfm_create(rtbse_env%ApB_scratch, rtbse_env%fm_struct_ov_pairs)
-         CALL cp_cfm_set_all(rtbse_env%AmB_scratch, CMPLX(0.0_dp, 0.0_dp, kind=dp))
-         CALL cp_cfm_set_all(rtbse_env%ApB_scratch, CMPLX(0.0_dp, 0.0_dp, kind=dp))
+         CALL cp_cfm_set_all(rtbse_env%AmB_scratch, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
+         CALL cp_cfm_set_all(rtbse_env%ApB_scratch, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       END IF
 
       ! 4. Assemble A (TDA) or A+B and A-B (ABBA)
@@ -1683,9 +1937,9 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       INTEGER, INTENT(IN)                                :: n_ov_joint
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'diagonalize_abba'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'diagonalize_abba'
 
-      COMPLEX(kind=dp), ALLOCATABLE, DIMENSION(:)        :: chol_pivot
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: chol_pivot
       INTEGER                                            :: chol_info, handle
 
       CALL timeset(routineN, handle)
@@ -1759,7 +2013,7 @@ CONTAINS
       TYPE(cp_fm_type)                                   :: fm_ao, fm_mo
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'transform_ao_to_mo_covariant_fm'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'transform_ao_to_mo_covariant_fm'
 
       INTEGER                                            :: handle
 
@@ -1790,7 +2044,7 @@ CONTAINS
       TYPE(cp_cfm_type)                                  :: cfm_ao, cfm_mo
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'transform_ao_to_mo_covariant_cfm'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'transform_ao_to_mo_covariant_cfm'
 
       INTEGER                                            :: handle
 
@@ -1826,7 +2080,7 @@ CONTAINS
       TYPE(cp_cfm_type)                                  :: cfm_mo, cfm_ao
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'transform_mo_to_ao_contravariant_cfm'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'transform_mo_to_ao_contravariant_cfm'
 
       INTEGER                                            :: handle
 
@@ -1873,11 +2127,11 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), INTENT(IN)                      :: mo_matrix
       INTEGER, INTENT(IN)                                :: ispin
-      COMPLEX(kind=dp), INTENT(IN)                       :: f_oo, f_ov, f_vo, f_vv
+      COMPLEX(KIND=dp), INTENT(IN)                       :: f_oo, f_ov, f_vo, f_vv
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'scale_mo_blocks'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'scale_mo_blocks'
 
-      COMPLEX(kind=dp)                                   :: factor
+      COMPLEX(KIND=dp)                                   :: factor
       INTEGER                                            :: handle, i_local, j_local, n_act_occ, &
                                                             ncol_local, nrow_local
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
@@ -1923,7 +2177,7 @@ CONTAINS
       TYPE(cp_cfm_type)                                  :: cfm
       INTEGER                                            :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'transform_mo_occupation_factor_diff_cfm'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'transform_mo_occupation_factor_diff_cfm'
 
       INTEGER                                            :: handle
 
@@ -1945,7 +2199,7 @@ CONTAINS
       TYPE(cp_cfm_type), INTENT(IN)                      :: cfm
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'mask_mo_block_ov'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'mask_mo_block_ov'
 
       INTEGER                                            :: handle
 
@@ -1967,7 +2221,7 @@ CONTAINS
       TYPE(cp_cfm_type), INTENT(IN)                      :: cfm
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'mask_mo_block_ovvo'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'mask_mo_block_ovvo'
 
       INTEGER                                            :: handle
 
@@ -1991,17 +2245,17 @@ CONTAINS
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type)                                  :: rho
       INTEGER, INTENT(IN)                                :: ispin
-      REAL(kind=dp), INTENT(IN)                          :: phase
+      REAL(KIND=dp), INTENT(IN)                          :: phase
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'rotate_rho_phase'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'rotate_rho_phase'
 
-      COMPLEX(kind=dp)                                   :: phase_ov
+      COMPLEX(KIND=dp)                                   :: phase_ov
       INTEGER                                            :: handle
 
       IF (rtbse_env%omega_shift <= 0.0_dp) RETURN
 
       CALL timeset(routineN, handle)
-      phase_ov = CMPLX(COS(phase), SIN(phase), kind=dp)
+      phase_ov = CMPLX(COS(phase), SIN(phase), KIND=dp)
       ! ρ_OV *= e^{+iφ}, ρ_VO *= e^{-iφ}
       CALL scale_mo_blocks(rtbse_env, rho, ispin, f_oo=z_one, f_ov=phase_ov, f_vo=CONJG(phase_ov), &
                            f_vv=z_one)
@@ -2021,10 +2275,10 @@ CONTAINS
    SUBROUTINE build_rho_lab(rtbse_env, rho_in, t_phys, rho_lab)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_in
-      REAL(kind=dp), INTENT(IN)                          :: t_phys
+      REAL(KIND=dp), INTENT(IN)                          :: t_phys
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho_lab
 
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'build_rho_lab'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'build_rho_lab'
 
       INTEGER                                            :: handle, i
 
@@ -2047,36 +2301,42 @@ CONTAINS
    END SUBROUTINE build_rho_lab
 
 ! **************************************************************************************************
-!> \brief Bridge the restart density from the previous run's active-MO gauge into this run's:
-!>        overlap-metric basis change  U_mn = sum_µν C2_µm S_µν C1_νn   (mo_active × mo_active),
-!>        then  ρ_mn ← sum_pq U_mp ρ_pq U_nq   (ρ ← U ρ U^T, U real orthogonal up to FP).
-!>        Exact under per-MO sign flips and degenerate-subspace rotations of the SCF solution.
-!>        Diagnostics per spin: max|U−1| (total gauge correction), sign-flip count, max off-diag
-!>        (degenerate rotation), max|U^T U−1| (representability loss; warn ≥1e-10, abort ≥1e-3),
-!>        max|U_OV| (occ/virt mixing; warn ≥1e-6). No-op (U=1) when the two gauges agree.
+!> \brief Bridges the restart density from the active-MO basis of the run that wrote it into this
+!>        run's: U_mn = sum_µν C2_µm S_µν C1_νn, then the response only,
+!>        ρ_mn ← ρ^0_mn + sum_pq U_mp (ρ - ρ^0)_pq U_nq, since ρ^0_mn = f_m δ_mn is the ground state
+!>        of either run in its own basis; C1, C2 the active MOs of the writing run and of this one,
+!>        S the AO overlap, f_m 1 on occupied and 0 on virtual MOs. Exact under sign flips and
+!>        rotations of degenerate MOs; prints max|U - 1| and max|U^T U - 1|.
 !> \param rtbse_env RT-BSE environment
 ! **************************************************************************************************
    SUBROUTINE apply_restart_basis_bridge(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'apply_restart_basis_bridge'
-      COMPLEX(kind=dp), PARAMETER :: c_one = CMPLX(1.0_dp, 0.0_dp, kind=dp), &
-         c_zero = CMPLX(0.0_dp, 0.0_dp, kind=dp)
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'apply_restart_basis_bridge'
+      COMPLEX(KIND=dp), PARAMETER :: c_one = CMPLX(1.0_dp, 0.0_dp, KIND=dp), &
+         c_zero = CMPLX(0.0_dp, 0.0_dp, KIND=dp)
 
       INTEGER                                            :: handle, i, i_glob, i_mo, ii, j_glob, &
                                                             j_mo, jj, n_flip, ncol_local, &
                                                             nrow_local
       INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
-      REAL(kind=dp)                                      :: dev_ident, dev_offdiag, dev_ov, &
+      REAL(KIND=dp)                                      :: dev_ident, dev_offdiag, dev_ov, &
                                                             dev_unitary
-      REAL(kind=dp), ALLOCATABLE, DIMENSION(:)           :: u_diag
-      REAL(kind=dp), CONTIGUOUS, DIMENSION(:, :), &
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: u_diag
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:, :), &
          POINTER                                         :: u_data
       TYPE(cp_fm_type)                                   :: SC_old
       TYPE(cp_fm_type), DIMENSION(:), POINTER            :: C_old
 
       CALL timeset(routineN, handle)
 
+      ! Steps:
+      !   1. Read the previous run's active MOs C1
+      !   2. Form the basis change U = C2^T S C1 per spin
+      !   3. Diagnose U: print its deviations, warn or abort
+      !   4. Bridge only the response ρ - ρ^0 into this run's gauge
+
+      ! 1. Read the previous run's active MOs C1
       NULLIFY (C_old)
       ALLOCATE (C_old(rtbse_env%n_spin))
       DO i = 1, rtbse_env%n_spin
@@ -2088,6 +2348,7 @@ CONTAINS
       ALLOCATE (u_diag(rtbse_env%mo_active))
 
       DO i = 1, rtbse_env%n_spin
+         ! 2. Form the basis change U = C2^T S C1 per spin
          ! S C1 : [S C1]_µn = sum_ν S_µν C1_νn
          CALL parallel_gemm("N", "N", rtbse_env%n_ao, rtbse_env%mo_active, rtbse_env%n_ao, &
                             1.0_dp, rtbse_env%S_fm, C_old(i), 0.0_dp, SC_old)
@@ -2095,7 +2356,8 @@ CONTAINS
          CALL parallel_gemm("T", "N", rtbse_env%mo_active, rtbse_env%mo_active, rtbse_env%n_ao, &
                             1.0_dp, rtbse_env%C_active(i), SC_old, 0.0_dp, rtbse_env%real_workspace_mo(1))
 
-         ! Diagnostics on U (local blocks + global MAX reduction; diagonal is gathered globally)
+         ! 3. Diagnose U: print its deviations, warn or abort
+         ! local blocks + global MAX reduction; the diagonal is gathered globally
          CALL cp_fm_get_diag(rtbse_env%real_workspace_mo(1), u_diag)
          n_flip = COUNT(u_diag < 0.0_dp)
          CALL cp_fm_get_info(rtbse_env%real_workspace_mo(1), nrow_local=nrow_local, ncol_local=ncol_local, &
@@ -2157,19 +2419,28 @@ CONTAINS
             CALL cp_warn(__LOCATION__, &
                          "Restart basis bridge: representability loss above 1e-10 - active windows differ slightly.")
          END IF
-         ! 1e-6 floor: benign SCF reconvergence gives ~1e-9 occ/virt gauge noise (the bridge maps it
+         ! 1e-6 floor: benign SCF reconvergence gives 1e-8 to 2e-7 occ/virt gauge noise (the bridge maps it
          ! correctly either way); only a genuine occupation-structure change reaches this threshold.
          IF (dev_ov >= 1.0e-6_dp) THEN
             CALL cp_warn(__LOCATION__, &
                          "Restart basis bridge: occupied/virtual mixing above 1e-6 - occupation structure changed.")
          END IF
 
-         ! ρ ← U ρ U^T : lift U to complex, [Uρ]_mn = sum_p U_mp ρ_pn, then ρ_mn = sum_q [Uρ]_mq U_nq
+         ! 4. Bridge only the response ρ - ρ^0 into this run's gauge
+         ! ρ^0_mn = f_m δ_mn into the scratch rho_workspace(3); U ρ^0 U^T - ρ^0 would propagate as a coherence
+         CALL cp_cfm_set_all(rtbse_env%rho_workspace(3), c_zero, c_one)
+         CALL scale_mo_blocks(rtbse_env, rtbse_env%rho_workspace(3), i, &
+                              f_oo=c_one, f_ov=c_zero, f_vo=c_zero, f_vv=c_zero)
+         CALL cp_cfm_scale_and_add(c_one, rtbse_env%rho(i), -c_one, rtbse_env%rho_workspace(3))
+         ! ρ - ρ^0 ← U (ρ - ρ^0) U^T : lift U to complex, [U(ρ-ρ^0)]_mn = sum_p U_mp (ρ-ρ^0)_pn, then
+         ! (ρ-ρ^0)_mn = sum_q [U(ρ-ρ^0)]_mq U_nq
          CALL cp_fm_to_cfm(msourcer=rtbse_env%real_workspace_mo(1), mtarget=rtbse_env%rho_workspace(1))
          CALL cp_cfm_gemm('N', 'N', rtbse_env%mo_active, rtbse_env%mo_active, rtbse_env%mo_active, &
                           c_one, rtbse_env%rho_workspace(1), rtbse_env%rho(i), c_zero, rtbse_env%rho_workspace(2))
          CALL cp_cfm_gemm('N', 'C', rtbse_env%mo_active, rtbse_env%mo_active, rtbse_env%mo_active, &
                           c_one, rtbse_env%rho_workspace(2), rtbse_env%rho_workspace(1), c_zero, rtbse_env%rho(i))
+         ! ρ_mn ← ρ^0_mn + [U (ρ - ρ^0) U^T]_mn
+         CALL cp_cfm_scale_and_add(c_one, rtbse_env%rho(i), c_one, rtbse_env%rho_workspace(3))
       END DO
 
       DEALLOCATE (u_diag)
@@ -2198,7 +2469,7 @@ CONTAINS
       TYPE(cp_cfm_type), INTENT(IN)                      :: rho_cfm
       TYPE(cp_cfm_type)                                  :: v_cfm
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'get_hartree_complex'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'get_hartree_complex'
 
       INTEGER                                            :: handle
 
@@ -2247,11 +2518,11 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE build_dipole_source(rtbse_env, field_vec, source, ispin)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
-      REAL(kind=dp), DIMENSION(3), INTENT(IN)            :: field_vec
+      REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: field_vec
       TYPE(cp_cfm_type), INTENT(INOUT)                   :: source
       INTEGER, INTENT(IN)                                :: ispin
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'build_dipole_source'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'build_dipole_source'
 
       INTEGER                                            :: handle, k
 
@@ -2289,11 +2560,11 @@ CONTAINS
    SUBROUTINE apply_delta_pulse_mo(rtbse_env)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'apply_delta_pulse_mo'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'apply_delta_pulse_mo'
 
       INTEGER                                            :: handle, i
-      REAL(kind=dp)                                      :: metric
-      REAL(kind=dp), DIMENSION(3)                        :: field_vec
+      REAL(KIND=dp)                                      :: metric
+      REAL(KIND=dp), DIMENSION(3)                        :: field_vec
 
       CALL timeset(routineN, handle)
 
@@ -2331,11 +2602,11 @@ CONTAINS
    SUBROUTINE get_electron_number_mo(rtbse_env, rho, electron_n_re)
       TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho
-      REAL(kind=dp), DIMENSION(:), INTENT(OUT)           :: electron_n_re
+      REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: electron_n_re
 
-      CHARACTER(len=*), PARAMETER :: routineN = 'get_electron_number_mo'
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'get_electron_number_mo'
 
-      COMPLEX(kind=dp), ALLOCATABLE, DIMENSION(:)        :: rho_diag
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: rho_diag
       INTEGER                                            :: handle, j
 
       CALL timeset(routineN, handle)
@@ -2343,7 +2614,7 @@ CONTAINS
       DO j = 1, rtbse_env%n_spin
          CALL cp_cfm_get_diag(rho(j), rho_diag)
          ! N_e^σ = spin_degeneracy * Tr[ρ^σ] (g=2 closed shell; 1 per channel open shell)
-         electron_n_re(j) = SUM(REAL(rho_diag, kind=dp))*rtbse_env%spin_degeneracy
+         electron_n_re(j) = SUM(REAL(rho_diag, KIND=dp))*rtbse_env%spin_degeneracy
       END DO
       DEALLOCATE (rho_diag)
 

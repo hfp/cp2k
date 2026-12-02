@@ -25,6 +25,8 @@ MODULE kpoint_coulomb_2c
         dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_p_type, &
         dbcsr_release_p, dbcsr_set, dbcsr_type, dbcsr_type_no_symmetry
    USE cp_dbcsr_contrib,                ONLY: dbcsr_reserve_all_blocks
+   USE cp_fm_types,                     ONLY: cp_fm_get_info,&
+                                              cp_fm_type
    USE gamma,                           ONLY: init_md_ftable
    USE generic_shg_integrals,           ONLY: int_operators_r12_ab_shg
    USE generic_shg_integrals_init,      ONLY: contraction_matrix_shg
@@ -32,13 +34,15 @@ MODULE kpoint_coulomb_2c
                                               dp_size
    USE kpoint_types,                    ONLY: get_kpoint_info,&
                                               kpoint_type
-   USE mathconstants,                   ONLY: fourpi,&
+   USE mathconstants,                   ONLY: euler,&
+                                              fourpi,&
                                               gaussi,&
                                               pi,&
                                               twopi,&
                                               z_one,&
                                               z_zero
-   USE mathlib,                         ONLY: gauss_legendre,&
+   USE mathlib,                         ONLY: expint,&
+                                              gauss_legendre,&
                                               vector_product
    USE message_passing,                 ONLY: mp_para_env_type
    USE orbital_pointers,                ONLY: indco,&
@@ -54,10 +58,14 @@ MODULE kpoint_coulomb_2c
 
    PRIVATE
 
-   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'kpoint_coulomb_2c'
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'kpoint_coulomb_2c'
 
    PUBLIC :: build_2c_coulomb_matrix_kp, build_2c_coulomb_matrix_kp_dense, &
              add_ewald_reciprocal
+
+   INTERFACE add_ewald_reciprocal
+      MODULE PROCEDURE add_ewald_dense, add_ewald_reciprocal_fm
+   END INTERFACE
 
 ! **************************************************************************************************
 
@@ -83,9 +91,12 @@ CONTAINS
 !> \param operator_type ...
 !> \param ikp_start ...
 !> \param ikp_end ...
+!> \param omega range-separation parameter ω (1/bohr) of the operators erf(ωr)/r and
+!>        erfc(ωr)/r (operator_verf, operator_verfc); not used by the other operators
 ! **************************************************************************************************
    SUBROUTINE build_2c_coulomb_matrix_kp(matrix_v_kp, kpoints, basis_type, cell, particle_set, qs_kind_set, &
-                                         atomic_kind_set, size_lattice_sum, operator_type, ikp_start, ikp_end)
+                                         atomic_kind_set, size_lattice_sum, operator_type, ikp_start, ikp_end, &
+                                         omega)
 
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_v_kp
       TYPE(kpoint_type), POINTER                         :: kpoints
@@ -96,6 +107,7 @@ CONTAINS
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       INTEGER                                            :: size_lattice_sum, operator_type, &
                                                             ikp_start, ikp_end
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: omega
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'build_2c_coulomb_matrix_kp'
 
@@ -108,7 +120,7 @@ CONTAINS
 
       CALL lattice_sum(matrix_v_kp, kpoints, basis_type, cell, particle_set, &
                        qs_kind_set, atomic_kind_set, size_lattice_sum, matrix_v_L_tmp, &
-                       operator_type, ikp_start, ikp_end)
+                       operator_type, ikp_start, ikp_end, omega)
 
       CALL deallocate_tmp(matrix_v_L_tmp)
 
@@ -130,10 +142,11 @@ CONTAINS
 !> \param operator_type ...
 !> \param ikp_start ...
 !> \param ikp_end ...
+!> \param omega range-separation parameter for the erf/erfc operators
 ! **************************************************************************************************
    SUBROUTINE lattice_sum(matrix_v_kp, kpoints, basis_type, cell, particle_set, &
                           qs_kind_set, atomic_kind_set, size_lattice_sum, matrix_v_L_tmp, &
-                          operator_type, ikp_start, ikp_end)
+                          operator_type, ikp_start, ikp_end, omega)
 
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_v_kp
       TYPE(kpoint_type), POINTER                         :: kpoints
@@ -145,6 +158,7 @@ CONTAINS
       INTEGER                                            :: size_lattice_sum
       TYPE(dbcsr_type), POINTER                          :: matrix_v_L_tmp
       INTEGER                                            :: operator_type, ikp_start, ikp_end
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: omega
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'lattice_sum'
 
@@ -184,13 +198,12 @@ CONTAINS
                             k_z > z_max .OR. k_z < z_min) CYCLE
 
                         vec_s = [REAL(i_x, dp), REAL(j_y, dp), REAL(k_z, dp)]
-
                         vec_L = MATMUL(hmat, vec_s)
 
                         ! Compute (P 0 | Q vec_L) and store it in matrix_v_L_tmp
                         CALL compute_v_transl(matrix_v_L_tmp, blocks_v_L, vec_L, particle_set, &
                                               qs_kind_set, atomic_kind_set, basis_type, cell, &
-                                              operator_type)
+                                              operator_type, omega)
 
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             SHARED(blocks_v_L, blocks_v_L_store) &
@@ -209,30 +222,23 @@ CONTAINS
 
                ! add exp(iq*vec_L) * (P 0 | Q vec_L) to V_PQ(q)
                DO ik = ikp_start, ikp_end
-
                   ! coskl and sinkl are identical for all i_x_outer, j_y_outer, k_z_outer
                   coskl = COS(twopi*DOT_PRODUCT(vec_s(1:3), kpoints%xkp(1:3, ik)))
                   sinkl = SIN(twopi*DOT_PRODUCT(vec_s(1:3), kpoints%xkp(1:3, ik)))
 
                   DO i_block = 1, SIZE(blocks_v_L)
-
                      blocks_v_kp(ik, 1, i_block)%block(:, :) = blocks_v_kp(ik, 1, i_block)%block(:, :) &
                                                                + coskl*blocks_v_L_store(i_block)%block(:, :)
                      blocks_v_kp(ik, 2, i_block)%block(:, :) = blocks_v_kp(ik, 2, i_block)%block(:, :) &
                                                                + sinkl*blocks_v_L_store(i_block)%block(:, :)
-
                   END DO
-
                END DO
 
                DO i_block = 1, SIZE(blocks_v_L)
-
                   blocks_v_L_store(i_block)%block(:, :) = 0.0_dp
-
                END DO
 
                CALL timestop(handle2)
-
             END DO
          END DO
       END DO
@@ -270,27 +276,16 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       DO ik = ikp_start, ikp_end
-
          DO i_real_im = 1, 2
-
             i_block = 1
-
             CALL dbcsr_iterator_start(iter, matrix_v_kp(ik, i_real_im)%matrix)
-
             DO WHILE (dbcsr_iterator_blocks_left(iter))
-
                CALL dbcsr_iterator_next_block(iter, row, col, data_block)
-
                data_block(:, :) = blocks_v_kp(ik, i_real_im, i_block)%block(:, :)
-
                i_block = i_block + 1
-
             END DO
-
             CALL dbcsr_iterator_stop(iter)
-
          END DO
-
       END DO
 
       CALL timestop(handle)
@@ -308,9 +303,10 @@ CONTAINS
 !> \param basis_type ...
 !> \param cell ...
 !> \param operator_type ...
+!> \param omega range-separation parameter for the erf/erfc operators
 ! **************************************************************************************************
    SUBROUTINE compute_v_transl(matrix_v_L_tmp, blocks_v_L, vec_L, particle_set, &
-                               qs_kind_set, atomic_kind_set, basis_type, cell, operator_type)
+                               qs_kind_set, atomic_kind_set, basis_type, cell, operator_type, omega)
 
       TYPE(dbcsr_type), POINTER                          :: matrix_v_L_tmp
       TYPE(two_d_util_type), ALLOCATABLE, DIMENSION(:)   :: blocks_v_L
@@ -321,6 +317,7 @@ CONTAINS
       CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
       TYPE(cell_type), POINTER                           :: cell
       INTEGER                                            :: operator_type
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: omega
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'compute_v_transl'
 
@@ -366,7 +363,7 @@ CONTAINS
 
          CALL int_operators_r12_ab_shg(operator_type, blocks_v_L(i_block)%block, rab=rab_L, &
                                        fba=basis_set_a, fbb=basis_set_b, scona_shg=contr_a, sconb_shg=contr_b, &
-                                       calculate_forces=.FALSE.)
+                                       omega=omega, calculate_forces=.FALSE.)
 
          i_block = i_block + 1
 
@@ -451,38 +448,24 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       nblocks = 0
-
       CALL dbcsr_iterator_start(iter, matrix_v_L_tmp)
-
       DO WHILE (dbcsr_iterator_blocks_left(iter))
-
          CALL dbcsr_iterator_next_block(iter, row, col, data_block)
-
          nblocks = nblocks + 1
-
       END DO
-
       CALL dbcsr_iterator_stop(iter)
 
       ALLOCATE (blocks_v_L(nblocks))
-
       i_block = 1
-
       CALL dbcsr_iterator_start(iter, matrix_v_L_tmp)
-
       DO WHILE (dbcsr_iterator_blocks_left(iter))
-
          CALL dbcsr_iterator_next_block(iter, row, col, data_block)
-
          ALLOCATE (blocks_v_L(i_block)%block(SIZE(data_block, 1), SIZE(data_block, 2)))
          blocks_v_L(i_block)%block = 0.0_dp
 
          i_block = i_block + 1
-
       END DO
-
       CALL dbcsr_iterator_stop(iter)
-
       CALL timestop(handle)
 
    END SUBROUTINE allocate_blocks_v_L
@@ -510,45 +493,27 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       nblocks = 0
-
       CALL dbcsr_iterator_start(iter, matrix_v_kp(ikp_start, 1)%matrix)
-
       DO WHILE (dbcsr_iterator_blocks_left(iter))
-
          CALL dbcsr_iterator_next_block(iter, row, col, data_block)
-
          nblocks = nblocks + 1
-
       END DO
-
       CALL dbcsr_iterator_stop(iter)
 
       ALLOCATE (blocks_v_kp(ikp_start:ikp_end, SIZE(matrix_v_kp, 2), nblocks))
-
       DO ik = ikp_start, ikp_end
-
          DO i_real_img = 1, SIZE(matrix_v_kp, 2)
-
             i_block = 1
-
             CALL dbcsr_iterator_start(iter, matrix_v_kp(ik, i_real_img)%matrix)
-
             DO WHILE (dbcsr_iterator_blocks_left(iter))
-
                CALL dbcsr_iterator_next_block(iter, row, col, data_block)
-
                ALLOCATE (blocks_v_kp(ik, i_real_img, i_block)%block(SIZE(data_block, 1), &
                                                                     SIZE(data_block, 2)))
                blocks_v_kp(ik, i_real_img, i_block)%block = 0.0_dp
-
                i_block = i_block + 1
-
             END DO
-
             CALL dbcsr_iterator_stop(iter)
-
          END DO
-
       END DO
 
       CALL timestop(handle)
@@ -583,64 +548,25 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'get_factor_and_xyz_min_max'
 
       INTEGER                                            :: handle, nkp
-      INTEGER, DIMENSION(3)                              :: periodic
+      INTEGER, DIMENSION(3)                              :: extent, hi, lo, periodic
 
       CALL timeset(routineN, handle)
 
       CALL get_kpoint_info(kpoints, nkp_grid=nkp_grid, nkp=nkp)
       CALL get_cell(cell=cell, h=hmat, periodic=periodic)
 
-      IF (periodic(1) == 0) THEN
-         CPASSERT(nkp_grid(1) == 1)
-      END IF
-      IF (periodic(2) == 0) THEN
-         CPASSERT(nkp_grid(2) == 1)
-      END IF
-      IF (periodic(3) == 0) THEN
-         CPASSERT(nkp_grid(3) == 1)
-      END IF
-
-      IF (MODULO(nkp_grid(1), 2) == 1) THEN
-         factor = 3**(size_lattice_sum - 1)
-      ELSE IF (MODULO(nkp_grid(1), 2) == 0) THEN
-         factor = 2**(size_lattice_sum - 1)
-      END IF
-
-      IF (MODULO(nkp_grid(1), 2) == 1) THEN
-         x_min = -(factor*nkp_grid(1) - 1)/2
-         x_max = (factor*nkp_grid(1) - 1)/2
-      ELSE IF (MODULO(nkp_grid(1), 2) == 0) THEN
-         x_min = -factor*nkp_grid(1)/2
-         x_max = factor*nkp_grid(1)/2 - 1
-      END IF
-      IF (periodic(1) == 0) THEN
-         x_min = 0
-         x_max = 0
-      END IF
-
-      IF (MODULO(nkp_grid(2), 2) == 1) THEN
-         y_min = -(factor*nkp_grid(2) - 1)/2
-         y_max = (factor*nkp_grid(2) - 1)/2
-      ELSE IF (MODULO(nkp_grid(2), 2) == 0) THEN
-         y_min = -factor*nkp_grid(2)/2
-         y_max = factor*nkp_grid(2)/2 - 1
-      END IF
-      IF (periodic(2) == 0) THEN
-         y_min = 0
-         y_max = 0
-      END IF
-
-      IF (MODULO(nkp_grid(3), 2) == 1) THEN
-         z_min = -(factor*nkp_grid(3) - 1)/2
-         z_max = (factor*nkp_grid(3) - 1)/2
-      ELSE IF (MODULO(nkp_grid(3), 2) == 0) THEN
-         z_min = -factor*nkp_grid(3)/2
-         z_max = factor*nkp_grid(3)/2 - 1
-      END IF
-      IF (periodic(3) == 0) THEN
-         z_min = 0
-         z_max = 0
-      END IF
+      CPASSERT(ALL(periodic /= 0 .OR. nkp_grid == 1))
+      ! SIZE_LATTICE_SUM uses the first mesh dimension to scale the image box in all directions.
+      factor = (2 + MODULO(nkp_grid(1), 2))**(size_lattice_sum - 1)
+      extent = factor*nkp_grid
+      lo = -((extent - MODULO(nkp_grid, 2))/2)*periodic
+      hi = ((extent - 1)/2)*periodic
+      x_min = lo(1)
+      x_max = hi(1)
+      y_min = lo(2)
+      y_max = hi(2)
+      z_min = lo(3)
+      z_max = hi(3)
 
       CALL timestop(handle)
 
@@ -1193,209 +1119,351 @@ CONTAINS
 !> \param basis_type ...
 !> \param omega range-separation parameter of the Ewald splitting
 ! **************************************************************************************************
-   SUBROUTINE add_ewald_reciprocal(V_k, qs_env, local_q, basis_type, omega)
+   SUBROUTINE add_ewald_dense(V_k, qs_env, local_q, basis_type, omega)
       COMPLEX(KIND=dp), INTENT(INOUT)                    :: V_k(:, :, :)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       REAL(KIND=dp), INTENT(IN)                          :: local_q(:, :)
       CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
       REAL(KIND=dp), INTENT(IN)                          :: omega
 
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'add_ewald_reciprocal'
-      INTEGER, PARAMETER                                 :: n_block = 128
+      CPASSERT(SIZE(local_q, 1) == 3 .AND. SIZE(local_q, 2) == SIZE(V_k, 3))
+      IF (SIZE(V_k, 3) == 0) RETURN
+      CALL sum_ewald_reciprocal(qs_env, basis_type, omega, local_q, V_k=V_k)
+   END SUBROUTINE add_ewald_dense
 
-      COMPLEX(KIND=dp), ALLOCATABLE                      :: fourier_basis(:, :), scaled_basis(:, :)
-      INTEGER                                            :: bounds(3), handle, idim, ikp_local, ix, &
-                                                            iy, iz, n_atom, n_bf, n_col
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: bf_end, bf_start
-      REAL(KIND=dp)                                      :: cutoff, p(3), p2, prefactor, q(3), &
-                                                            reciprocal(3, 3)
-      TYPE(cell_type), POINTER                           :: cell
-      TYPE(particle_type), POINTER                       :: particles(:)
-      TYPE(qs_kind_type), POINTER                        :: qs_kinds(:)
+! **************************************************************************************************
+!> \brief Add the reciprocal Gamma matrix directly to the locally owned rows and columns.
+!> \param fm_V distributed matrix
+!> \param qs_env QS environment
+!> \param basis_type basis of the matrix
+!> \param omega Ewald parameter
+! **************************************************************************************************
+   SUBROUTINE add_ewald_reciprocal_fm(fm_V, qs_env, basis_type, omega)
+      TYPE(cp_fm_type), INTENT(IN)                       :: fm_V
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
+      REAL(KIND=dp), INTENT(IN)                          :: omega
+
+      REAL(KIND=dp), PARAMETER                           :: gamma_q(3, 1) = 0.0_dp
+
+      CALL sum_ewald_reciprocal(qs_env, basis_type, omega, gamma_q, fm_V=fm_V)
+   END SUBROUTINE add_ewald_reciprocal_fm
+
+! **************************************************************************************************
+!> \brief Reciprocal Coulomb sum in one, two or three periodic directions. Split each Fourier
+!>        product into the analytic charge term and the even residual in the free directions.
+!>        The wire uses E1(p^2/(4 omega^2))/L and the slab uses 2 pi erfc(p/(2 omega))/(A p).
+!>        Each q owner updates its dense matrix. At Gamma an FM owner updates just its local block.
+!> \param qs_env QS environment
+!> \param basis_type basis for the matrix
+!> \param omega Ewald parameter
+!> \param local_q fractional wave vectors (one zero vector for an FM matrix)
+!> \param V_k locally owned complex matrices
+!> \param fm_V distributed real matrix at Gamma
+! **************************************************************************************************
+   SUBROUTINE sum_ewald_reciprocal(qs_env, basis_type, omega, local_q, V_k, fm_V)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
+      REAL(KIND=dp), INTENT(IN)                          :: omega, local_q(:, :)
+      COMPLEX(KIND=dp), INTENT(INOUT), OPTIONAL          :: V_k(:, :, :)
+      TYPE(cp_fm_type), INTENT(IN), OPTIONAL             :: fm_V
+
+      TYPE column_pairs
+         COMPLEX(KIND=dp), ALLOCATABLE :: left(:, :), right(:, :)
+         REAL(KIND=dp), ALLOCATABLE    :: rows(:, :), cols(:, :)
+      END TYPE column_pairs
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'sum_ewald_reciprocal'
+      INTEGER :: axis(3), handle, i, iq, lmax, natom, nb, nc, ndim, nr, nangle, nrad, batch_size
+      INTEGER, ALLOCATABLE :: bf_start(:), bf_end(:)
+      INTEGER, DIMENSION(:), POINTER :: row_indices, col_indices
+      LOGICAL, ALLOCATABLE :: atom_needed(:)
+      LOGICAL :: distributed
+      REAL(KIND=dp) :: a(3, 3), b(3, 3), normal(3), tangent(3), origin(3), low(3), high(3), &
+                       angle, coord(3), cutoff, measure, span
+      REAL(KIND=dp), ALLOCATABLE :: directions(:, :), nodes(:), weights(:)
+      TYPE(cell_type), POINTER :: cell
+      TYPE(particle_type), POINTER :: particles(:)
+      TYPE(qs_kind_type), POINTER :: qs_kinds(:)
 
       CALL timeset(routineN, handle)
-      CPASSERT(SIZE(local_q, 1) == 3)
-      CPASSERT(SIZE(local_q, 2) == SIZE(V_k, 3))
-      IF (SIZE(local_q, 2) == 0) THEN
-         CALL timestop(handle)
-         RETURN
+      CPASSERT(omega > 0.0_dp)
+      CALL get_qs_env(qs_env, cell=cell, particle_set=particles, qs_kind_set=qs_kinds)
+      CALL get_basis_sizes(qs_env, natom, basis_type, bf_start, bf_end, nb)
+      ndim = COUNT(cell%perd /= 0)
+      CPASSERT(ndim >= 1 .AND. ndim <= 3)
+      axis(1:ndim) = PACK([1, 2, 3], cell%perd /= 0)
+      a = 0.0_dp
+      a(:, 1:ndim) = cell%hmat(:, axis(1:ndim))
+      b = 0.0_dp
+      distributed = PRESENT(fm_V)
+      nr = nb
+      nc = nb
+      IF (distributed) THEN
+         CALL cp_fm_get_info(fm_V, nrow_local=nr, ncol_local=nc, row_indices=row_indices, col_indices=col_indices)
+         IF (nr == 0 .OR. nc == 0) THEN
+            CALL timestop(handle)
+            RETURN
+         END IF
+         ALLOCATE (atom_needed(SIZE(particles)))
+         DO i = 1, natom
+            atom_needed(i) = ANY(row_indices(1:nr) >= bf_start(i) .AND. row_indices(1:nr) <= bf_end(i)) .OR. &
+                             ANY(col_indices(1:nc) >= bf_start(i) .AND. col_indices(1:nc) <= bf_end(i))
+         END DO
+      END IF
+      lmax = basis_lmax(qs_kinds, basis_type)
+      cutoff = 2.0_dp*omega*SQRT(ewald_tail_exponent + ewald_lmax_margin*REAL(lmax, dp))
+      batch_size = MERGE(64, 192, distributed)
+      IF (ndim == 3) THEN
+         measure = cell%deth
+         b = twopi*TRANSPOSE(cell%h_inv)
+         batch_size = 128
+         nrad = 0
+         nangle = 0
+      ELSE IF (ndim == 2) THEN
+         normal = vector_product(a(:, 1), a(:, 2))
+         measure = NORM2(normal)
+         CPASSERT(measure > 0.0_dp)
+         normal = normal/measure
+         b(:, 1) = twopi*vector_product(a(:, 2), normal)/measure
+         b(:, 2) = twopi*vector_product(normal, a(:, 1))/measure
+         nrad = batch_size
+         nangle = 1
+         ALLOCATE (directions(3, 1))
+         directions(:, 1) = normal
+      ELSE
+         measure = NORM2(a(:, 1))
+         CPASSERT(measure > 0.0_dp)
+         normal = a(:, 1)/measure
+         b(:, 1) = twopi*normal/measure
+         tangent = 0.0_dp
+         tangent(MINLOC(ABS(normal), DIM=1)) = 1.0_dp
+         tangent = vector_product(normal, tangent)
+         tangent = tangent/NORM2(tangent)
+         ! On a transverse ring the phase oscillates by up to k times the transverse diameter.
+         origin = particles(1)%r
+         low = 0.0_dp
+         high = 0.0_dp
+         DO i = 1, SIZE(particles)
+            coord = particles(i)%r - origin
+            coord = coord - DOT_PRODUCT(coord, normal)*normal
+            low = MIN(low, coord)
+            high = MAX(high, coord)
+         END DO
+         span = NORM2(high - low)
+         nangle = MAX(16, CEILING(cutoff*span) + lmax + 16)
+         nrad = MAX(96, CEILING(cutoff*span) + 2*lmax + 32)
+         ALLOCATE (directions(3, nangle))
+         DO i = 1, nangle
+            angle = pi*REAL(i - 1, dp)/REAL(nangle, dp)
+            directions(:, i) = COS(angle)*tangent + SIN(angle)*vector_product(normal, tangent)
+         END DO
+      END IF
+      IF (ndim < 3) THEN
+         ALLOCATE (nodes(nrad), weights(nrad))
+         CALL gauss_legendre(nrad, nodes, weights)
+         nodes(:) = 0.5_dp*(nodes + 1.0_dp)
+         weights(:) = 0.5_dp*weights
       END IF
 
-      CALL get_qs_env(qs_env, cell=cell, particle_set=particles, qs_kind_set=qs_kinds)
-      CALL get_basis_sizes(qs_env, n_atom, basis_type, bf_start, bf_end, n_bf)
-      IF (COUNT(cell%perd /= 0) == 2) THEN
-         CALL add_ewald_reciprocal_2d(V_k, qs_env, local_q, basis_type, omega, bf_start, bf_end)
+      ! Dense work is distributed over q points. At Gamma, parallelize the terms for its single q point.
+      IF (distributed) THEN
+         CALL accumulate_q(1)
       ELSE
-         CPASSERT(COUNT(cell%perd /= 0) == 3)
-         reciprocal = twopi*TRANSPOSE(cell%h_inv)
-         cutoff = 2.0_dp*omega*SQRT(ewald_tail_exponent + ewald_lmax_margin*basis_lmax(qs_kinds, basis_type))
-         ! Each thread handles its own k points of this rank and adds n_block momenta p per GEMM.
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(V_k, local_q, cell, reciprocal, cutoff, omega, &
-!$OMP                 particles, qs_kinds, basis_type, bf_start, bf_end, n_bf) &
-!$OMP          PRIVATE(ikp_local, q, idim, bounds, ix, iy, iz, p, p2, prefactor, n_col, &
-!$OMP                  fourier_basis, scaled_basis)
-         ALLOCATE (fourier_basis(n_bf, n_block), scaled_basis(n_bf, n_block))
-!$OMP DO SCHEDULE(DYNAMIC)
-         DO ikp_local = 1, SIZE(local_q, 2)
-            q = local_q(:, ikp_local)
-            DO idim = 1, 3
-               bounds(idim) = CEILING(cutoff*NORM2(cell%hmat(:, idim))/twopi + ABS(q(idim)))
-            END DO
-            n_col = 0
-            DO ix = -bounds(1), bounds(1)
-               DO iy = -bounds(2), bounds(2)
-                  DO iz = -bounds(3), bounds(3)
-                     p = MATMUL(reciprocal, q + REAL([ix, iy, iz], dp))
-                     p2 = SUM(p*p)
-                     IF (p2 > cutoff**2) CYCLE
-                     n_col = n_col + 1
-                     CALL gaussian_basis_fourier(p, particles, qs_kinds, cell, basis_type, &
-                                                 bf_start, bf_end, fourier_basis(:, n_col))
-                     IF (p2 <= 0.0_dp) THEN
-                        prefactor = -pi/(cell%deth*omega**2)
-                     ELSE
-                        prefactor = fourpi*EXP(-p2/(4.0_dp*omega**2))/(cell%deth*p2)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(DYNAMIC) SHARED(local_q) PRIVATE(iq)
+         DO iq = 1, SIZE(local_q, 2)
+            CALL accumulate_q(iq)
+         END DO
+!$OMP END PARALLEL DO
+      END IF
+      CALL timestop(handle)
+
+   CONTAINS
+
+! **************************************************************************************************
+!> \brief Accumulate the reciprocal Ewald contribution for one local q point.
+!> \param iq index in local_q
+! **************************************************************************************************
+      RECURSIVE SUBROUTINE accumulate_q(iq)
+         INTEGER, INTENT(IN)                                :: iq
+
+         COMPLEX(KIND=dp), ALLOCATABLE                      :: f0(:), minus(:), plus(:)
+         INTEGER                                            :: count_nodes, first, ia, ir, ix, iy, &
+                                                               iz, j, n(3), nt, slot
+         REAL(KIND=dp)                                      :: factors(128), head, k, p(3), p2, &
+                                                               pnorm, q(3), scale, sym, t, umax, &
+                                                               w, waves(3, 128)
+         TYPE(column_pairs)                                 :: pairs
+
+         IF (ANY(ABS(local_q(:, iq)) > 0.0_dp .AND. cell%perd == 0)) THEN
+            CPABORT("Transfer along a nonperiodic direction")
+         END IF
+         q = 0.0_dp
+         q(1:ndim) = local_q(axis(1:ndim), iq)
+         n = CEILING(cutoff*NORM2(a, DIM=1)/twopi + ABS(q))
+         nt = MERGE(batch_size, 4*batch_size + 1, ndim == 3)
+         IF (distributed) THEN
+            ALLOCATE (pairs%rows(nr, 2*nt), pairs%cols(nc, 2*nt))
+         ELSE
+            ALLOCATE (pairs%left(nb, nt), pairs%right(nb, nt))
+         END IF
+         ALLOCATE (f0(nb), plus(nb), minus(nb))
+         IF (ndim == 3) THEN
+            ! Collect the G vectors inside the sphere and update the matrix in panels.
+            nt = 0
+            DO ix = -n(1), n(1)
+               DO iy = -n(2), n(2)
+                  DO iz = -n(3), n(3)
+                     p = MATMUL(b, q + REAL([ix, iy, iz], dp))
+                     p2 = DOT_PRODUCT(p, p)
+                     IF (p2 <= cutoff**2) THEN
+                        nt = nt + 1
+                        waves(:, nt) = p
+                        IF (p2 <= 0.0_dp) THEN
+                           factors(nt) = -pi/(measure*omega**2)
+                        ELSE
+                           factors(nt) = fourpi*EXP(-p2/(4.0_dp*omega**2))/(measure*p2)
+                        END IF
                      END IF
-                     scaled_basis(:, n_col) = prefactor*fourier_basis(:, n_col)
-                     IF (n_col == n_block) THEN
-                        CALL zgemm('N', 'C', n_bf, n_bf, n_col, z_one, scaled_basis, n_bf, &
-                                   fourier_basis, n_bf, z_one, V_k(:, :, ikp_local), n_bf)
-                        n_col = 0
-                     END IF
+                     IF (nt < batch_size .AND. ANY([ix, iy, iz] /= n)) CYCLE
+                     IF (nt == 0) CYCLE
+!$OMP PARALLEL DO IF(distributed) DEFAULT(NONE) SHARED(nt, waves, factors, particles, qs_kinds, cell, &
+!$OMP           basis_type, bf_start, bf_end, atom_needed, pairs) PRIVATE(j, plus)
+                     DO j = 1, nt
+                        CALL gaussian_basis_fourier(waves(:, j), particles, qs_kinds, cell, basis_type, &
+                                                    bf_start, bf_end, plus, atom_needed)
+                        CALL add_term(pairs, j, factors(j), plus, plus)
+                     END DO
+!$OMP END PARALLEL DO
+                     CALL ewald_flush_batch(pairs, nt, iq)
+                     nt = 0
                   END DO
                END DO
             END DO
-            CALL zgemm('N', 'C', n_bf, n_bf, n_col, z_one, scaled_basis, n_bf, &
-                       fourier_basis, n_bf, z_one, V_k(:, :, ikp_local), n_bf)
-         END DO
-!$OMP END DO
-         DEALLOCATE (fourier_basis, scaled_basis)
-!$OMP END PARALLEL
-      END IF
-
-      CALL timestop(handle)
-
-   END SUBROUTINE add_ewald_reciprocal
-
-! **************************************************************************************************
-!> \brief Reciprocal 2D Ewald Coulomb matrix for any pair of periodic cell axes.
-!> The momentum perpendicular to their plane is integrated continuously.
-!> \param V_k ...
-!> \param qs_env ...
-!> \param local_q Fractional q coordinates in the local order of V_k.
-!> \param basis_type ...
-!> \param omega ...
-!> \param bf_start ...
-!> \param bf_end ...
-! **************************************************************************************************
-   SUBROUTINE add_ewald_reciprocal_2d(V_k, qs_env, local_q, basis_type, omega, bf_start, bf_end)
-      COMPLEX(KIND=dp), INTENT(INOUT)                    :: V_k(:, :, :)
-      TYPE(qs_environment_type), POINTER                 :: qs_env
-      REAL(KIND=dp), INTENT(IN)                          :: local_q(:, :)
-      CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
-      REAL(KIND=dp), INTENT(IN)                          :: omega
-      INTEGER, INTENT(IN)                                :: bf_start(:), bf_end(:)
-
-      INTEGER, PARAMETER                                 :: n_kz = 192
-
-      COMPLEX(KIND=dp), ALLOCATABLE                      :: f_minus(:), f_plus(:), f_zero(:), &
-                                                            left(:, :), right(:, :)
-      INTEGER                                            :: free_axis, i_col, ikp_local, inode, ix, &
-                                                            iy, n_bf, nx, ny, periodic_axis(2)
-      REAL(KIND=dp)                                      :: a1(3), a2(3), area, b1(3), b2(3), &
-                                                            cutoff, factor, kz, nodes(n_kz), &
-                                                            normal(3), p(3), pnorm, q(3), weight, &
-                                                            weights(n_kz)
-      TYPE(cell_type), POINTER                           :: cell
-      TYPE(particle_type), POINTER                       :: particles(:)
-      TYPE(qs_kind_type), POINTER                        :: qs_kinds(:)
-
-      CALL get_qs_env(qs_env, cell=cell, &
-                      particle_set=particles, qs_kind_set=qs_kinds)
-      CPASSERT(COUNT(cell%perd /= 0) == 2)
-      periodic_axis = PACK([1, 2, 3], cell%perd /= 0)
-      free_axis = FINDLOC(cell%perd, 0, DIM=1)
-      a1 = cell%hmat(:, periodic_axis(1))
-      a2 = cell%hmat(:, periodic_axis(2))
-      normal = vector_product(a1, a2)
-      area = NORM2(normal)
-      CPASSERT(area > 0.0_dp)
-      normal = normal/area
-      b1 = twopi*vector_product(a2, normal)/area
-      b2 = twopi*vector_product(normal, a1)/area
-      n_bf = SIZE(V_k, 1)
-      cutoff = 2.0_dp*omega*SQRT(ewald_tail_exponent + ewald_lmax_margin*basis_lmax(qs_kinds, basis_type))
-      ! Legendre nodes and weights on [0, cutoff] for the free momentum.
-      CALL gauss_legendre(n_kz, nodes, weights)
-      nodes(:) = 0.5_dp*cutoff*(nodes + 1.0_dp)
-      weights(:) = 0.5_dp*cutoff*weights
-      ! Each thread handles its own k points of this rank and adds all terms of one momentum p
-      ! as SUM_i left_i right_i^H in one GEMM.
-!$OMP PARALLEL DEFAULT(NONE) &
-!$OMP          SHARED(V_k, local_q, free_axis, periodic_axis, cutoff, &
-!$OMP                 a1, a2, b1, b2, normal, area, omega, nodes, weights, particles, qs_kinds, cell, basis_type, &
-!$OMP                 bf_start, bf_end, n_bf) &
-!$OMP          PRIVATE(ikp_local, q, nx, ny, ix, iy, p, pnorm, factor, inode, kz, weight, i_col, &
-!$OMP                  f_zero, f_plus, f_minus, left, right)
-      ALLOCATE (f_zero(n_bf), f_plus(n_bf), f_minus(n_bf), left(n_bf, 4*n_kz + 1), right(n_bf, 4*n_kz + 1))
-!$OMP DO SCHEDULE(DYNAMIC)
-      DO ikp_local = 1, SIZE(local_q, 2)
-         q = local_q(:, ikp_local)
-         IF (ABS(q(free_axis)) > 0.0_dp) THEN
-            CPABORT('2D reciprocal transfer has a nonzero nonperiodic component')
+            RETURN
          END IF
-         nx = CEILING(cutoff*NORM2(a1)/twopi + ABS(q(periodic_axis(1))))
-         ny = CEILING(cutoff*NORM2(a2)/twopi + ABS(q(periodic_axis(2))))
-         DO ix = -nx, nx
-            DO iy = -ny, ny
-               p = b1*(q(periodic_axis(1)) + REAL(ix, dp)) + &
-                   b2*(q(periodic_axis(2)) + REAL(iy, dp))
+         DO iy = -n(2), n(2)
+            DO ix = -n(1), n(1)
+               ! At Gamma the conjugate wave gives the same real matrix contribution.
+               IF (distributed .AND. (iy < 0 .OR. (iy == 0 .AND. ix < 0))) CYCLE
+               p = b(:, 1)*(q(1) + REAL(ix, dp)) + b(:, 2)*(q(2) + REAL(iy, dp))
                pnorm = NORM2(p)
                IF (pnorm > cutoff) CYCLE
-               CALL gaussian_basis_fourier(p, particles, qs_kinds, cell, basis_type, &
-                                           bf_start, bf_end, f_zero)
-               IF (pnorm <= 0.0_dp) THEN
-                  ! As in 3D, the singular 2π/(A p) of p = 0 is left to the Γ correction and
-                  ! only the regular remainder of 2π erfc(p/(2ω))/(A p) is kept.
-                  factor = -2.0_dp*SQRT(pi)/(area*omega)
+               sym = 1.0_dp
+               IF (distributed .AND. pnorm > 0.0_dp) sym = 2.0_dp
+               p2 = pnorm**2
+               IF (ndim == 2) THEN
+                  IF (pnorm <= 0.0_dp) THEN
+                     head = -2.0_dp*SQRT(pi)/(measure*omega)
+                  ELSE
+                     head = twopi*ERFC(pnorm/(2.0_dp*omega))/(measure*pnorm)
+                  END IF
                ELSE
-                  factor = twopi*ERFC(pnorm/(2.0_dp*omega))/(area*pnorm)
+                  ! Subtract -2 log(2 |sin(q L/2)|)/L in the charged channel only.
+                  IF (pnorm <= 0.0_dp) THEN
+                     head = (2.0_dp*LOG(2.0_dp*omega*measure) - euler)/measure
+                  ELSE
+                     head = expint(1, p2/(4.0_dp*omega**2))/measure
+                  END IF
                END IF
-               left(:, 1) = factor*f_zero
-               right(:, 1) = f_zero
-               DO inode = 1, n_kz
-                  kz = nodes(inode)
-                  CALL gaussian_basis_fourier(p + kz*normal, particles, qs_kinds, cell, &
-                                              basis_type, bf_start, bf_end, f_plus)
-                  CALL gaussian_basis_fourier(p - kz*normal, particles, qs_kinds, cell, &
-                                              basis_type, bf_start, bf_end, f_minus)
-                  weight = 2.0_dp*weights(inode)* &
-                           EXP(-(pnorm**2 + kz**2)/(4.0_dp*omega**2))/ &
-                           (area*(pnorm**2 + kz**2))
-                  ! Expand the even-in-kz residual before the outer products.
-                  ! Direct subtraction of three large matrices loses precision
-                  ! near q=0, where their common denominator is small.
-                  ! With d_+- = f_+- - f_0: f_0 (d_+ + d_-)^H + (d_+ + d_-) f_0^H + d_+ d_+^H + d_- d_-^H.
-                  i_col = 4*inode - 2
-                  right(:, i_col + 2) = f_plus - f_zero
-                  right(:, i_col + 3) = f_minus - f_zero
-                  right(:, i_col) = right(:, i_col + 2) + right(:, i_col + 3)
-                  right(:, i_col + 1) = f_zero
-                  left(:, i_col) = weight*f_zero
-                  left(:, i_col + 1) = weight*right(:, i_col)
-                  left(:, i_col + 2) = weight*right(:, i_col + 2)
-                  left(:, i_col + 3) = weight*right(:, i_col + 3)
+               CALL gaussian_basis_fourier(p, particles, qs_kinds, cell, basis_type, bf_start, bf_end, f0, atom_needed)
+               scale = 1.0_dp
+               umax = 0.0_dp
+               IF (ndim == 1) THEN
+                  ! k = scale sinh(u) resolves the radial denominator near the origin.
+                  scale = MAX(pnorm, cutoff/(64.0_dp*REAL(nrad, dp)))
+                  umax = ASINH(cutoff/scale)
+               END IF
+               DO first = 1, nangle*nrad, batch_size
+                  count_nodes = MIN(batch_size, nangle*nrad - first + 1)
+                  nt = 4*count_nodes
+                  IF (first == 1) THEN
+                     nt = nt + 1
+                     CALL add_term(pairs, nt, sym*head, f0, f0)
+                  END IF
+!$OMP PARALLEL DO IF(distributed) DEFAULT(NONE) SCHEDULE(STATIC) &
+!$OMP    SHARED(count_nodes, first, nrad, nodes, weights, directions, p, p2, ndim, measure, omega, &
+!$OMP           cutoff, sym, scale, umax, nangle, particles, qs_kinds, cell, basis_type, bf_start, &
+!$OMP           bf_end, atom_needed, f0, pairs) PRIVATE(ir, ia, j, k, w, t, slot, plus, minus)
+                  DO j = 1, count_nodes
+                     ir = MODULO(first + j - 2, nrad) + 1
+                     ia = (first + j - 2)/nrad + 1
+                     IF (ndim == 2) THEN
+                        k = cutoff*nodes(ir)
+                        w = 2.0_dp*sym*cutoff*weights(ir)/(measure*(p2 + k*k))
+                     ELSE
+                        t = umax*nodes(ir)
+                        k = scale*SINH(t)
+                        w = sym*weights(ir)*umax*scale*COSH(t)*k/((p2 + k*k)*measure*REAL(nangle, dp))
+                     END IF
+                     w = w*EXP(-(p2 + k*k)/(4.0_dp*omega**2))
+                     CALL gaussian_basis_fourier(p + k*directions(:, ia), particles, qs_kinds, cell, basis_type, &
+                                                 bf_start, bf_end, plus, atom_needed)
+                     CALL gaussian_basis_fourier(p - k*directions(:, ia), particles, qs_kinds, cell, basis_type, &
+                                                 bf_start, bf_end, minus, atom_needed)
+                     ! Expand the paired residual about f0 before forming outer products.
+                     plus(:) = plus - f0
+                     minus(:) = minus - f0
+                     slot = 4*j - 3
+                     CALL add_term(pairs, slot + 2, w, plus, plus)
+                     CALL add_term(pairs, slot + 3, w, minus, minus)
+                     plus(:) = plus + minus
+                     CALL add_term(pairs, slot, w, f0, plus)
+                     CALL add_term(pairs, slot + 1, w, plus, f0)
+                  END DO
+!$OMP END PARALLEL DO
+                  CALL ewald_flush_batch(pairs, nt, iq)
                END DO
-               CALL zgemm('N', 'C', n_bf, n_bf, 4*n_kz + 1, z_one, left, n_bf, right, n_bf, &
-                          z_one, V_k(:, :, ikp_local), n_bf)
             END DO
          END DO
-      END DO
-!$OMP END DO
-      DEALLOCATE (f_zero, f_plus, f_minus, left, right)
-!$OMP END PARALLEL
-   END SUBROUTINE add_ewald_reciprocal_2d
+
+      END SUBROUTINE accumulate_q
+
+! **************************************************************************************************
+!> \brief Store one weighted outer product in the panels for the selected matrix layout.
+!> \param pairs batch of column pairs
+!> \param j term index
+!> \param weight factor multiplying the product
+!> \param x left vector
+!> \param y conjugate right vector
+! **************************************************************************************************
+      PURE SUBROUTINE add_term(pairs, j, weight, x, y)
+         TYPE(column_pairs), INTENT(INOUT)                  :: pairs
+         INTEGER, INTENT(IN)                                :: j
+         REAL(KIND=dp), INTENT(IN)                          :: weight
+         COMPLEX(KIND=dp), INTENT(IN)                       :: x(:), y(:)
+
+         IF (distributed) THEN
+            pairs%rows(:, 2*j - 1) = weight*REAL(x(row_indices(1:nr)), dp)
+            pairs%rows(:, 2*j) = weight*AIMAG(x(row_indices(1:nr)))
+            pairs%cols(:, 2*j - 1) = REAL(y(col_indices(1:nc)), dp)
+            pairs%cols(:, 2*j) = AIMAG(y(col_indices(1:nc)))
+         ELSE
+            pairs%left(:, j) = CMPLX(weight*REAL(x, dp), weight*AIMAG(x), KIND=dp)
+            pairs%right(:, j) = y
+         END IF
+      END SUBROUTINE add_term
+
+! **************************************************************************************************
+!> \brief Apply the n assembled rank-one terms to the selected matrix.
+!> \param pairs column panels
+!> \param nt number of terms
+!> \param iq owned matrix
+! **************************************************************************************************
+      SUBROUTINE ewald_flush_batch(pairs, nt, iq)
+         TYPE(column_pairs), INTENT(IN)                     :: pairs
+         INTEGER, INTENT(IN)                                :: nt, iq
+
+         IF (distributed) THEN
+            CALL dgemm('N', 'T', nr, nc, 2*nt, 1.0_dp, pairs%rows, nr, pairs%cols, nc, &
+                       1.0_dp, fm_V%local_data, SIZE(fm_V%local_data, 1))
+         ELSE
+            CALL zgemm('N', 'C', nb, nb, nt, z_one, pairs%left, nb, pairs%right, nb, &
+                       z_one, V_k(:, :, iq), nb)
+         END IF
+      END SUBROUTINE ewald_flush_batch
+
+   END SUBROUTINE sum_ewald_reciprocal
 
 ! **************************************************************************************************
 !> \brief Largest angular momentum of a basis type over all kinds.
@@ -1428,9 +1496,11 @@ CONTAINS
 !> \param bf_start ...
 !> \param bf_end ...
 !> \param values ...
+!> \param atom_mask (optional) evaluate only the functions of the atoms flagged .TRUE.; the
+!>        others are left at zero
 ! **************************************************************************************************
    SUBROUTINE gaussian_basis_fourier(p, particles, qs_kinds, cell, basis_type, &
-                                     bf_start, bf_end, values)
+                                     bf_start, bf_end, values, atom_mask)
       REAL(KIND=dp), INTENT(IN)                          :: p(3)
       TYPE(particle_type), POINTER                       :: particles(:)
       TYPE(qs_kind_type), POINTER                        :: qs_kinds(:)
@@ -1438,6 +1508,7 @@ CONTAINS
       CHARACTER(LEN=*), INTENT(IN)                       :: basis_type
       INTEGER, INTENT(IN)                                :: bf_start(:), bf_end(:)
       COMPLEX(KIND=dp), INTENT(OUT)                      :: values(:)
+      LOGICAL, INTENT(IN), OPTIONAL                      :: atom_mask(:)
 
       COMPLEX(KIND=dp)                                   :: phase
       COMPLEX(KIND=dp), ALLOCATABLE                      :: moments(:, :), primitive(:)
@@ -1448,6 +1519,9 @@ CONTAINS
 
       values = z_zero
       DO iatom = 1, SIZE(particles)
+         IF (PRESENT(atom_mask)) THEN
+            IF (.NOT. atom_mask(iatom)) CYCLE
+         END IF
          ikind = particles(iatom)%atomic_kind%kind_number
          CALL get_qs_kind(qs_kinds(ikind), basis_set=basis, basis_type=basis_type)
          centre = pbc(particles(iatom)%r, cell)
