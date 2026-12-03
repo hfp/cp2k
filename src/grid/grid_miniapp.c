@@ -96,25 +96,14 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "Error: Could not parse cycles.\n");
     return 1;
   }
-  const char *const filename = argv[iarg++];
-  const bool task_list = grid_replay_is_task_list(filename);
-  if (task_list && (batch || !collocate)) {
-    fprintf(stderr, "Error: A task list is replayed as recorded.\n");
-    return 1;
-  }
-
   cp_mpi_init(&argc, &argv);
   offload_set_chosen_device(0);
   grid_library_init();
   grid_library_set_config(config.backend, config.validate, config.apply_cutoff,
                           config.dump, config.deterministic);
 
-  // Results of a task list do not accumulate over cycles.
-  const double tolerance = relative_tolerance * (task_list ? 1 : cycles);
-  const bool success = task_list
-                           ? grid_replay_task_list(filename, cycles, tolerance)
-                           : grid_replay(filename, cycles, collocate, batch,
-                                         cycles_per_block, tolerance);
+  const bool success = grid_replay(argv[iarg++], cycles, collocate, batch,
+                                   cycles_per_block, relative_tolerance);
   if (success) {
     grid_library_print_stats(0 /*fortran_comm*/, &print_func, 0 /*rank*/);
     offload_mempool_stats_print(0 /*fortran_comm*/, &print_func, 0 /*rank*/);

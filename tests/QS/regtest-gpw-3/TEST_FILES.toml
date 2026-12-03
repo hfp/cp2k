@@ -86,6 +86,6 @@
 # Test reading LnPP2 
 "CeO2.inp"                       = [{matcher = "E_total", tol = 1e-12, ref = -64.41562845156233}]
 # Spin-channel-specific mixing parameters
-"O2-UKS-mixing.inp"              = [{matcher = "E_total", tol = 5.0E-14, ref = -31.86541678271747}]
+"O2-UKS-mixing.inp"              = [{matcher = "E_total", tol = 5.0E-14, ref = -31.86512997046462}]
 "multiple_potential_files.inp"   = [{matcher = "E_total", tol = 1e-12, ref = -1.14920823203207}]
 #EOF

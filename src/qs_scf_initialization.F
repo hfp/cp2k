@@ -33,12 +33,8 @@ MODULE qs_scf_initialization
                                               cp_fm_transpose,&
                                               cp_fm_triangular_invert
    USE cp_fm_cholesky,                  ONLY: cp_fm_cholesky_decompose
-   USE cp_fm_diag,                      ONLY: FM_DIAG_TYPE_CUSOLVER,&
-                                              choose_eigv_solver,&
-                                              cp_fm_power,&
-                                              cusolver_n_min,&
-                                              diag_type,&
-                                              direct_generalized_diagonalization
+   USE cp_fm_diag,                      ONLY: choose_eigv_solver,&
+                                              cp_fm_power
    USE cp_fm_pool_types,                ONLY: cp_fm_pool_p_type,&
                                               fm_pool_get_el_struct
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
@@ -67,12 +63,13 @@ MODULE qs_scf_initialization
         diag_block_krylov, diag_filter_matrix, diag_ot, diag_standard, diag_update_method_adiis, &
         direct_p_mix, external_density_guess, gfn2xtb, kerker_mix, modified_broy_mix, &
         multisec_mix, new_pulay_mix, no_mix, ot2cdft, outer_scf_none, plus_u_lowdin, &
-        plus_u_tensorial, pulay_mix, smeagol_runtype_emtransport, wfi_frozen_method_nr, &
-        wfi_ps_method_nr, wfi_use_guess_method_nr
+        plus_u_tensorial, pulay_mix, restart_guess, smeagol_runtype_emtransport, &
+        wfi_frozen_method_nr, wfi_ps_method_nr, wfi_use_guess_method_nr
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
+   USE kpoint_io,                       ONLY: read_kpoints_restart
    USE kpoint_types,                    ONLY: get_kpoint_info,&
                                               kpoint_clear_scf_smat,&
                                               kpoint_type
@@ -106,6 +103,7 @@ MODULE qs_scf_initialization
    USE qs_kind_types,                   ONLY: get_qs_kind,&
                                               qs_kind_type,&
                                               set_qs_kind
+   USE qs_kpoint_density_state,         ONLY: kpoint_density_state_restore
    USE qs_ks_types,                     ONLY: qs_ks_did_change
    USE qs_matrix_pools,                 ONLY: mpools_get
    USE qs_mixing_utils,                 ONLY: charge_mixing_init,&
@@ -899,16 +897,6 @@ CONTAINS
          CASE (diag_standard)
             scf_env%method = general_diag_method_nr
             scf_env%needs_ortho = (.NOT. has_unit_metric) .AND. (.NOT. do_kpoints)
-            IF (diag_type == FM_DIAG_TYPE_CUSOLVER .AND. &
-                direct_generalized_diagonalization .AND. &
-                scf_control%level_shift == 0.0_dp .AND. &
-                scf_env%cholesky_method /= cholesky_off .AND. &
-                scf_env%cholesky_method /= cholesky_dbcsr) THEN
-               CALL get_mo_set(mos(1), nao=nao)
-               IF (nao >= cusolver_n_min) THEN
-                  scf_env%needs_ortho = .FALSE.
-               END IF
-            END IF
             IF (has_unit_metric) THEN
                scf_env%method = special_diag_method_nr
             END IF
@@ -1369,15 +1357,18 @@ CONTAINS
 
       INTEGER                                            :: extrapolation_method_nr, handle, ispin, &
                                                             nmo, output_unit
-      LOGICAL                                            :: do_harris, do_kpoints, orthogonal_wf
+      LOGICAL                                            :: do_harris, do_kpoints, natom_mismatch, &
+                                                            orthogonal_wf
       REAL(KIND=dp), POINTER                             :: auxiliary(:, :)
       TYPE(cp_fm_type), POINTER                          :: mo_coeff
       TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dbcsr_p_type), POINTER                        :: rho_ao_kp(:, :)
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(harris_type), POINTER                         :: harris_env
       TYPE(kpoint_type), POINTER                         :: kpoints
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
       TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(particle_type), POINTER                       :: restart_particles(:)
       TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(rho_atom_type), DIMENSION(:), POINTER         :: rho_atom
 
@@ -1393,6 +1384,25 @@ CONTAINS
                       dft_control=dft_control, &
                       do_kpoints=do_kpoints, &
                       para_env=para_env)
+
+      IF (do_kpoints) THEN
+         CALL get_qs_env(qs_env, kpoints=kpoints)
+         IF (ALLOCATED(kpoints%native_density)) THEN
+            CPASSERT(.NOT. qs_env%harris_method)
+            IF (.NOT. kpoints%native_density_seeded .AND. scf_control%density_guess == restart_guess) THEN
+               CALL get_qs_env(qs_env, particle_set=restart_particles)
+               CALL qs_rho_get(rho, rho_ao_kp=rho_ao_kp)
+               CALL read_kpoints_restart(rho_ao_kp, kpoints, scf_env%scf_work1, SIZE(restart_particles), &
+                                         para_env, 0, section_vals_get_subs_vals(qs_env%input, "DFT"), &
+                                         natom_mismatch, allow_missing=.TRUE.)
+            END IF
+            CALL kpoint_density_state_restore(kpoints)
+            CALL qs_rho_update_rho(rho, qs_env=qs_env)
+            CALL qs_ks_did_change(qs_env%ks_env, rho_changed=.TRUE.)
+            CALL timestop(handle)
+            RETURN
+         END IF
+      END IF
 
       do_harris = qs_env%harris_method
       IF (do_harris .AND. scf_control%density_guess == external_density_guess) THEN

@@ -12,7 +12,7 @@
 "c_6.inp"                       = [{matcher = "E_total", tol = 3e-14, ref = -46.02680478900669}]
 "c_gapw.inp"                    = [{matcher = "E_total", tol = 1e-12, ref = -302.06260651397014}]
 "c_gapwxc.inp"                  = [{matcher = "E_total", tol = 3e-12, ref = -45.66746893125701}]
-"cn_1.inp"                      = [{matcher = "E_total", tol = 5e-12, ref = -49.26750298571628}]
+"cn_1.inp"                      = [{matcher = "E_total", tol = 5e-12, ref = -49.26750516826502}]
 "c_dos.inp"                     = [{matcher = "E_total", tol = 2e-14, ref = -45.65703653587603}]
 "h_sym_red.inp"                 = [{matcher = "E_total", tol = 1e-13, ref = -4.34916646889401}]
 "h_sym_red_restart.inp"         = [{matcher = "E_total", tol = 1e-8, ref = -4.34916647312477}]

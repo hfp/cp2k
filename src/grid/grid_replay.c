@@ -177,6 +177,38 @@ static double compare(const char *name, const double *ref, const double scale,
 }
 
 /*******************************************************************************
+ * \brief Prints the summary line of a replay, checks floating point exceptions,
+ *        and tells whether the maximal relative difference is within tolerance.
+ *        A negative create_time is not printed.
+ * \author Ole Schuett
+ ******************************************************************************/
+static bool report(const char *filename, const bool collocate, const char *mode,
+                   const int cycles, const double max_value,
+                   const double max_rel_diff, const double time,
+                   const double create_time, const double tolerance) {
+  printf("Task: %-55s   %9s %-7s   Cycles: %e   Max value: %le   "
+         "Max rel diff: %le   Time: %le sec",
+         filename, collocate ? "Collocate" : "Integrate", mode, (float)cycles,
+         max_value, max_rel_diff, time);
+  if (0 <= create_time) {
+    printf("   Create: %le sec", create_time);
+  }
+  printf("\n");
+
+  // Check floating point exceptions.
+  if (fetestexcept(FE_DIVBYZERO) != 0) {
+    fprintf(stderr, "Error: Floating point exception FE_DIVBYZERO.\n");
+    exit(1);
+  }
+  if (fetestexcept(FE_OVERFLOW) != 0) {
+    fprintf(stderr, "Error: Floating point exception FE_OVERFLOW.\n");
+    exit(1);
+  }
+
+  return max_rel_diff < tolerance;
+}
+
+/*******************************************************************************
  * \brief Returns the number of blocks of the mock task list.
  * \author Ole Schuett
  ******************************************************************************/
@@ -252,36 +284,18 @@ static void create_dummy_task_list(
 }
 
 /*******************************************************************************
- * \brief Reads a .task file, collocates/integrates it, and compares results.
- *        See grid_replay.h for details.
+ * \brief Reads a .task file (after its header), collocates/integrates it, and
+ *        compares results. See grid_replay.h for details.
  * \author Ole Schuett
  ******************************************************************************/
-bool grid_replay(const char *filename, const int cycles, const bool collocate,
-                 const bool batch, const int cycles_per_block,
-                 const double tolerance) {
-
-  if (cycles < 1) {
-    fprintf(stderr, "Error: Cycles have to be greater than zero.\n");
-    exit(1);
-  }
+static bool replay_task(FILE *fp, const char *filename, const int cycles,
+                        const bool collocate, const bool batch,
+                        const int cycles_per_block, const double tolerance) {
 
   if (cycles_per_block < 1 || cycles_per_block > cycles) {
     fprintf(stderr,
             "Error: Cycles per block has to be between 1 and cycles.\n");
     exit(1);
-  }
-
-  FILE *fp = fopen(filename, "r");
-  if (fp == NULL) {
-    fprintf(stderr, "Could not open task file: %s\n", filename);
-    exit(1);
-  }
-
-  char header_line[100];
-  read_next_line(header_line, sizeof(header_line), fp);
-  if (strcmp(header_line, "#Grid task v10\n") != 0) {
-    fprintf(stderr, "Error: Wrong file header.\n");
-    abort();
   }
 
   const bool orthorhombic = parse_int("orthorhombic", fp);
@@ -378,11 +392,6 @@ bool grid_replay(const char *filename, const int cycles, const bool collocate,
   read_next_line(footer_line, sizeof(footer_line), fp);
   if (strcmp(footer_line, "#THE_END\n") != 0) {
     fprintf(stderr, "Error: Wrong footer line.\n");
-    abort();
-  }
-
-  if (fclose(fp) != 0) {
-    fprintf(stderr, "Could not close task file: %s\n", filename);
     abort();
   }
 
@@ -503,29 +512,15 @@ bool grid_replay(const char *filename, const int cycles, const bool collocate,
              compare("virial", &virial_ref[0][0], cycles, &virial_test[0][0], 9,
                      derivatives_precision, tolerance, NULL));
   }
-  printf("Task: %-55s   %9s %-7s   Cycles: %e   Max value: %le   "
-         "Max rel diff: %le   Time: %le sec\n",
-         filename, collocate ? "Collocate" : "Integrate",
-         batch ? "Batched" : "PGF-CPU", (float)cycles, max_value, max_rel_diff,
-         end_time - start_time);
-
   offload_free_buffer(grid_ref);
   offload_free_buffer(grid_test);
   free(pab_storage);
   free(hab_ref_storage);
   free(hab_test_storage);
 
-  // Check floating point exceptions.
-  if (fetestexcept(FE_DIVBYZERO) != 0) {
-    fprintf(stderr, "Error: Floating point exception FE_DIVBYZERO.\n");
-    exit(1);
-  }
-  if (fetestexcept(FE_OVERFLOW) != 0) {
-    fprintf(stderr, "Error: Floating point exception FE_OVERFLOW.\n");
-    exit(1);
-  }
-
-  return max_rel_diff < tolerance;
+  return report(filename, collocate, batch ? "Batched" : "PGF-CPU", cycles,
+                max_value, max_rel_diff, end_time - start_time, -1.0,
+                tolerance);
 }
 
 /*******************************************************************************
@@ -558,43 +553,13 @@ static void *read_array(FILE *fp, const size_t elem_size,
 }
 
 /*******************************************************************************
- * \brief Tells whether the given file is a task list (grid_replay_task_list).
+ * \brief Reads a task list (after its header) written by
+ *        grid_collocate_task_list or grid_integrate_task_list, replays the
+ *        recorded call with the configured backend, and compares results.
  * \author Hans Pabst
  ******************************************************************************/
-bool grid_replay_is_task_list(const char *filename) {
-  bool result = false;
-  FILE *fp = fopen(filename, "rb");
-  if (fp != NULL) {
-    char header_line[100];
-    result = (fgets(header_line, sizeof(header_line), fp) != NULL &&
-              strcmp(header_line, GRID_TASK_LIST_HEADER) == 0);
-    fclose(fp);
-  }
-  return result;
-}
-
-/*******************************************************************************
- * \brief Replays a task list written by grid_collocate_task_list or
- *        grid_integrate_task_list. See grid_replay.h for details.
- * \author Hans Pabst
- ******************************************************************************/
-bool grid_replay_task_list(const char *filename, const int cycles,
-                           const double tolerance) {
-  if (cycles < 1) {
-    fprintf(stderr, "Error: Cycles have to be greater than zero.\n");
-    exit(1);
-  }
-  FILE *fp = fopen(filename, "rb");
-  if (fp == NULL) {
-    fprintf(stderr, "Could not open task list file: %s\n", filename);
-    exit(1);
-  }
-  char header_line[100];
-  read_next_line(header_line, sizeof(header_line), fp);
-  if (strcmp(header_line, GRID_TASK_LIST_HEADER) != 0) {
-    fprintf(stderr, "Error: Wrong file header.\n");
-    abort();
-  }
+static bool replay_task_list(FILE *fp, const char *filename, const int cycles,
+                             const double tolerance) {
   int *probe_int = read_array(fp, sizeof(int), 1, NULL);
   double *probe_double = read_array(fp, sizeof(double), 1, NULL);
   if (*probe_int != 1 || *probe_double != 1.0) {
@@ -760,21 +725,13 @@ bool grid_replay_task_list(const char *filename, const int cycles,
     free(virial_ref);
     free(forces);
   }
-  if (fclose(fp) != 0) {
-    fprintf(stderr, "Could not close task list file: %s\n", filename);
-    abort();
-  }
-
   static const char *const backends[] = {"AUTO", "REF", "CPU", "DGEMM", "GPU"};
   const int backend = ((const grid_task_list_internal *)task_list)->backend;
   const int ibackend = backend - GRID_BACKEND_AUTO;
-  printf("Task list: %-48s %9s %-5s   Tasks: %i   Levels: %i   Cycles: %i   "
-         "Max value: %le   Max rel diff: %le   Create: %le sec   "
-         "Time: %le sec\n",
-         filename, collocate ? "Collocate" : "Integrate",
-         (0 <= ibackend && ibackend < 5) ? backends[ibackend] : "?", ntasks,
-         nlevels, cycles, max_value, max_rel_diff, create_time,
-         end_time - start_time);
+  const bool result = report(
+      filename, collocate,
+      (0 <= ibackend && ibackend < 5) ? backends[ibackend] : "?", cycles,
+      max_value, max_rel_diff, end_time - start_time, create_time, tolerance);
 
   grid_free_task_list(task_list);
   for (int level = 0; level < nlevels; level++) {
@@ -803,7 +760,53 @@ bool grid_replay_task_list(const char *filename, const int cycles,
   free(dh);
   free(dh_inv);
 
-  return max_rel_diff < tolerance;
+  return result;
+}
+
+/*******************************************************************************
+ * \brief Reads a .task file or a task list, replays it, and compares results.
+ *        See grid_replay.h for details.
+ * \author Ole Schuett
+ ******************************************************************************/
+bool grid_replay(const char *filename, const int cycles, const bool collocate,
+                 const bool batch, const int cycles_per_block,
+                 const double tolerance) {
+
+  if (cycles < 1) {
+    fprintf(stderr, "Error: Cycles have to be greater than zero.\n");
+    exit(1);
+  }
+
+  FILE *fp = fopen(filename, "rb");
+  if (fp == NULL) {
+    fprintf(stderr, "Could not open task file: %s\n", filename);
+    exit(1);
+  }
+
+  bool result = false;
+  char header_line[100];
+  read_next_line(header_line, sizeof(header_line), fp);
+  if (strcmp(header_line, "#Grid task v10\n") == 0) {
+    // Results of a .task file accumulate over cycles.
+    result = replay_task(fp, filename, cycles, collocate, batch,
+                         cycles_per_block, tolerance * cycles);
+  } else if (strcmp(header_line, GRID_TASK_LIST_HEADER) == 0) {
+    if (batch || !collocate) {
+      fprintf(stderr, "Error: A task list is replayed as recorded.\n");
+      exit(1);
+    }
+    result = replay_task_list(fp, filename, cycles, tolerance);
+  } else {
+    fprintf(stderr, "Error: Wrong file header.\n");
+    abort();
+  }
+
+  if (fclose(fp) != 0) {
+    fprintf(stderr, "Could not close task file: %s\n", filename);
+    abort();
+  }
+
+  return result;
 }
 
 // EOF

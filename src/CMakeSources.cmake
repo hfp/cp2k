@@ -61,7 +61,9 @@ list(
   qs_upf_inverse_augmentation.F
   qs_upf_inverse_core.F
   qs_upf_inverse_forces.F
+  qs_upf_inverse_gaussian.F
   qs_upf_inverse_grid.F
+  qs_upf_inverse_kpoints.F
   qs_upf_inverse_scf.F
   qs_upf_inverse_types.F
   qs_uspp_methods.F
@@ -690,6 +692,7 @@ list(
   qs_kinetic.F
   qs_kpoint_operators.F
   qs_kpoint_state.F
+  qs_kpoint_density_state.F
   qs_kpp1_env_methods.F
   qs_kpp1_env_types.F
   qs_ks_apply_restraints.F
@@ -1666,6 +1669,7 @@ set(CP2K_PROGS_F
     common/memory_utilities_unittest.F
     common/parallel_rng_types_unittest.F
     pseudopotentials/upf_inverse_unittest.F
+    fm/cp_cfm_diag_unittest.F
     pseudopotentials/atom_upf_unittest.F
     xc/xc_semilocal_unittest.F
     pseudopotentials/upf_projector_integrals_unittest.F
