@@ -193,8 +193,8 @@ CONTAINS
 !> \return value
 ! **************************************************************************************************
       ELEMENTAL FUNCTION gfun(x) RESULT(gx)
-      REAL(KIND=dp), INTENT(IN)                          :: x
-      REAL(KIND=dp)                                      :: gx
+         REAL(KIND=dp), INTENT(IN)                          :: x
+         REAL(KIND=dp)                                      :: gx
 
          IF (PRESENT(polycoef)) THEN
             gx = d*poly(x)*EXP(REAL(-a*x*x, KIND=prec_exp))
@@ -209,10 +209,10 @@ CONTAINS
 !> \return value
 ! **************************************************************************************************
       ELEMENTAL FUNCTION poly(x) RESULT(px)
-      REAL(KIND=dp), INTENT(IN)                          :: x
-      REAL(KIND=dp)                                      :: px
+         REAL(KIND=dp), INTENT(IN)                          :: x
+         REAL(KIND=dp)                                      :: px
 
-      INTEGER                                            :: k
+         INTEGER                                            :: k
 
          px = ABS(polycoef(l)) ! Horner scheme
          DO k = l - 1, 0, -1

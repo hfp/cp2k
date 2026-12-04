@@ -14,6 +14,8 @@
 MODULE qs_energy_types
 
    USE kinds,                           ONLY: dp
+   USE mathlib,                         ONLY: abnormal_value
+   USE qs_mo_types,                     ONLY: mo_set_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -39,6 +41,9 @@ MODULE qs_energy_types
                        exc = 0.0_dp, &
                        exc_aux_fit = 0.0_dp, &
                        exc1 = 0.0_dp, &
+                       paw_hartree = 0.0_dp, &
+                       paw_xc = 0.0_dp, &
+                       paw_core = 0.0_dp, &
                        exc1_aux_fit = 0.0_dp, & !the GAPW contribution to ADMM
                        hartree = 0.0_dp, &
                        hartree_1c = 0.0_dp, &
@@ -92,7 +97,8 @@ MODULE qs_energy_types
 
    PUBLIC :: allocate_qs_energy, &
              deallocate_qs_energy, &
-             init_qs_energy
+             init_qs_energy, &
+             sum_kTS_and_efermi_over_spins
 
 CONTAINS
 
@@ -171,6 +177,9 @@ CONTAINS
          qs_energy%exc = 0.0_dp
          qs_energy%exc_aux_fit = 0.0_dp
          qs_energy%exc1 = 0.0_dp
+         qs_energy%paw_hartree = 0.0_dp
+         qs_energy%paw_xc = 0.0_dp
+         qs_energy%paw_core = 0.0_dp
          qs_energy%exc1_aux_fit = 0.0_dp
          qs_energy%e_hartree = 0.0_dp
          qs_energy%hartree = 0.0_dp
@@ -211,5 +220,30 @@ CONTAINS
       END IF
 
    END SUBROUTINE init_qs_energy
+
+! **************************************************************************************************
+!> \brief Smearing term -TS (sum over spins) and Fermi level (mean over spins) of the occupations
+!>        stored in the MO sets
+!> \param energy ...
+!> \param mos one MO set per spin
+! **************************************************************************************************
+   SUBROUTINE sum_kTS_and_efermi_over_spins(energy, mos)
+
+      TYPE(qs_energy_type), INTENT(INOUT)                :: energy
+      TYPE(mo_set_type), DIMENSION(:), INTENT(IN)        :: mos
+
+      INTEGER                                            :: ispin, nspin
+
+      nspin = SIZE(mos)
+      energy%kTS = 0.0_dp
+      energy%efermi = 0.0_dp
+      DO ispin = 1, nspin
+         energy%kTS = energy%kTS + mos(ispin)%kTS
+         energy%efermi = energy%efermi + mos(ispin)%mu
+      END DO
+      energy%efermi = energy%efermi/REAL(nspin, KIND=dp)
+      IF (abnormal_value(energy%kTS)) CPABORT("The electronic entropic energy is NaN or Inf.")
+
+   END SUBROUTINE sum_kTS_and_efermi_over_spins
 
 END MODULE qs_energy_types

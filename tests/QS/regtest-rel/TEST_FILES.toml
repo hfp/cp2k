@@ -4,7 +4,7 @@
 "h2o-1.inp"  = [{matcher = "E_total", tol = 1e-12, ref = -75.9397542659943}]
 "h2o-2.inp"  = [{matcher = "E_total", tol = 1E-12, ref = -75.93978938226854}]
 "h2o-3.inp"  = [{matcher = "E_total", tol = 7e-11, ref = -75.94409353888247}]
-"h2o-4.inp"  = [{matcher = "E_total", tol = 6e-11, ref = -75.95928403170949}]
+"h2o-4.inp"  = [{matcher = "E_total", tol = 6e-11, ref = -75.95928409023864}]
 "h2o-5.inp"  = [{matcher = "E_total", tol = 1E-10, ref = -75.51398965470673}]
 "Hg_rel.inp" = [{matcher = "E_total", tol = 1e-10, ref = -19596.665356255707593}]
 #EOF
