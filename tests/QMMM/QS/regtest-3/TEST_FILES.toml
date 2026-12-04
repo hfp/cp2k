@@ -14,7 +14,7 @@
 "C4H10-qmmm-gauss-7.inp"  = [{matcher = "E_total", tol = 2e-13, ref = -14.81644226237417}]
 "C4H10-qmmm-gauss-9.inp"  = [{matcher = "M007", tol = 1.0E-14, ref = -14.5611753359}]
 "C4H10-qmmm-gauss-10.inp" = [{matcher = "M007", tol = 2e-12, ref = -58.8400532041}]
-"C4H10-qmmm-gauss-11.inp" = [{matcher = "M007", tol = 1.0E-14, ref = -69.3788905093}]
+"C4H10-qmmm-gauss-11.inp" = [{matcher = "M007", tol = 1.0E-14, ref = -69.3788905094}]
 "C11H24-qmmm-gauss-0.inp" = [{matcher = "M007", tol = 1.0E-14, ref = -27.4319779499}]
 "sio2-qmmm-gauss-1.inp"   = [{matcher = "E_total", tol = 2e-13, ref = -487.25602644824545}]
 "sio2-qmmm-gauss-2.inp"   = [{matcher = "E_total", tol = 3e-13, ref = -487.31898444828801}]

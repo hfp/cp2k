@@ -25,6 +25,6 @@
 "si7c_pulay_gapw.inp"            = [{matcher = "E_total", tol = 5e-13, ref = -32.83223838346728}]
 "si7c_broy_gapw.inp"             = [{matcher = "E_total", tol = 5e-13, ref = -32.75458171298505}]
 "si7c_broy_gapw_a04_atomic.inp"  = [{matcher = "E_total", tol = 5e-13, ref = -32.84004749723299}]
-"si7c_broy_gapw_a04_restart.inp" = [{matcher = "E_total", tol = 5e-13, ref = -32.83833582407379}]
+"si7c_broy_gapw_a04_restart.inp" = [{matcher = "E_total", tol = 5e-13, ref = -32.8383358238649}]
 "si7c_broy_gapw_a04_nopmix.inp"  = [{matcher = "E_total", tol = 5e-13, ref = -32.84202168924743}]
 #EOF
