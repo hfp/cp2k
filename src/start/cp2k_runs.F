@@ -179,9 +179,8 @@ CONTAINS
                                                             ierr, iter_level, method_name_id, &
                                                             new_env_id, prog_name_id, run_type_id
       INTEGER(KIND=int_8)                                :: m_memory_max_mpi
-      LOGICAL                                            :: echo_input, grid_apply_cutoff, grid_deterministic, &
-                                                            grid_validate, has_excited_states, &
-                                                            has_properties, I_was_ionode
+      LOGICAL :: echo_input, grid_apply_cutoff, grid_deterministic, grid_validate, &
+         has_excited_states, has_properties, I_was_ionode
       TYPE(cp_logger_type), POINTER                      :: logger, sublogger
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(f_env_type), POINTER                          :: f_env
