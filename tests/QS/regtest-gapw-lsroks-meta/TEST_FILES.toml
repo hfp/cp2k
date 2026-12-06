@@ -1,5 +1,5 @@
 # Three OT steps exercise tau-dependent XC and r2SCAN cancellation.
 # These are regression trajectories, not converged molecular references.
-"O2-r2scan-cancel.inp" = [{matcher = "E_total", tol = 1e-10, ref = -145.36971639980172}]
-"O2-r2scan.inp"        = [{matcher = "E_total", tol = 1e-10, ref = -145.35976147843826}]
-"O2-tpss.inp"          = [{matcher = "E_total", tol = 1e-10, ref = -145.31413842884228}]
+"O2-r2scan-cancel.inp" = [{matcher = "E_total", tol = 1e-10, ref = -145.36971639990733}]
+"O2-r2scan.inp"        = [{matcher = "E_total", tol = 1e-10, ref = -145.35976147855013}]
+"O2-tpss.inp"          = [{matcher = "E_total", tol = 1e-10, ref = -145.31413842888708}]

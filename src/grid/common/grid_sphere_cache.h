@@ -68,6 +68,19 @@ grid_sphere_cutoff(const double radius, const double h) {
   return grid_sphere_radius(grid_sphere_index(radius, h), h);
 }
 
+// Relative tolerance of the squared cutoff radius in the test of a grid point.
+#define GRID_SPHERE_TOL 1e-10
+
+/*******************************************************************************
+ * \brief Squared cutoff radius for the test whether a grid point contributes,
+ *        enlarged by GRID_SPHERE_TOL: grid points exactly on the sphere (e.g.,
+ *        center on a grid point) are inside, whichever way a build rounds.
+ ******************************************************************************/
+GRID_SPHERE_HOST_DEVICE static inline double
+grid_sphere_r2max(const double cutoff) {
+  return cutoff * cutoff * (1.0 + GRID_SPHERE_TOL);
+}
+
 typedef struct {
   double dr[3];
   double drmin;

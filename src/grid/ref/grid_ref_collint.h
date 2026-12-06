@@ -457,7 +457,7 @@ static inline void general_cij_to_grid(
       b += 2.0 * v * dh[0][i];
       c += v * v;
     }
-    const double d = b * b - 4.0 * a * (c - radius * radius);
+    const double d = b * b - 4.0 * a * (c - grid_sphere_r2max(radius));
     if (0.0 < d) {
       const double sqrt_d = sqrt(d);
       const double inv_2a = 1.0 / (2.0 * a);

@@ -6,7 +6,7 @@
 # test mulliken constraints
 "H2plus-rtp.inp"        = [{matcher = "E_total", tol = 4e-10, ref = -0.52809706560000003}]
 "H2plus-rtp-1.inp"      = [{matcher = "E_total", tol = 4e-10, ref = -0.52809706560000003}]
-"H2-rtp.inp"            = [{matcher = "E_total", tol = 3e-13, ref = -0.90223968352677}]
+"H2-rtp.inp"            = [{matcher = "E_total", tol = 3e-13, ref = -0.90223968352676}]
 "H2-emd.inp"            = [{matcher = "M002", tol = 1.0E-14, ref = -0.902240019449}]
 "H2plus-emd-1.inp"      = [{matcher = "M002", tol = 1.0E-14, ref = -0.650541653967}]
 "H2plus-emd.inp"        = [{matcher = "M002", tol = 1.0E-14, ref = -0.640455127864}]

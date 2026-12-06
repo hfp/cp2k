@@ -696,7 +696,7 @@ static inline void __attribute__((always_inline)) general_cij_to_grid(
   const double a =
       dh[0][0] * dh[0][0] + dh[0][1] * dh[0][1] + dh[0][2] * dh[0][2];
   const double inv_2a = 1.0 / (2.0 * a);
-  const double radius2 = radius * radius;
+  const double radius2 = grid_sphere_r2max(radius);
   const double gp0_dh0[3] = {(0 - gp[0]) * dh[0][0], (0 - gp[0]) * dh[0][1],
                              (0 - gp[0]) * dh[0][2]};
   const double dk_dh2[3] = {(k - gp[2]) * dh[2][0], (k - gp[2]) * dh[2][1],
@@ -916,7 +916,7 @@ static inline void __attribute__((always_inline)) general_cijk_kloop_low(
   const double inv_Aj = has_j_bound ? (1.0 / A_j) : 0.0;
   const double Bj_coeff =
       -(c01[0] * c02[0] + c01[1] * c02[1] + c01[2] * c02[2]);
-  const double disc_r2 = h00 * A_j * radius * radius;
+  const double disc_r2 = h00 * A_j * grid_sphere_r2max(radius);
   const double disc_k2_coeff = h00 * det_dh2;
 
   const int cij_size = (lp + 1) * (lp + 1);
