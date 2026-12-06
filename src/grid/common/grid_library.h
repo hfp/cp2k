@@ -37,7 +37,6 @@ typedef struct {
       backend;   // Selectes the backend to be used by the grid library.
   bool validate; // When true the reference backend runs in shadow mode.
   int dump;      // number of collocate and integrate calls written to file each
-  bool deterministic; // collocate reproducibly for a given number of threads
 } grid_library_config;
 
 /*******************************************************************************
@@ -45,8 +44,7 @@ typedef struct {
  * \author Ole Schuett
  ******************************************************************************/
 void grid_library_set_config(const enum grid_backend backend,
-                             const bool validate, const int dump,
-                             const bool deterministic);
+                             const bool validate, const int dump);
 
 /*******************************************************************************
  * \brief Returns the library config.
