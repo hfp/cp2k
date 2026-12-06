@@ -90,6 +90,74 @@ def driver(tmp_path, inp, unix=False):
                     path.unlink(missing_ok=True)
 
 
+def test_native_server_reinitializes_client(lj_input, tmp_path):
+    """PWscf requests INIT after GETFORCE; other clients stay READY."""
+    executable = os.environ.get("CP2K_TEST_EXECUTABLE")
+    if not executable:
+        pytest.skip("Set CP2K_TEST_EXECUTABLE")
+    name = "cp2k-" + uuid.uuid4().hex[:12]
+    path = Path("/tmp/ipi_" + name)
+    inp = deepcopy(lj_input)
+    inp["GLOBAL"]["RUN_TYPE"] = "MD"
+    fe = inp["FORCE_EVAL"]
+    del fe["MM"]
+    fe.update(METHOD="IPI", PRINT={"STRESS_TENSOR": {"_": "ON"}})
+    inp["MOTION"] = {
+        "DRIVER": {"HOST": name, "UNIX": True, "PREFIX": "ipi"},
+        "MD": {"ENSEMBLE": "NVE", "STEPS": 2, "TIMESTEP": 0.1},
+    }
+    (tmp_path / "server.inp").write_text(input_to_string(inp))
+    server = subprocess.Popen(
+        [executable, "-i", "server.inp", "-o", "server.out"], cwd=tmp_path
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not path.exists():
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(20)
+            sock.connect(str(path))
+            for energy in (1.0, 2.0, 3.0):
+                assert receive(sock, 12).strip() == b"STATUS"
+                if energy < 3:
+                    header(sock, "NEEDINIT")
+                    assert receive(sock, 12).strip() == b"INIT"
+                    assert struct.unpack("=ii", receive(sock, 8)) == (1, 1)
+                    assert receive(sock, 1) == b" "
+                    assert receive(sock, 12).strip() == b"STATUS"
+                header(sock, "READY")
+                assert receive(sock, 12).strip() == b"POSDATA"
+                receive(sock, 18 * 8)  # cell and inverse
+                assert struct.unpack("=i", receive(sock, 4))[0] == 2
+                receive(sock, 6 * 8)  # two positions
+                assert receive(sock, 12).strip() == b"STATUS"
+                header(sock, "HAVEDATA")
+                assert receive(sock, 12).strip() == b"GETFORCE"
+                header(sock, "FORCEREADY")
+                sock.sendall(struct.pack("=di", energy, 2))
+                sock.sendall(np.zeros((2, 3)).tobytes())
+                sock.sendall((energy * np.eye(3)).tobytes())
+                sock.sendall(struct.pack("=i", 0))
+            assert receive(sock, 12).strip() == b"EXIT"
+        assert server.wait(timeout=20) == 0
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+        path.unlink(missing_ok=True)
+    energies = np.loadtxt(tmp_path / "argon-1.ener")[:, 4]
+    np.testing.assert_array_equal(energies, [1, 2, 3])
+    lines = (tmp_path / "server.out").read_text().splitlines()
+    pressure = [
+        float(line.split()[-1]) for line in lines if "STRESS| 1/3 Trace" in line
+    ]
+    # Pressure-positive potential virial (hartree) divided by the volume (angstrom**3).
+    np.testing.assert_allclose(
+        pressure, energies * 4.359744e7 / (20 * 21 * 22), rtol=1e-6
+    )
+
+
 @pytest.mark.parametrize("unix", [False, True])
 def test_driver_energy_force_virial(
     real_runtime, lj_input, tmp_path, monkeypatch, unix
@@ -169,11 +237,15 @@ def test_driver_rejects_bad_protocol(lj_input, tmp_path, bad):
     not os.environ.get("CP2K_TEST_IPI"),
     reason="Set CP2K_TEST_IPI for an installed i-PI server",
 )
-def test_ipi_server(lj_input, tmp_path):
+@pytest.mark.parametrize("provider", ["native", "pycp2k"])
+def test_ipi_server(lj_input, tmp_path, provider):
     pytest.importorskip("ipi")
     executable = os.environ.get("CP2K_TEST_EXECUTABLE")
-    if not executable:
+    if provider == "native" and not executable:
         pytest.skip("Set CP2K_TEST_EXECUTABLE")
+    library = os.environ.get("CP2K_TEST_LIBRARY")
+    if provider == "pycp2k" and not library:
+        pytest.skip("Set CP2K_TEST_LIBRARY")
     name = "cp2k-" + uuid.uuid4().hex[:12]
     sockpath = Path("/tmp/ipi_" + name)
     (tmp_path / "init.xyz").write_text(
@@ -203,8 +275,23 @@ def test_ipi_server(lj_input, tmp_path):
 </simulation>
 """)
     inp = deepcopy(lj_input)
-    inp["GLOBAL"].update(RUN_TYPE="DRIVER", PROJECT="driver")
-    inp["MOTION"] = {"DRIVER": {"HOST": name, "UNIX": True, "PREFIX": "ipi"}}
+    client_env = os.environ.copy()
+    if provider == "native":
+        inp["GLOBAL"].update(RUN_TYPE="DRIVER", PROJECT="driver")
+        inp["MOTION"] = {"DRIVER": {"HOST": name, "UNIX": True, "PREFIX": "ipi"}}
+        command = [executable, "-i", "driver.inp"]
+    else:
+        client_env["CP2K_LIBRARY"] = library
+        command = [
+            sys.executable,
+            "-m",
+            "cp2k.ipi_driver",
+            "-u",
+            "-a",
+            name,
+            "-o",
+            "input_file=driver.inp",
+        ]
     (tmp_path / "driver.inp").write_text(input_to_string(inp))
     client = None
     with (tmp_path / "ipi.log").open("w") as log, (tmp_path / "driver.log").open(
@@ -225,7 +312,8 @@ def test_ipi_server(lj_input, tmp_path):
                 assert time.monotonic() < deadline, "i-PI startup timed out"
                 time.sleep(0.05)
             client = subprocess.Popen(
-                [executable, "-i", "driver.inp"],
+                command,
+                env=client_env,
                 cwd=tmp_path,
                 stdout=clientlog,
                 stderr=subprocess.STDOUT,

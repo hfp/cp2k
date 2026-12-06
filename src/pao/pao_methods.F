@@ -1,0 +1,1027 @@
+!--------------------------------------------------------------------------------------------------!
+!   CP2K: A general program to perform molecular dynamics simulations                              !
+!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!                                                                                                  !
+!   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
+!--------------------------------------------------------------------------------------------------!
+
+! **************************************************************************************************
+!> \brief Methods used by pao_main.F
+!> \author Ole Schuett
+! **************************************************************************************************
+MODULE pao_methods
+   USE ao_util,                         ONLY: exp_radius
+   USE atomic_kind_types,               ONLY: atomic_kind_type,&
+                                              get_atomic_kind
+   USE basis_set_types,                 ONLY: gto_basis_set_type
+   USE bibliography,                    ONLY: Kolafa2004,&
+                                              Kuhne2007,&
+                                              cite_reference
+   USE cp_control_types,                ONLY: dft_control_type
+   USE cp_dbcsr_api,                    ONLY: &
+        dbcsr_add, dbcsr_complete_redistribute, dbcsr_copy, dbcsr_create, dbcsr_desymmetrize, &
+        dbcsr_distribution_get, dbcsr_distribution_new, dbcsr_distribution_type, dbcsr_filter, &
+        dbcsr_get_block_p, dbcsr_get_info, dbcsr_iterator_blocks_left, dbcsr_iterator_next_block, &
+        dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_p_type, &
+        dbcsr_release, dbcsr_scale, dbcsr_set, dbcsr_type
+   USE cp_dbcsr_contrib,                ONLY: dbcsr_checksum,&
+                                              dbcsr_dot,&
+                                              dbcsr_reserve_diag_blocks
+   USE cp_dbcsr_io,                     ONLY: dbcsr_binary_read
+   USE cp_log_handling,                 ONLY: cp_get_default_logger,&
+                                              cp_logger_type,&
+                                              cp_to_string
+   USE dm_ls_scf_methods,               ONLY: density_matrix_trs4,&
+                                              ls_scf_init_matrix_S
+   USE dm_ls_scf_qs,                    ONLY: ls_scf_dm_to_ks,&
+                                              ls_scf_qs_atomic_guess,&
+                                              matrix_ls_to_qs,&
+                                              matrix_qs_to_ls
+   USE dm_ls_scf_types,                 ONLY: ls_mstruct_type,&
+                                              ls_scf_env_type
+   USE iterate_matrix,                  ONLY: purify_mcweeny
+   USE kinds,                           ONLY: default_path_length,&
+                                              dp
+   USE machine,                         ONLY: m_walltime
+   USE mathlib,                         ONLY: binomial,&
+                                              diamat_all
+   USE message_passing,                 ONLY: mp_para_env_type
+   USE pao_ml,                          ONLY: pao_ml_forces
+   USE pao_model,                       ONLY: pao_model_forces,&
+                                              pao_model_load
+   USE pao_param,                       ONLY: pao_calc_AB,&
+                                              pao_param_count
+   USE pao_types,                       ONLY: pao_env_type
+   USE particle_types,                  ONLY: particle_type
+   USE qs_energy_types,                 ONLY: qs_energy_type
+   USE qs_environment_types,            ONLY: get_qs_env,&
+                                              qs_environment_type
+   USE qs_initial_guess,                ONLY: calculate_atomic_fock_matrix
+   USE qs_kind_types,                   ONLY: get_qs_kind,&
+                                              pao_descriptor_type,&
+                                              pao_potential_type,&
+                                              qs_kind_type,&
+                                              set_qs_kind
+   USE qs_ks_methods,                   ONLY: qs_ks_update_qs_env
+   USE qs_ks_types,                     ONLY: qs_ks_did_change
+   USE qs_rho_methods,                  ONLY: qs_rho_update_rho
+   USE qs_rho_types,                    ONLY: qs_rho_get,&
+                                              qs_rho_type
+
+!$ USE OMP_LIB, ONLY: omp_get_level
+#include "../base/base_uses.f90"
+
+   IMPLICIT NONE
+
+   PRIVATE
+
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'pao_methods'
+
+   PUBLIC :: pao_print_atom_info, pao_init_kinds
+   PUBLIC :: pao_build_orthogonalizer, pao_build_selector
+   PUBLIC :: pao_build_diag_distribution
+   PUBLIC :: pao_build_matrix_X, pao_build_core_hamiltonian
+   PUBLIC :: pao_test_convergence
+   PUBLIC :: pao_calc_energy, pao_check_trace_ps
+   PUBLIC :: pao_store_P, pao_add_forces, pao_guess_initial_P
+   PUBLIC :: pao_check_grad
+
+CONTAINS
+
+! **************************************************************************************************
+!> \brief Initialize qs kinds
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_init_kinds(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_init_kinds'
+
+      CHARACTER(LEN=default_path_length)                 :: pao_model_file
+      INTEGER                                            :: handle, i, ikind, pao_basis_size
+      TYPE(gto_basis_set_type), POINTER                  :: basis_set
+      TYPE(pao_descriptor_type), DIMENSION(:), POINTER   :: pao_descriptors
+      TYPE(pao_potential_type), DIMENSION(:), POINTER    :: pao_potentials
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+
+      CALL timeset(routineN, handle)
+      CALL get_qs_env(qs_env, qs_kind_set=qs_kind_set)
+
+      DO ikind = 1, SIZE(qs_kind_set)
+         CALL get_qs_kind(qs_kind_set(ikind), &
+                          basis_set=basis_set, &
+                          pao_basis_size=pao_basis_size, &
+                          pao_model_file=pao_model_file, &
+                          pao_potentials=pao_potentials, &
+                          pao_descriptors=pao_descriptors)
+
+         IF (pao_basis_size < 1) THEN
+            ! pao disabled for ikind, set pao_basis_size to size of primary basis
+            CALL set_qs_kind(qs_kind_set(ikind), pao_basis_size=basis_set%nsgf)
+         END IF
+
+         ! initialize radii of Gaussians to speedup screeing later on
+         DO i = 1, SIZE(pao_potentials)
+            pao_potentials(i)%beta_radius = exp_radius(0, pao_potentials(i)%beta, pao%eps_pgf, 1.0_dp)
+         END DO
+         DO i = 1, SIZE(pao_descriptors)
+            pao_descriptors(i)%beta_radius = exp_radius(0, pao_descriptors(i)%beta, pao%eps_pgf, 1.0_dp)
+            pao_descriptors(i)%screening_radius = exp_radius(0, pao_descriptors(i)%screening, pao%eps_pgf, 1.0_dp)
+         END DO
+
+         ! Load torch model.
+         IF (LEN_TRIM(pao_model_file) > 0) THEN
+            IF (.NOT. ALLOCATED(pao%models)) THEN
+               ALLOCATE (pao%models(SIZE(qs_kind_set)))
+            END IF
+            CALL pao_model_load(pao, qs_env, ikind, pao_model_file, pao%models(ikind))
+         END IF
+
+      END DO
+      CALL timestop(handle)
+   END SUBROUTINE pao_init_kinds
+
+! **************************************************************************************************
+!> \brief Prints a one line summary for each atom.
+!> \param pao ...
+! **************************************************************************************************
+   SUBROUTINE pao_print_atom_info(pao)
+      TYPE(pao_env_type), POINTER                        :: pao
+
+      INTEGER                                            :: iatom, natoms
+      INTEGER, DIMENSION(:), POINTER                     :: pao_basis, param_cols, param_rows, &
+                                                            pri_basis
+
+      CALL dbcsr_get_info(pao%matrix_Y, row_blk_size=pri_basis, col_blk_size=pao_basis)
+      CPASSERT(SIZE(pao_basis) == SIZE(pri_basis))
+      natoms = SIZE(pao_basis)
+
+      CALL dbcsr_get_info(pao%matrix_X, row_blk_size=param_rows, col_blk_size=param_cols)
+      CPASSERT(SIZE(param_rows) == natoms .AND. SIZE(param_cols) == natoms)
+
+      IF (pao%iw_atoms > 0) THEN
+         DO iatom = 1, natoms
+            WRITE (pao%iw_atoms, "(A,I7,T20,A,I3,T45,A,I3,T65,A,I3)") &
+               " PAO| atom: ", iatom, &
+               " prim_basis: ", pri_basis(iatom), &
+               " pao_basis: ", pao_basis(iatom), &
+               " pao_params: ", (param_cols(iatom)*param_rows(iatom))
+         END DO
+      END IF
+   END SUBROUTINE pao_print_atom_info
+
+! **************************************************************************************************
+!> \brief Constructs matrix_N and its inverse.
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_build_orthogonalizer(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_build_orthogonalizer'
+
+      INTEGER                                            :: acol, arow, handle, i, iatom, j, k, N
+      LOGICAL                                            :: found
+      REAL(dp)                                           :: v, w
+      REAL(dp), DIMENSION(:), POINTER                    :: evals
+      REAL(dp), DIMENSION(:, :), POINTER                 :: A, block_N, block_N_inv, block_S
+      TYPE(dbcsr_iterator_type)                          :: iter
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, matrix_s=matrix_s)
+
+      CALL dbcsr_create(pao%matrix_N, template=matrix_s(1)%matrix, name="PAO matrix_N")
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_N)
+
+      CALL dbcsr_create(pao%matrix_N_inv, template=matrix_s(1)%matrix, name="PAO matrix_N_inv")
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_N_inv)
+
+!$OMP PARALLEL DEFAULT(NONE) SHARED(pao,matrix_s) &
+!$OMP PRIVATE(iter,arow,acol,iatom,block_N,block_N_inv,block_S,found,N,A,evals,k,i,j,w,v)
+      CALL dbcsr_iterator_start(iter, pao%matrix_N)
+      DO WHILE (dbcsr_iterator_blocks_left(iter))
+         CALL dbcsr_iterator_next_block(iter, arow, acol, block_N)
+         iatom = arow; CPASSERT(arow == acol)
+
+         CALL dbcsr_get_block_p(matrix=pao%matrix_N_inv, row=iatom, col=iatom, block=block_N_inv, found=found)
+         CPASSERT(ASSOCIATED(block_N_inv))
+
+         CALL dbcsr_get_block_p(matrix=matrix_s(1)%matrix, row=iatom, col=iatom, block=block_S, found=found)
+         CPASSERT(ASSOCIATED(block_S))
+
+         N = SIZE(block_S, 1); CPASSERT(SIZE(block_S, 1) == SIZE(block_S, 2)) ! primary basis size
+         ALLOCATE (A(N, N), evals(N))
+
+         ! take square root of atomic overlap matrix
+         A = block_S
+         CALL diamat_all(A, evals) !afterwards A contains the eigenvectors
+         block_N = 0.0_dp
+         block_N_inv = 0.0_dp
+         DO k = 1, N
+            ! NOTE: To maintain a consistent notation with the Berghold paper,
+            ! the "_inv" is swapped: N^{-1}=sqrt(S); N=sqrt(S)^{-1}
+            w = 1.0_dp/SQRT(evals(k))
+            v = SQRT(evals(k))
+            DO i = 1, N
+               DO j = 1, N
+                  block_N(i, j) = block_N(i, j) + w*A(i, k)*A(j, k)
+                  block_N_inv(i, j) = block_N_inv(i, j) + v*A(i, k)*A(j, k)
+               END DO
+            END DO
+         END DO
+         DEALLOCATE (A, evals)
+      END DO
+      CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+
+      ! store a copies of N and N_inv that are distributed according to pao%diag_distribution
+      CALL dbcsr_create(pao%matrix_N_diag, &
+                        name="PAO matrix_N_diag", &
+                        dist=pao%diag_distribution, &
+                        template=matrix_s(1)%matrix)
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_N_diag)
+      CALL dbcsr_complete_redistribute(pao%matrix_N, pao%matrix_N_diag)
+      CALL dbcsr_create(pao%matrix_N_inv_diag, &
+                        name="PAO matrix_N_inv_diag", &
+                        dist=pao%diag_distribution, &
+                        template=matrix_s(1)%matrix)
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_N_inv_diag)
+      CALL dbcsr_complete_redistribute(pao%matrix_N_inv, pao%matrix_N_inv_diag)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_build_orthogonalizer
+
+! **************************************************************************************************
+!> \brief Build rectangular matrix to converert between primary and PAO basis.
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_build_selector(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_build_selector'
+
+      INTEGER                                            :: acol, arow, handle, i, iatom, ikind, M, &
+                                                            natoms
+      INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: blk_sizes_aux, blk_sizes_pri
+      REAL(dp), DIMENSION(:, :), POINTER                 :: block_Y
+      TYPE(dbcsr_iterator_type)                          :: iter
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, &
+                      natom=natoms, &
+                      matrix_s=matrix_s, &
+                      qs_kind_set=qs_kind_set, &
+                      particle_set=particle_set)
+
+      CALL dbcsr_get_info(matrix_s(1)%matrix, col_blk_size=blk_sizes_pri)
+
+      ALLOCATE (blk_sizes_aux(natoms))
+      DO iatom = 1, natoms
+         CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
+         CALL get_qs_kind(qs_kind_set(ikind), pao_basis_size=M)
+         CPASSERT(M > 0)
+         IF (blk_sizes_pri(iatom) < M) THEN
+            CPABORT("PAO basis size exceeds primary basis size.")
+         END IF
+         blk_sizes_aux(iatom) = M
+      END DO
+
+      CALL dbcsr_create(pao%matrix_Y, &
+                        template=matrix_s(1)%matrix, &
+                        matrix_type="N", &
+                        row_blk_size=blk_sizes_pri, &
+                        col_blk_size=blk_sizes_aux, &
+                        name="PAO matrix_Y")
+      DEALLOCATE (blk_sizes_aux)
+
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_Y)
+
+!$OMP PARALLEL DEFAULT(NONE) SHARED(pao) &
+!$OMP PRIVATE(iter,arow,acol,block_Y,i,M)
+      CALL dbcsr_iterator_start(iter, pao%matrix_Y)
+      DO WHILE (dbcsr_iterator_blocks_left(iter))
+         CALL dbcsr_iterator_next_block(iter, arow, acol, block_Y)
+         M = SIZE(block_Y, 2) ! size of pao basis
+         block_Y = 0.0_dp
+         DO i = 1, M
+            block_Y(i, i) = 1.0_dp
+         END DO
+      END DO
+      CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_build_selector
+
+! **************************************************************************************************
+!> \brief Creates new DBCSR distribution which spreads diagonal blocks evenly across ranks
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_build_diag_distribution(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_build_diag_distribution'
+
+      INTEGER                                            :: handle, iatom, natoms, pgrid_cols, &
+                                                            pgrid_rows
+      INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: diag_col_dist, diag_row_dist
+      TYPE(dbcsr_distribution_type)                      :: main_dist
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, natom=natoms, matrix_s=matrix_s)
+
+      ! get processor grid from matrix_s
+      CALL dbcsr_get_info(matrix=matrix_s(1)%matrix, distribution=main_dist)
+      CALL dbcsr_distribution_get(main_dist, nprows=pgrid_rows, npcols=pgrid_cols)
+
+      ! create new mapping of matrix-grid to processor-grid
+      ALLOCATE (diag_row_dist(natoms), diag_col_dist(natoms))
+      DO iatom = 1, natoms
+         diag_row_dist(iatom) = MOD(iatom - 1, pgrid_rows)
+         diag_col_dist(iatom) = MOD((iatom - 1)/pgrid_rows, pgrid_cols)
+      END DO
+
+      ! instanciate distribution object
+      CALL dbcsr_distribution_new(pao%diag_distribution, template=main_dist, &
+                                  row_dist=diag_row_dist, col_dist=diag_col_dist)
+
+      DEALLOCATE (diag_row_dist, diag_col_dist)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_build_diag_distribution
+
+! **************************************************************************************************
+!> \brief Creates the matrix_X
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_build_matrix_X(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_build_matrix_X'
+
+      INTEGER                                            :: handle, iatom, ikind, natoms
+      INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: col_blk_size, row_blk_size
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, &
+                      natom=natoms, &
+                      particle_set=particle_set)
+
+      ! determine block-sizes of matrix_X
+      ALLOCATE (row_blk_size(natoms), col_blk_size(natoms))
+      col_blk_size = 1
+      DO iatom = 1, natoms
+         CALL get_atomic_kind(particle_set(iatom)%atomic_kind, kind_number=ikind)
+         CALL pao_param_count(pao, qs_env, ikind, nparams=row_blk_size(iatom))
+      END DO
+
+      ! build actual matrix_X
+      CALL dbcsr_create(pao%matrix_X, &
+                        name="PAO matrix_X", &
+                        dist=pao%diag_distribution, &
+                        matrix_type="N", &
+                        row_blk_size=row_blk_size, &
+                        col_blk_size=col_blk_size)
+      DEALLOCATE (row_blk_size, col_blk_size)
+
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_X)
+      CALL dbcsr_set(pao%matrix_X, 0.0_dp)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_build_matrix_X
+
+! **************************************************************************************************
+!> \brief Creates the matrix_H0 which contains the core hamiltonian
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_build_core_hamiltonian(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+
+      CALL get_qs_env(qs_env, &
+                      matrix_s=matrix_s, &
+                      atomic_kind_set=atomic_kind_set, &
+                      qs_kind_set=qs_kind_set)
+
+      ! allocate matrix_H0
+      CALL dbcsr_create(pao%matrix_H0, &
+                        name="PAO matrix_H0", &
+                        dist=pao%diag_distribution, &
+                        template=matrix_s(1)%matrix)
+      CALL dbcsr_reserve_diag_blocks(pao%matrix_H0)
+
+      ! calculate initial atomic fock matrix H0
+      ! Can't use matrix_ks from ls_scf_qs_atomic_guess(), because it's not rotationally invariant.
+      ! getting H0 directly from the atomic code
+      CALL calculate_atomic_fock_matrix(pao%matrix_H0, &
+                                        atomic_kind_set, &
+                                        qs_kind_set, &
+                                        ounit=pao%iw)
+
+   END SUBROUTINE pao_build_core_hamiltonian
+
+! **************************************************************************************************
+!> \brief Test whether the PAO optimization has reached convergence
+!> \param pao ...
+!> \param ls_scf_env ...
+!> \param new_energy ...
+!> \param is_converged ...
+! **************************************************************************************************
+   SUBROUTINE pao_test_convergence(pao, ls_scf_env, new_energy, is_converged)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(ls_scf_env_type)                              :: ls_scf_env
+      REAL(KIND=dp), INTENT(IN)                          :: new_energy
+      LOGICAL, INTENT(OUT)                               :: is_converged
+
+      REAL(KIND=dp)                                      :: energy_diff, loop_eps, now, time_diff
+
+      ! calculate progress
+      energy_diff = new_energy - pao%energy_prev
+      pao%energy_prev = new_energy
+      now = m_walltime()
+      time_diff = now - pao%step_start_time
+      pao%step_start_time = now
+
+      ! convergence criterion
+      loop_eps = pao%norm_G/ls_scf_env%nelectron_total
+      is_converged = loop_eps < pao%eps_pao
+
+      IF (pao%istep > 1) THEN
+         IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| energy improvement:", energy_diff
+         ! CPWARN_IF(energy_diff>0.0_dp, "PAO| energy increased")
+
+         ! print one-liner
+         IF (pao%iw > 0) WRITE (pao%iw, '(A,I6,11X,F20.9,1X,E10.3,1X,E10.3,1X,F9.3)') &
+            " PAO| step ", &
+            pao%istep, &
+            new_energy, &
+            loop_eps, &
+            pao%linesearch%step_size, & !prev step, which let to the current energy
+            time_diff
+      END IF
+   END SUBROUTINE pao_test_convergence
+
+! **************************************************************************************************
+!> \brief Calculate the pao energy
+!> \param pao ...
+!> \param qs_env ...
+!> \param ls_scf_env ...
+!> \param energy ...
+! **************************************************************************************************
+   SUBROUTINE pao_calc_energy(pao, qs_env, ls_scf_env, energy)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+      REAL(KIND=dp), INTENT(OUT)                         :: energy
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_calc_energy'
+
+      INTEGER                                            :: handle, ispin
+      REAL(KIND=dp)                                      :: penalty, trace_PH
+
+      CALL timeset(routineN, handle)
+
+      ! calculate matrix U, which determines the pao basis
+      CALL pao_calc_AB(pao, qs_env, ls_scf_env, gradient=.FALSE., penalty=penalty)
+
+      ! calculat S, S_inv, S_sqrt, and S_sqrt_inv in the new pao basis
+      CALL pao_rebuild_S(qs_env, ls_scf_env)
+
+      ! calculate the density matrix P in the pao basis
+      CALL pao_dm_trs4(qs_env, ls_scf_env)
+
+      ! calculate the energy from the trace(PH) in the pao basis
+      energy = 0.0_dp
+      DO ispin = 1, ls_scf_env%nspins
+         CALL dbcsr_dot(ls_scf_env%matrix_p(ispin), ls_scf_env%matrix_ks(ispin), trace_PH)
+         energy = energy + trace_PH
+      END DO
+
+      ! add penalty term
+      energy = energy + penalty
+
+      IF (pao%iw > 0) THEN
+         WRITE (pao%iw, *) ""
+         WRITE (pao%iw, *) "PAO| energy:", energy, "penalty:", penalty
+      END IF
+      CALL timestop(handle)
+   END SUBROUTINE pao_calc_energy
+
+! **************************************************************************************************
+!> \brief Ensure that the number of electrons is correct.
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_check_trace_PS(ls_scf_env)
+      TYPE(ls_scf_env_type)                              :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_check_trace_PS'
+
+      INTEGER                                            :: handle, ispin
+      REAL(KIND=dp)                                      :: tmp, trace_PS
+      TYPE(dbcsr_type)                                   :: matrix_S_desym
+
+      CALL timeset(routineN, handle)
+      CALL dbcsr_create(matrix_S_desym, template=ls_scf_env%matrix_s, matrix_type="N")
+      CALL dbcsr_desymmetrize(ls_scf_env%matrix_s, matrix_S_desym)
+
+      trace_PS = 0.0_dp
+      DO ispin = 1, ls_scf_env%nspins
+         CALL dbcsr_dot(ls_scf_env%matrix_p(ispin), matrix_S_desym, tmp)
+         trace_PS = trace_PS + tmp
+      END DO
+
+      CALL dbcsr_release(matrix_S_desym)
+
+      IF (ABS(ls_scf_env%nelectron_total - trace_PS) > 0.5_dp) THEN
+         CPABORT("Number of electrons wrong. Trace(PS) ="//cp_to_string(trace_PS))
+      END IF
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_check_trace_PS
+
+! **************************************************************************************************
+!> \brief Read primary density matrix from file.
+!> \param pao ...
+!> \param qs_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_read_preopt_dm(pao, qs_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_read_preopt_dm'
+
+      INTEGER                                            :: handle, ispin
+      REAL(KIND=dp)                                      :: cs_pos
+      TYPE(dbcsr_distribution_type)                      :: dist
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s, rho_ao
+      TYPE(dbcsr_type)                                   :: matrix_tmp
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(qs_energy_type), POINTER                      :: energy
+      TYPE(qs_rho_type), POINTER                         :: rho
+
+      CALL timeset(routineN, handle)
+
+      CALL get_qs_env(qs_env, &
+                      dft_control=dft_control, &
+                      matrix_s=matrix_s, &
+                      rho=rho, &
+                      energy=energy)
+
+      CALL qs_rho_get(rho, rho_ao=rho_ao)
+
+      IF (dft_control%nspins /= 1) CPABORT("open shell not yet implemented")
+
+      CALL dbcsr_get_info(matrix_s(1)%matrix, distribution=dist)
+
+      DO ispin = 1, dft_control%nspins
+         CALL dbcsr_binary_read(pao%preopt_dm_file, matrix_new=matrix_tmp, distribution=dist)
+         cs_pos = dbcsr_checksum(matrix_tmp, pos=.TRUE.)
+         IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| Read restart DM "// &
+            TRIM(pao%preopt_dm_file)//" with checksum: ", cs_pos
+         CALL dbcsr_copy(rho_ao(ispin)%matrix, matrix_tmp, keep_sparsity=.TRUE.)
+         CALL dbcsr_release(matrix_tmp)
+      END DO
+
+      ! calculate corresponding ks matrix
+      CALL qs_rho_update_rho(rho, qs_env=qs_env)
+      CALL qs_ks_did_change(qs_env%ks_env, rho_changed=.TRUE.)
+      CALL qs_ks_update_qs_env(qs_env, calculate_forces=.FALSE., &
+                               just_energy=.FALSE., print_active=.TRUE.)
+      IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| Quickstep energy from restart density:", energy%total
+
+      CALL timestop(handle)
+
+   END SUBROUTINE pao_read_preopt_dm
+
+! **************************************************************************************************
+!> \brief Rebuilds S, S_inv, S_sqrt, and S_sqrt_inv in the pao basis
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_rebuild_S(qs_env, ls_scf_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_rebuild_S'
+
+      INTEGER                                            :: handle
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+
+      CALL timeset(routineN, handle)
+
+      CALL dbcsr_release(ls_scf_env%matrix_s_inv)
+      CALL dbcsr_release(ls_scf_env%matrix_s_sqrt)
+      CALL dbcsr_release(ls_scf_env%matrix_s_sqrt_inv)
+
+      CALL get_qs_env(qs_env, matrix_s=matrix_s)
+      CALL ls_scf_init_matrix_s(matrix_s(1)%matrix, ls_scf_env)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_rebuild_S
+
+! **************************************************************************************************
+!> \brief Calculate density matrix using TRS4 purification
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_dm_trs4(qs_env, ls_scf_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_dm_trs4'
+
+      CHARACTER(LEN=default_path_length)                 :: project_name
+      INTEGER                                            :: handle, ispin, nelectron_spin_real, nspin
+      LOGICAL                                            :: converged
+      REAL(KIND=dp)                                      :: homo_spin, lumo_spin, mu_spin
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks
+
+      CALL timeset(routineN, handle)
+      logger => cp_get_default_logger()
+      project_name = logger%iter_info%project_name
+      nspin = ls_scf_env%nspins
+
+      CALL get_qs_env(qs_env, matrix_ks=matrix_ks)
+      DO ispin = 1, nspin
+         CALL matrix_qs_to_ls(ls_scf_env%matrix_ks(ispin), matrix_ks(ispin)%matrix, &
+                              ls_scf_env%ls_mstruct, covariant=.TRUE.)
+
+         nelectron_spin_real = ls_scf_env%nelectron_spin(ispin)
+         IF (ls_scf_env%nspins == 1) nelectron_spin_real = nelectron_spin_real/2
+         CALL density_matrix_trs4(ls_scf_env%matrix_p(ispin), ls_scf_env%matrix_ks(ispin), &
+                                  ls_scf_env%matrix_s_sqrt_inv, &
+                                  nelectron_spin_real, ls_scf_env%eps_filter, homo_spin, lumo_spin, mu_spin, &
+                                  dynamic_threshold=.FALSE., converged=converged, &
+                                  max_iter_lanczos=ls_scf_env%max_iter_lanczos, &
+                                  eps_lanczos=ls_scf_env%eps_lanczos)
+         IF (.NOT. converged) CPABORT("TRS4 did not converge")
+      END DO
+
+      IF (nspin == 1) CALL dbcsr_scale(ls_scf_env%matrix_p(1), 2.0_dp)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_dm_trs4
+
+! **************************************************************************************************
+!> \brief Debugging routine for checking the analytic gradient.
+!> \param pao ...
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_check_grad(pao, qs_env, ls_scf_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_check_grad'
+
+      INTEGER                                            :: handle, i, iatom, j, natoms
+      INTEGER, DIMENSION(:), POINTER                     :: blk_sizes_col, blk_sizes_row
+      LOGICAL                                            :: found
+      REAL(dp)                                           :: delta, delta_max, eps, Gij_num
+      REAL(dp), DIMENSION(:, :), POINTER                 :: block_G, block_X
+      TYPE(ls_mstruct_type), POINTER                     :: ls_mstruct
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+
+      IF (pao%check_grad_tol < 0.0_dp) RETURN ! no checking
+
+      CALL timeset(routineN, handle)
+
+      ls_mstruct => ls_scf_env%ls_mstruct
+
+      CALL get_qs_env(qs_env, para_env=para_env, natom=natoms)
+
+      eps = pao%num_grad_eps
+      delta_max = 0.0_dp
+
+      CALL dbcsr_get_info(pao%matrix_X, col_blk_size=blk_sizes_col, row_blk_size=blk_sizes_row)
+
+      ! can not use an iterator here, because other DBCSR routines are called within loop.
+      DO iatom = 1, natoms
+         IF (pao%iw > 0) WRITE (pao%iw, *) 'PAO| checking gradient of atom ', iatom
+         CALL dbcsr_get_block_p(matrix=pao%matrix_X, row=iatom, col=iatom, block=block_X, found=found)
+
+         IF (ASSOCIATED(block_X)) THEN !only one node actually has the block
+            CALL dbcsr_get_block_p(matrix=pao%matrix_G, row=iatom, col=iatom, block=block_G, found=found)
+            CPASSERT(ASSOCIATED(block_G))
+         END IF
+
+         DO i = 1, blk_sizes_row(iatom)
+            DO j = 1, blk_sizes_col(iatom)
+               SELECT CASE (pao%num_grad_order)
+               CASE (2) ! calculate derivative to 2th order
+                  Gij_num = -eval_point(block_X, i, j, -eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num + eval_point(block_X, i, j, +eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num/(2.0_dp*eps)
+
+               CASE (4) ! calculate derivative to 4th order
+                  Gij_num = eval_point(block_X, i, j, -2_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num - 8_dp*eval_point(block_X, i, j, -1_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num + 8_dp*eval_point(block_X, i, j, +1_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num - eval_point(block_X, i, j, +2_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num/(12.0_dp*eps)
+
+               CASE (6) ! calculate derivative to 6th order
+                  Gij_num = -1_dp*eval_point(block_X, i, j, -3_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num + 9_dp*eval_point(block_X, i, j, -2_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num - 45_dp*eval_point(block_X, i, j, -1_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num + 45_dp*eval_point(block_X, i, j, +1_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num - 9_dp*eval_point(block_X, i, j, +2_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num + 1_dp*eval_point(block_X, i, j, +3_dp*eps, pao, ls_scf_env, qs_env)
+                  Gij_num = Gij_num/(60.0_dp*eps)
+
+               CASE DEFAULT
+                  CPABORT("Unsupported numerical derivative order: "//cp_to_string(pao%num_grad_order))
+               END SELECT
+
+               IF (ASSOCIATED(block_X)) THEN
+                  delta = ABS(Gij_num - block_G(i, j))
+                  delta_max = MAX(delta_max, delta)
+                  !WRITE (*,*) "gradient check", iatom, i, j, Gij_num, block_G(i,j), delta
+               END IF
+            END DO
+         END DO
+      END DO
+
+      CALL para_env%max(delta_max)
+      IF (pao%iw > 0) WRITE (pao%iw, *) 'PAO| checked gradient, max delta:', delta_max
+      IF (delta_max > pao%check_grad_tol) CALL cp_abort(__LOCATION__, &
+                                                        "Analytic and numeric gradients differ too much:"//cp_to_string(delta_max))
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_check_grad
+
+! **************************************************************************************************
+!> \brief Helper routine for pao_check_grad()
+!> \param block_X ...
+!> \param i ...
+!> \param j ...
+!> \param eps ...
+!> \param pao ...
+!> \param ls_scf_env ...
+!> \param qs_env ...
+!> \return ...
+! **************************************************************************************************
+   FUNCTION eval_point(block_X, i, j, eps, pao, ls_scf_env, qs_env) RESULT(energy)
+      REAL(dp), DIMENSION(:, :), POINTER                 :: block_X
+      INTEGER, INTENT(IN)                                :: i, j
+      REAL(dp), INTENT(IN)                               :: eps
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      REAL(dp)                                           :: energy
+
+      REAL(dp)                                           :: old_Xij
+
+      IF (ASSOCIATED(block_X)) THEN
+         old_Xij = block_X(i, j) ! backup old block_X
+         block_X(i, j) = block_X(i, j) + eps ! add perturbation
+      END IF
+
+      ! calculate energy
+      CALL pao_calc_energy(pao, qs_env, ls_scf_env, energy)
+
+      ! restore old block_X
+      IF (ASSOCIATED(block_X)) THEN
+         block_X(i, j) = old_Xij
+      END IF
+
+   END FUNCTION eval_point
+
+! **************************************************************************************************
+!> \brief Stores density matrix as initial guess for next SCF optimization.
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_store_P(qs_env, ls_scf_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_store_P'
+
+      INTEGER                                            :: handle, ispin, istore
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(ls_mstruct_type), POINTER                     :: ls_mstruct
+      TYPE(pao_env_type), POINTER                        :: pao
+
+      IF (ls_scf_env%scf_history%nstore == 0) RETURN
+      CALL timeset(routineN, handle)
+      ls_mstruct => ls_scf_env%ls_mstruct
+      pao => ls_scf_env%pao_env
+      CALL get_qs_env(qs_env, dft_control=dft_control, matrix_s=matrix_s)
+
+      ls_scf_env%scf_history%istore = ls_scf_env%scf_history%istore + 1
+      istore = MOD(ls_scf_env%scf_history%istore - 1, ls_scf_env%scf_history%nstore) + 1
+      IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| Storing density matrix for ASPC guess in slot:", istore
+
+      ! initialize storage
+      IF (ls_scf_env%scf_history%istore <= ls_scf_env%scf_history%nstore) THEN
+         DO ispin = 1, dft_control%nspins
+            CALL dbcsr_create(ls_scf_env%scf_history%matrix(ispin, istore), template=matrix_s(1)%matrix)
+         END DO
+      END IF
+
+      ! We are storing the density matrix in the non-orthonormal primary basis.
+      ! While the orthonormal basis would yield better extrapolations,
+      ! we simply can not afford to calculat S_sqrt in the primary basis.
+      DO ispin = 1, dft_control%nspins
+         ! transform into primary basis
+         CALL matrix_ls_to_qs(ls_scf_env%scf_history%matrix(ispin, istore), ls_scf_env%matrix_p(ispin), &
+                              ls_scf_env%ls_mstruct, covariant=.FALSE., keep_sparsity=.FALSE.)
+      END DO
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_store_P
+
+! **************************************************************************************************
+!> \brief Provide an initial guess for the density matrix
+!> \param pao ...
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_guess_initial_P(pao, qs_env, ls_scf_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'pao_guess_initial_P'
+
+      INTEGER                                            :: handle
+
+      CALL timeset(routineN, handle)
+
+      IF (ls_scf_env%scf_history%istore > 0) THEN
+         CALL pao_aspc_guess_P(pao, qs_env, ls_scf_env)
+         pao%need_initial_scf = .TRUE.
+      ELSE
+         IF (LEN_TRIM(pao%preopt_dm_file) > 0) THEN
+            CALL pao_read_preopt_dm(pao, qs_env)
+            pao%need_initial_scf = .FALSE.
+            pao%preopt_dm_file = "" ! load only for first MD step
+         ELSE
+            CALL ls_scf_qs_atomic_guess(qs_env, ls_scf_env, ls_scf_env%energy_init)
+            IF (pao%iw > 0) WRITE (pao%iw, '(A,F20.9)') &
+               " PAO| Energy from initial atomic guess:", ls_scf_env%energy_init
+            pao%need_initial_scf = .TRUE.
+         END IF
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE pao_guess_initial_P
+
+! **************************************************************************************************
+!> \brief Run the Always Stable Predictor-Corrector to guess an initial density matrix
+!> \param pao ...
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_aspc_guess_P(pao, qs_env, ls_scf_env)
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_aspc_guess_P'
+
+      INTEGER                                            :: handle, iaspc, ispin, istore, naspc
+      REAL(dp)                                           :: alpha
+      TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s
+      TYPE(dbcsr_type)                                   :: matrix_P
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(ls_mstruct_type), POINTER                     :: ls_mstruct
+
+      CALL timeset(routineN, handle)
+      ls_mstruct => ls_scf_env%ls_mstruct
+      CPASSERT(ls_scf_env%scf_history%istore > 0)
+      CALL cite_reference(Kolafa2004)
+      CALL cite_reference(Kuhne2007)
+      CALL get_qs_env(qs_env, dft_control=dft_control, matrix_s=matrix_s)
+
+      IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| Calculating initial guess with ASPC"
+
+      CALL dbcsr_create(matrix_P, template=matrix_s(1)%matrix)
+
+      naspc = MIN(ls_scf_env%scf_history%istore, ls_scf_env%scf_history%nstore)
+      DO ispin = 1, dft_control%nspins
+         ! actual extrapolation
+         CALL dbcsr_set(matrix_P, 0.0_dp)
+         DO iaspc = 1, naspc
+            alpha = (-1.0_dp)**(iaspc + 1)*REAL(iaspc, KIND=dp)* &
+                    binomial(2*naspc, naspc - iaspc)/binomial(2*naspc - 2, naspc - 1)
+            istore = MOD(ls_scf_env%scf_history%istore - iaspc, ls_scf_env%scf_history%nstore) + 1
+            CALL dbcsr_add(matrix_P, ls_scf_env%scf_history%matrix(ispin, istore), 1.0_dp, alpha)
+         END DO
+
+         ! transform back from primary basis into pao basis
+         CALL matrix_qs_to_ls(ls_scf_env%matrix_p(ispin), matrix_P, ls_scf_env%ls_mstruct, covariant=.FALSE.)
+      END DO
+
+      CALL dbcsr_release(matrix_P)
+
+      ! linear combination of P's is not idempotent. A bit of McWeeny is needed to ensure it is again
+      DO ispin = 1, dft_control%nspins
+         IF (dft_control%nspins == 1) CALL dbcsr_scale(ls_scf_env%matrix_p(ispin), 0.5_dp)
+         ! to ensure that noisy blocks do not build up during MD (in particular with curvy) filter that guess a bit more
+         CALL dbcsr_filter(ls_scf_env%matrix_p(ispin), ls_scf_env%eps_filter**(2.0_dp/3.0_dp))
+         ! we could go to the orthonomal basis, but it seems not worth the trouble
+         ! TODO : 10 iterations is a conservative upper bound, figure out when it fails
+         CALL purify_mcweeny(ls_scf_env%matrix_p(ispin:ispin), ls_scf_env%matrix_s, ls_scf_env%eps_filter, 10)
+         IF (dft_control%nspins == 1) CALL dbcsr_scale(ls_scf_env%matrix_p(ispin), 2.0_dp)
+      END DO
+
+      CALL pao_check_trace_PS(ls_scf_env) ! sanity check
+
+      ! compute corresponding energy and ks matrix
+      CALL ls_scf_dm_to_ks(qs_env, ls_scf_env, ls_scf_env%energy_init, iscf=0)
+
+      CALL timestop(handle)
+   END SUBROUTINE pao_aspc_guess_P
+
+! **************************************************************************************************
+!> \brief Calculate the forces contributed by PAO
+!> \param qs_env ...
+!> \param ls_scf_env ...
+! **************************************************************************************************
+   SUBROUTINE pao_add_forces(qs_env, ls_scf_env)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(ls_scf_env_type), TARGET                      :: ls_scf_env
+
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pao_add_forces'
+
+      INTEGER                                            :: handle, iatom, natoms
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: forces
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(pao_env_type), POINTER                        :: pao
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+
+      CALL timeset(routineN, handle)
+      pao => ls_scf_env%pao_env
+
+      IF (pao%iw > 0) WRITE (pao%iw, *) "PAO| Adding forces."
+
+      IF (pao%max_pao /= 0) THEN
+         IF (pao%penalty_strength /= 0.0_dp) THEN
+            CPABORT("PAO forces require PENALTY_STRENGTH or MAX_PAO set to zero")
+         END IF
+         IF (pao%linpot_regu_strength /= 0.0_dp) THEN
+            CPABORT("PAO forces require LINPOT_REGULARIZATION_STRENGTH or MAX_PAO set to zero")
+         END IF
+         IF (pao%regularization /= 0.0_dp) THEN
+            CPABORT("PAO forces require REGULARIZATION or MAX_PAO set to zero")
+         END IF
+      END IF
+
+      CALL get_qs_env(qs_env, &
+                      para_env=para_env, &
+                      particle_set=particle_set, &
+                      natom=natoms)
+
+      ALLOCATE (forces(natoms, 3))
+      CALL pao_calc_AB(pao, qs_env, ls_scf_env, gradient=.TRUE., forces=forces) ! without penalty terms
+
+      IF (SIZE(pao%ml_training_set) > 0) THEN
+         CALL pao_ml_forces(pao, qs_env, pao%matrix_G, forces)
+      END IF
+
+      IF (ALLOCATED(pao%models)) THEN
+         CALL pao_model_forces(pao, qs_env, pao%matrix_G, forces)
+      END IF
+
+      CALL para_env%sum(forces)
+      DO iatom = 1, natoms
+         particle_set(iatom)%f = particle_set(iatom)%f + forces(iatom, :)
+      END DO
+
+      DEALLOCATE (forces)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE pao_add_forces
+
+END MODULE pao_methods

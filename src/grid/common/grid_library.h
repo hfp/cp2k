@@ -34,9 +34,8 @@ void grid_library_finalize(void);
  ******************************************************************************/
 typedef struct {
   enum grid_backend
-      backend;       // Selectes the backend to be used by the grid library.
-  bool validate;     // When true the reference backend runs in shadow mode.
-  bool apply_cutoff; // only important for the dgemm and gpu backends
+      backend;         // Selectes the backend to be used by the grid library.
+  bool validate;       // When true the reference backend runs in shadow mode.
   int dump; // number of collocate and integrate calls written to file each
   bool deterministic; // collocate reproducibly for a given number of threads
 } grid_library_config;
@@ -46,8 +45,8 @@ typedef struct {
  * \author Ole Schuett
  ******************************************************************************/
 void grid_library_set_config(const enum grid_backend backend,
-                             const bool validate, const bool apply_cutoff,
-                             const int dump, const bool deterministic);
+                             const bool validate, const int dump,
+                             const bool deterministic);
 
 /*******************************************************************************
  * \brief Returns the library config.

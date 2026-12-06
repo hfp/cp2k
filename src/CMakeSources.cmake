@@ -346,7 +346,6 @@ list(
   input_cp2k_projection_rtp.F
   input_cp2k_properties_dft.F
   input_cp2k_pwdft.F
-  input_cp2k_qmmm.F
   input_cp2k_read.F
   input_cp2k_resp.F
   input_cp2k_restarts_util.F
@@ -512,27 +511,6 @@ list(
   pair_potential.F
   pair_potential_types.F
   pair_potential_util.F
-  pao_input.F
-  pao_io.F
-  pao_linpot_full.F
-  pao_linpot_rotinv.F
-  pao_main.F
-  pao_methods.F
-  pao_ml_descriptor.F
-  pao_ml.F
-  pao_ml_gaussprocess.F
-  pao_ml_neuralnet.F
-  pao_model.F
-  pao_optimizer.F
-  pao_param_exp.F
-  pao_param.F
-  pao_param_equi.F
-  pao_param_fock.F
-  pao_param_gth.F
-  pao_param_linpot.F
-  pao_param_methods.F
-  pao_potentials.F
-  pao_types.F
   particle_methods.F
   paw_proj_set_types.F
   pexsi_interface.F
@@ -549,32 +527,6 @@ list(
   preconditioner_makes.F
   preconditioner_solvers.F
   preconditioner_types.F
-  qmmm_create.F
-  qmmm_elpot.F
-  qmmm_ff_fist.F
-  qmmm_force.F
-  qmmm_gaussian_data.F
-  qmmm_gaussian_init.F
-  qmmm_gaussian_input.F
-  qmmm_gaussian_types.F
-  qmmm_gpw_energy.F
-  qmmm_gpw_forces.F
-  qmmm_image_charge.F
-  qmmm_init.F
-  qmmm_links_methods.F
-  qmmm_per_elpot.F
-  qmmm_pw_grid.F
-  qmmm_se_energy.F
-  qmmm_se_forces.F
-  qmmm_topology_util.F
-  qmmm_types.F
-  qmmm_types_low.F
-  qmmm_util.F
-  qmmmx_create.F
-  qmmmx_force.F
-  qmmmx_types.F
-  qmmmx_update.F
-  qmmmx_util.F
   qs_2nd_kernel_ao.F
   qs_active_space_fci.F
   qs_active_space_methods.F
@@ -1314,6 +1266,31 @@ list(
 list(
   APPEND
   CP2K_SRCS_F
+  pao/pao_input.F
+  pao/pao_io.F
+  pao/pao_linpot_full.F
+  pao/pao_linpot_rotinv.F
+  pao/pao_main.F
+  pao/pao_methods.F
+  pao/pao_ml_descriptor.F
+  pao/pao_ml.F
+  pao/pao_ml_gaussprocess.F
+  pao/pao_ml_neuralnet.F
+  pao/pao_model.F
+  pao/pao_optimizer.F
+  pao/pao_param_exp.F
+  pao/pao_param.F
+  pao/pao_param_equi.F
+  pao/pao_param_fock.F
+  pao/pao_param_gth.F
+  pao/pao_param_linpot.F
+  pao/pao_param_methods.F
+  pao/pao_potentials.F
+  pao/pao_types.F)
+
+list(
+  APPEND
+  CP2K_SRCS_F
   pw/cp_linked_list_pw.F
   pw/cube_utils.F
   pw/dct.F
@@ -1355,6 +1332,37 @@ list(
   pw/realspace_grid_cube.F
   pw/realspace_grid_types.F
   pw/rs_methods.F)
+
+list(
+  APPEND
+  CP2K_SRCS_F
+  qmmm/input_cp2k_qmmm.F
+  qmmm/qmmm_create.F
+  qmmm/qmmm_elpot.F
+  qmmm/qmmm_ff_fist.F
+  qmmm/qmmm_force.F
+  qmmm/qmmm_gaussian_data.F
+  qmmm/qmmm_gaussian_init.F
+  qmmm/qmmm_gaussian_input.F
+  qmmm/qmmm_gaussian_types.F
+  qmmm/qmmm_gpw_energy.F
+  qmmm/qmmm_gpw_forces.F
+  qmmm/qmmm_image_charge.F
+  qmmm/qmmm_init.F
+  qmmm/qmmm_links_methods.F
+  qmmm/qmmm_per_elpot.F
+  qmmm/qmmm_pw_grid.F
+  qmmm/qmmm_se_energy.F
+  qmmm/qmmm_se_forces.F
+  qmmm/qmmm_topology_util.F
+  qmmm/qmmm_types.F
+  qmmm/qmmm_types_low.F
+  qmmm/qmmm_util.F
+  qmmm/qmmmx_create.F
+  qmmm/qmmmx_force.F
+  qmmm/qmmmx_types.F
+  qmmm/qmmmx_update.F
+  qmmm/qmmmx_util.F)
 
 list(
   APPEND
@@ -1496,8 +1504,11 @@ list(
   xc_adiabatic_methods.F
   xc_adiabatic_utils.F
   xc/cp_linked_list_xc_deriv.F
+  xc/skala_env_types.F
+  xc/skala_feature_keys.F
   xc/skala_gpw_features.F
   xc/skala_gpw_functional.F
+  xc/skala_model_selection.F
   xc/skala_periodic_partition.F
   xc/skala_torch_api.F
   xc_pot_saop.F
@@ -1630,15 +1641,6 @@ set(CP2K_GRID_SRCS_C
     grid/common/grid_basis_set.c
     grid/common/grid_library.c
     grid/common/grid_sphere_cache.c
-    grid/dgemm/grid_dgemm_coefficients.c
-    grid/dgemm/grid_dgemm_collocation_integration.c
-    grid/dgemm/grid_dgemm_collocate.c
-    grid/dgemm/grid_dgemm_context.c
-    grid/dgemm/grid_dgemm_integrate.c
-    grid/dgemm/grid_dgemm_prepare_pab.c
-    grid/dgemm/grid_dgemm_non_orthorombic_corrections.c
-    grid/dgemm/grid_dgemm_tensor_local.c
-    grid/dgemm/grid_dgemm_utils.c
     grid/grid_task_list.c
     grid/ref/grid_ref_collocate.c
     grid/ref/grid_ref_integrate.c

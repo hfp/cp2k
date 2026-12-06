@@ -38,7 +38,6 @@ static bool library_initialized = false;
 static int max_threads = 0;
 static grid_library_config config = {.backend = GRID_BACKEND_AUTO,
                                      .validate = false,
-                                     .apply_cutoff = false,
                                      .dump = 0,
                                      .deterministic = false};
 
@@ -198,11 +197,10 @@ void *grid_library_get_scratch(const size_t bytes) {
  * \author Ole Schuett
  ******************************************************************************/
 void grid_library_set_config(const enum grid_backend backend,
-                             const bool validate, const bool apply_cutoff,
-                             const int dump, const bool deterministic) {
+                             const bool validate, const int dump,
+                             const bool deterministic) {
   config.backend = backend;
   config.validate = validate;
-  config.apply_cutoff = apply_cutoff;
   config.dump = dump;
   config.deterministic = deterministic;
 }
@@ -315,7 +313,7 @@ void grid_library_print_stats(const int fortran_comm,
 
   const char *kernel_names[] = {"collocate ortho", "integrate ortho",
                                 "collocate general", "integrate general"};
-  const char *backend_names[] = {"REF", "CPU", "DGEMM", "GPU"};
+  const char *backend_names[] = {"REF", "CPU", "GPU"};
 
   for (int i = 0; i < ncounters; i++) {
     if (counters[i][0] == 0)

@@ -1,5 +1,7 @@
 # Python interface
 
+![pycp2k](../_static/pycp2k_logo_400.png)
+
 This package calls the C API of `libcp2k` in the Python process using `ctypes`. It does not start
 `cp2k` or `cp2k_shell`, parse energy/force output, or require Cython. NumPy is the only required
 Python dependency; ASE, mpi4py, OpenMM and LAMMPS are optional. The shared CP2K library and its
@@ -267,6 +269,22 @@ propagate callback errors collectively. When using raw LAMMPS commands instead, 
 every command and handle failures collectively. Callback failure requests a timeout; discard that
 run's results. CP2K native aborts cannot be caught by Python. Do not `clear` or externally `unfix`
 while attached. Recreate the callback after loading a LAMMPS restart.
+
+## i-PI
+
+With i-PI driving the simulation, a single Python process can supply CP2K energy, forces and
+potential virial in atomic units. Install the optional driver from a CP2K checkout with
+`python -m pip install './python[ipi]'`. Start i-PI with a Unix `ffsocket` at address `water`, then
+launch the force provider separately:
+
+```bash
+python -m cp2k.ipi_driver -u -a water -o input_file=water.inp,output_file=water.out
+```
+
+Use the same atom order in both inputs and enable `STRESS_TENSOR ANALYTICAL` (where supported) in
+CP2K. The driver reuses one force environment for successive geometries. The standard i-PI runner
+handles the socket. Use a scalar socket with one process per client, not MPI groups or batched
+requests.
 
 ## Independent MPI / socket backend
 
