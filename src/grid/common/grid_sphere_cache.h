@@ -12,7 +12,9 @@
  * \brief Struct holding the sphere cache for one grid as specified by dr[3].
  * \author Ole Schuett
  ******************************************************************************/
+#if !defined(__OPENCL_VERSION__)
 #include <math.h>
+#endif
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define GRID_SPHERE_HOST_DEVICE __host__ __device__
