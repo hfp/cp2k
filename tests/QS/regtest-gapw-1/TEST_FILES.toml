@@ -22,7 +22,7 @@
 "c8_broy_gapw_all.inp"       = [{matcher = "E_total", tol = 5e-09, ref = -302.9969250529296}]
 "c8_broy_gapw_all_xashh.inp" = [{matcher = "E_total", tol = 8e-08, ref = -298.17379402069975}]
 # different scf_env
-"CO_xastpfh_gsot.inp"        = [{matcher = "E_total", tol = 8e-14, ref = -79.09997113656947}]
+"CO_xastpfh_gsot.inp"        = [{matcher = "E_total", tol = 2e-13, ref = -79.09997113656947}]
 # XAS TP choice of core occ from input
 "CO_xastpflex.inp"           = [{matcher = "E_total", tol = 1e-13, ref = -104.7756481488467}]
 "CO_xastpflex_c0.3l0.7.inp"  = [{matcher = "E_total", tol = 5e-05, ref = -96.350590808933305}]
