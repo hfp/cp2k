@@ -82,6 +82,15 @@ void grid_sphere_cache_lookup(const double radius, const double dh[3][3],
  ******************************************************************************/
 void grid_sphere_cache_free(grid_sphere_cache *cache);
 
+/*******************************************************************************
+ * \brief Cutoff radius of a task off the orthorhombic path (general cells,
+ *        subdomain borders, core density): the radius plus half the smallest
+ *        grid spacing. The grid points within it of the center contribute.
+ * \param radius        Radius of the task.
+ * \param dh            Incremental grid matrix.
+ ******************************************************************************/
+double grid_sphere_cutoff(const double radius, const double dh[3][3]);
+
 #endif
 
 // EOF

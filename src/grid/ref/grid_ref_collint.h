@@ -823,8 +823,8 @@ cxyz_to_grid(const bool orthorhombic, const int border_mask, const int lp,
   } else {
     k = (GRID_DO_COLLOCATE) ? GRID_COLLOCATE_GENERAL : GRID_INTEGRATE_GENERAL;
     general_cxyz_to_grid(border_mask, lp, zetp, dh, dh_inv, rp, npts_global,
-                         npts_local, shift_local, border_width, radius, cxyz,
-                         grid);
+                         npts_local, shift_local, border_width,
+                         grid_sphere_cutoff(radius, dh), cxyz, grid);
   }
   grid_library_counter_add(lp, GRID_BACKEND_REF, k, 1);
 }

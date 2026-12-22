@@ -176,4 +176,18 @@ void grid_sphere_cache_free(grid_sphere_cache *cache) {
   cache->size = 0;
 }
 
+/*******************************************************************************
+ * \brief Cutoff radius of a task off the orthorhombic path.
+ *        See grid_sphere_cache.h for details.
+ ******************************************************************************/
+double grid_sphere_cutoff(const double radius, const double dh[3][3]) {
+  double h = 0.0;
+  for (int i = 0; i < 3; i++) {
+    const double n =
+        sqrt(dh[i][0] * dh[i][0] + dh[i][1] * dh[i][1] + dh[i][2] * dh[i][2]);
+    h = (0 == i || n < h) ? n : h;
+  }
+  return radius + 0.5 * h;
+}
+
 // EOF

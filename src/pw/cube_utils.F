@@ -187,8 +187,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Bounds of the cube that the grid library visits for a task of the given radius,
-!>        i.e., of its cutoff radius in orthorhombic cells (same rule as the halos sized by
-!>        init_cube_info).
+!>        i.e., of its cutoff radius (same rule as the halos sized by init_cube_info).
 !> \param info ...
 !> \param radius ...
 !> \param rp ...
@@ -202,6 +201,7 @@ CONTAINS
       INTEGER, INTENT(OUT)                               :: lb_cube(3), ub_cube(3)
 
       INTEGER                                            :: imr
+      REAL(KIND=dp)                                      :: hmin
 
       IF (info%orthorhombic) THEN
          imr = (cube_cutoff_index(radius, info%drmin) + 7)/8
@@ -213,7 +213,9 @@ CONTAINS
          lb_cube(:) = info%lb_cube(:, imr)
          ub_cube(:) = info%ub_cube(:, imr)
       ELSE
-         CALL return_cube_nonortho(info, radius, lb_cube, ub_cube, rp)
+         ! radius plus half the smallest grid spacing (grid_sphere_cutoff)
+         hmin = MIN(NORM2(info%dh(:, 1)), NORM2(info%dh(:, 2)), NORM2(info%dh(:, 3)))
+         CALL return_cube_nonortho(info, radius + 0.5_dp*hmin, lb_cube, ub_cube, rp)
       END IF
 
    END SUBROUTINE return_cube_cutoff
@@ -272,8 +274,8 @@ CONTAINS
       INTEGER                                            :: check_1, check_2, handle, i, igmin, imr, &
                                                             jg, jg2, jgmin, k, kg, kg2, kgmin, &
                                                             lb(3), ub(3)
-      REAL(KIND=dp)                                      :: drmin, dxi, dy2, dyi, dz2, dzi, radius, &
-                                                            radius2, rp(3)
+      REAL(KIND=dp)                                      :: drmin, dxi, dy2, dyi, dz2, dzi, hmin, &
+                                                            radius, radius2, rp(3)
 
       CALL timeset(routineN, handle)
       info%dr = dr
@@ -293,7 +295,10 @@ CONTAINS
          !
          ! could still be wrong (maybe needs an additional +1 to account for off-gridpoint rp's)
          !
-         CALL return_cube_nonortho(info, max_radius, lb, ub, rp)
+         ! cutoff radius of the grid library (see return_cube_cutoff)
+         hmin = MIN(NORM2(dh(:, 1)), NORM2(dh(:, 2)), NORM2(dh(:, 3)))
+         info%max_rad_ga = max_radius + 0.5_dp*hmin ! largest radius mapped
+         CALL return_cube_nonortho(info, info%max_rad_ga, lb, ub, rp)
          info%max_radius = MAX(MAXVAL(ABS(lb)), MAXVAL(ABS(ub)))
 
       ELSE
