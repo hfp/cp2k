@@ -316,7 +316,7 @@ CONTAINS
             IF (wf_history%store_wf_kp) THEN
                CALL get_kpoint_info(kpoints, kp_range=kp_range, use_real_wfn=use_real_wfn)
                kplocal = kp_range(2) - kp_range(1) + 1
-               nspin_kp = SIZE(kpoints%kp_env(1)%kpoint_env%mos)
+               nspin_kp = SIZE(kpoints%kp_env(1)%mos)
 
                CALL wfi_store_kp_pbc_shift(snapshot, cell, particle_set)
 
@@ -341,7 +341,7 @@ CONTAINS
                   ALLOCATE (snapshot%mo_state_kp(kplocal, nspin_kp))
                END IF
                DO ikp = 1, kplocal
-                  kp => kpoints%kp_env(ikp)%kpoint_env
+                  kp => kpoints%kp_env(ikp)
                   DO ispin = 1, nspin_kp
                      IF (use_real_wfn) THEN
                         CALL get_mo_set(kp%mos(ispin), mo_coeff=mo_coeff)
@@ -395,7 +395,7 @@ CONTAINS
       TYPE(qs_scf_env_type), POINTER                     :: scf_env
 
       CALL timeset(routineN, handle)
-      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_s_kp=matrix_s, scf_env=scf_env)
+      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_metric_kp=matrix_s, scf_env=scf_env)
       para_env => kpoints%blacs_env_all%para_env
       kplocal = SIZE(kpoints%kp_env)
       CPASSERT(kplocal > 0)
@@ -1263,7 +1263,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief Reorthogonalizes the wavefunctions from the previous step for k-points
-!>        using the current S(k) metric and rebuilds the density matrix.
+!>        using the current physical charge metric and rebuilds the density matrix.
 !> \param qs_env The QS environment
 !> \param io_unit output unit
 !> \param print_level print level
@@ -1309,7 +1309,7 @@ CONTAINS
       NULLIFY (dft_control, scf_control, kpoints, matrix_s_kp, scf_env, kp, &
                mo_coeff, wf_history, t1_state)
 
-      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_s_kp=matrix_s_kp, scf_env=scf_env, &
+      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_metric_kp=matrix_s_kp, scf_env=scf_env, &
                       dft_control=dft_control, scf_control=scf_control)
       CALL get_kpoint_info(kpoints, xkp=xkp, use_real_wfn=use_real_wfn, kp_range=kp_range)
       kplocal = kp_range(2) - kp_range(1) + 1
@@ -1345,7 +1345,7 @@ CONTAINS
       END IF
       IF (use_pbc_phase_ref) CALL wfi_compute_kp_pbc_shift(qs_env, pbc_shift_cur)
 
-      kp => kpoints%kp_env(1)%kpoint_env
+      kp => kpoints%kp_env(1)
       nspin = SIZE(kp%mos)
       CALL get_mo_set(kp%mos(1), nao=nao, nmo=nmo, cmo_coeff=mo_coeff)
 
@@ -1376,12 +1376,12 @@ CONTAINS
                                    csmat_cur, matrix_row=kpoint_spin_free)
 
       ! Phase B: bring the WFN from its saved/internal PBC image convention to
-      ! the current convention, then orthogonalize it with respect to S(k).
+      ! the current convention, then orthogonalize it with respect to the charge metric.
       ALLOCATE (eigenvalues(nmo))
       eval_thresh = 1.0E-12_dp
 
       DO ikp = 1, kplocal
-         kp => kpoints%kp_env(ikp)%kpoint_env
+         kp => kpoints%kp_env(ikp)
          DO ispin = 1, nspin
             IF (reload_snapshot_wf) THEN
                CALL cp_cfm_to_cfm(t1_state%wf_kp_cfm(ikp, ispin), cmos_new)
@@ -1427,7 +1427,7 @@ CONTAINS
             CALL cp_cfm_to_cfm(cmos_new, kp%mos(ispin)%cmo_coeff)
          END DO
          ! the MOS now hold extrapolated coefficients that are orthonormal under
-         ! the S(k) of the current geometry: a valid trial subspace for solvers.
+         ! the charge metric of the current geometry, giving a valid trial subspace for solvers.
          ! All WFN-based k-point extrapolation methods converge here (PS/ASPC
          ! and GEXT_PROJ finish through this routine). The flag is set once
          ! at their common write-back.
@@ -1443,7 +1443,7 @@ CONTAINS
             CPASSERT(SIZE(t1_state%mo_state_kp, 1) == kplocal)
             CPASSERT(SIZE(t1_state%mo_state_kp, 2) == nspin)
             DO ikp = 1, kplocal
-               kp => kpoints%kp_env(ikp)%kpoint_env
+               kp => kpoints%kp_env(ikp)
                DO ispin = 1, nspin
                   CALL wfs_restore_mo_state(t1_state%mo_state_kp(ikp, ispin), kp%mos(ispin))
                END DO
@@ -1612,7 +1612,7 @@ CONTAINS
       NULLIFY (kpoints, kp, mo_coeff, t0_state, t1_state, nmo_nmo_struct, &
                matrix_s_kp, xkp)
 
-      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_s_kp=matrix_s_kp)
+      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_metric_kp=matrix_s_kp)
       CALL get_kpoint_info(kpoints, use_real_wfn=use_real_wfn, kp_range=kp_range, xkp=xkp)
       kplocal = kp_range(2) - kp_range(1) + 1
 
@@ -1629,7 +1629,7 @@ CONTAINS
          RETURN
       END IF
 
-      kp => kpoints%kp_env(1)%kpoint_env
+      kp => kpoints%kp_env(1)
       nspin = SIZE(kp%mos)
       CALL get_mo_set(kp%mos(1), nao=nao, nmo=nmo, cmo_coeff=mo_coeff)
 
@@ -1674,7 +1674,7 @@ CONTAINS
       END IF
 
       DO ikp = 1, kplocal
-         kp => kpoints%kp_env(ikp)%kpoint_env
+         kp => kpoints%kp_env(ikp)
          DO ispin = 1, nspin
             CALL cp_cfm_to_cfm(t1_state%wf_kp_cfm(ikp, ispin), cmos_new)
             CALL cp_cfm_scale(alpha_coeff, cmos_new)
@@ -1696,7 +1696,7 @@ CONTAINS
          END IF
 
          DO ikp = 1, kplocal
-            kp => kpoints%kp_env(ikp)%kpoint_env
+            kp => kpoints%kp_env(ikp)
             DO ispin = 1, nspin
                ik = kp_range(1) + ikp - 1
                CALL cp_cfm_to_cfm(t1_state%wf_kp_cfm(ikp, ispin), cmos_1)
@@ -1790,7 +1790,7 @@ CONTAINS
                para_env_inter_kp, scf_env, t0_state, t1_state, wkp, xkp, nmo_nmo_struct, &
                ao_ao_fm_pool_kp)
 
-      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_s_kp=matrix_s_kp, scf_env=scf_env)
+      CALL get_qs_env(qs_env, kpoints=kpoints, matrix_metric_kp=matrix_s_kp, scf_env=scf_env)
       CALL get_kpoint_info(kpoints, use_real_wfn=use_real_wfn, kp_range=kp_range, &
                            wkp=wkp, xkp=xkp, &
                            mpools=mpools_kp, para_env_inter_kp=para_env_inter_kp)
@@ -1818,7 +1818,7 @@ CONTAINS
          END IF
       END IF
 
-      kp => kpoints%kp_env(1)%kpoint_env
+      kp => kpoints%kp_env(1)
       nspin = SIZE(kp%mos)
       CALL get_mo_set(kp%mos(1), nao=nao, nmo=nmo, cmo_coeff=mo_coeff)
 
@@ -1857,7 +1857,7 @@ CONTAINS
 
       t1_state => wfi_get_snapshot(wf_history, wf_index=1)
       DO ikp = 1, kplocal
-         kp => kpoints%kp_env(ikp)%kpoint_env
+         kp => kpoints%kp_env(ikp)
          DO ispin = 1, nspin
             CALL cp_cfm_set_all(kp%mos(ispin)%cmo_coeff, z_zero)
          END DO
@@ -1866,7 +1866,7 @@ CONTAINS
       DO i = 1, nvec
          t0_state => wfi_get_snapshot(wf_history, wf_index=i)
          DO ikp = 1, kplocal
-            kp => kpoints%kp_env(ikp)%kpoint_env
+            kp => kpoints%kp_env(ikp)
             ik = kp_range(1) + ikp - 1
             DO ispin = 1, nspin
                CALL cp_cfm_to_cfm(t1_state%wf_kp_cfm(ikp, ispin), cmos_1)

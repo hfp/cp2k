@@ -62,10 +62,14 @@ int fft_library_init_F(const int backend_F, const int fftw_plan,
  * \brief Fortran interface for fft_library_finalize.
  *
  * \param wisdom_file Path to the FFTW wisdom file.
+ * \param fortran_comm Optional pointer to Fortran MPI communicator handle.
  * \author Frederick Stein
  ******************************************************************************/
-void fft_library_finalize_F(const char *wisdom_file) {
-  fft_finalize_lib(wisdom_file);
+void fft_library_finalize_F(const char *wisdom_file, const int *fortran_comm) {
+  const cp_mpi_comm_t comm = (fortran_comm != NULL)
+                                 ? cp_mpi_comm_f2c(*fortran_comm)
+                                 : cp_mpi_get_comm_world();
+  fft_finalize_lib(wisdom_file, comm);
   fft_finalize_timer();
 }
 
@@ -153,6 +157,11 @@ int fft_backend_in_use_F() {
  * \author Frederick Stein
  ******************************************************************************/
 bool fft_has_guru_interface_F() { return fft_lib_has_guru_interface(); }
+
+/*******************************************************************************
+ * \brief Fortran interface for fft_lib_has_wisdom.
+ ******************************************************************************/
+bool fft_has_wisdom_F() { return fft_lib_has_wisdom(); }
 
 /*******************************************************************************
  * \brief Fortran interface for fft_register_1d_local.

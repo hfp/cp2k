@@ -50,37 +50,61 @@ list(
   pseudopotentials/atom_sgp.F
   atoms_input.F
   atom_types.F
+  auto_ri_basis_optimization.F
+  auto_ri_integrals.F
+  auto_ri_types.F
+  pseudopotentials/gth_local_fields.F
+  pseudopotentials/gth_projector_fields.F
   pseudopotentials/upf_types.F
+  pseudopotentials/paw_core_kinetic.F
+  pseudopotentials/paw_dataset.F
+  pseudopotentials/paw_exchange.F
   pseudopotentials/paw_onecenter.F
   pseudopotentials/paw_types.F
   pseudopotentials/paw_xc.F
   aobasis/gaussian_basis_fields.F
   pseudopotentials/upf_core.F
   pseudopotentials/upf_inverse.F
+  pseudopotentials/upf_inverse_coulomb.F
+  pseudopotentials/upf_inverse_lattice.F
   pseudopotentials/upf_inverse_quadrature.F
   pseudopotentials/upf_radial_fields.F
   pseudopotentials/uspp_augmentation.F
-  qs_upf_inverse.F
-  qs_upf_inverse_augmentation.F
-  qs_upf_inverse_core.F
-  qs_upf_inverse_forces.F
-  qs_upf_inverse_gaussian.F
-  qs_upf_inverse_grid.F
-  qs_upf_inverse_kpoints.F
-  qs_upf_inverse_paw.F
-  qs_upf_inverse_scf.F
-  qs_upf_inverse_types.F
-  qs_uspp_methods.F
-  qs_uspp_types.F
+  qs_upf/qs_upf_inverse.F
+  qs_upf/qs_upf_inverse_admm.F
+  qs_upf/qs_upf_inverse_admm_charge.F
+  qs_upf/qs_upf_inverse_admm_xc.F
+  qs_upf/qs_upf_inverse_atom_grid.F
+  qs_upf/qs_upf_inverse_augmentation.F
+  qs_upf/qs_upf_inverse_core.F
+  qs_upf/qs_upf_inverse_coulomb.F
+  qs_upf/qs_upf_inverse_density.F
+  qs_upf/qs_upf_inverse_forces.F
+  qs_upf/qs_upf_inverse_gaussian.F
+  qs_upf/qs_upf_inverse_gaussian_pairs.F
+  qs_upf/qs_upf_inverse_grid.F
+  qs_upf/qs_upf_inverse_gth.F
+  qs_upf/qs_upf_inverse_hfx.F
+  qs_upf/qs_upf_inverse_kpoints.F
+  qs_upf/qs_upf_inverse_lattice.F
+  qs_upf/qs_upf_inverse_paw.F
+  qs_upf/qs_upf_inverse_ri.F
+  qs_upf/qs_upf_inverse_scf.F
+  qs_upf/qs_upf_inverse_scf_xc.F
+  qs_upf/qs_upf_inverse_types.F
+  qs_upf/qs_upf_inverse_xc.F
+  qs_upf/qs_uspp_methods.F
+  qs_upf/qs_uspp_types.F
   pseudopotentials/atom_upf.F
   pseudopotentials/upf_projector_integrals.F
   pseudopotentials/upf_local_integrals.F
   atom_utils.F
   atom_xc.F
   auto_basis.F
-  post_scf_bandstructure_methods.F
   soc_pseudopotential_methods.F
   soc_pseudopotential_utils.F
+  soc_spinor_output.F
+  soc_total_energy.F
   basis_set_output.F
   block_p_types.F
   bse_bs_env_link.F
@@ -220,9 +244,6 @@ list(
   fist_nonbond_env_types.F
   fist_nonbond_force.F
   fist_pol_scf.F
-  floquet_main.F
-  floquet_types.F
-  floquet_utils.F
   force_env_methods.F
   force_env_types.F
   force_env_utils.F
@@ -249,43 +270,6 @@ list(
   group_dist_types.F
   grrm_utils.F
   gapw_1c_basis_set.F
-  gw_ri_rs_chi_sigma_kernels.F
-  gw_ri_rs_small_cell_full_kp.F
-  gw_ri_rs_small_cell_full_kp_lattice.F
-  gw_ri_rs_small_cell_full_kp_q0_corr.F
-  gw_ri_rs_small_cell_full_kp_types.F
-  gw_ri_rs_small_cell_full_kp_utils.F
-  gw_auto_ri_generate_RI_basis.F
-  gw_auto_ri_types.F
-  gw_utils_compute_V_and_W.F
-  gw_utils_dbcsr.F
-  gw_utils_fm.F
-  gw_utils_nevanlinna.F
-  gw.F
-  gw_tensor_large_cell_gamma.F
-  gw_tensor_large_cell_gamma_static_cohsex.F
-  gw_tensor_small_cell_full_kp.F
-  gw_ri_rs_non_periodic.F
-  gw_ri_rs_large_cell_gamma.F
-  gw_ri_rs_large_cell_gamma_q0_corr.F
-  ri_rs_grid_from_file.F
-  ri_rs_grid_initialization.F
-  ri_rs_grid_optimization.F
-  ri_rs_grid_setup.F
-  ri_rs_setup.F
-  ri_rs_types.F
-  ri_rs_utils.F
-  ri_rs_kp_compute_d_lP.F
-  ri_rs_kp_compute_d_lP_analytic.F
-  ri_rs_kp_compute_d_lP_numeric.F
-  ri_rs_kp_compute_Z_lP.F
-  ri_rs_kp_types.F
-  ri_rs_fitting.F
-  ri_rs_matrices.F
-  post_scf_bandstructure_types.F
-  post_scf_bandstructure_utils.F
-  gw_utils.F
-  gw_utils_compute_integrals.F
   hairy_probes.F
   hartree_local_methods.F
   hartree_local_types.F
@@ -297,12 +281,17 @@ list(
   hfx_derivatives.F
   hfx_energy_potential.F
   hfx_exx.F
+  hfx_four_center_kp.F
   hfx_helpers.F
   hfx_load_balance_methods.F
   hfx_pair_list_methods.F
   hfx_pw_methods.F
   hfx_ri.F
   hfx_ri_kp.F
+  hfx_ri_rs_common.F
+  hfx_ri_rs_gamma.F
+  hfx_ri_rs_kp.F
+  hfx_ri_rs_types.F
   hfx_screening_methods.F
   hfx_types.F
   hirshfeld_methods.F
@@ -344,8 +333,8 @@ list(
   input_cp2k_nnp.F
   input_cp2k_poisson.F
   input_cp2k_projection_rtp.F
+  input_cp2k_prokyon.F
   input_cp2k_properties_dft.F
-  input_cp2k_pwdft.F
   input_cp2k_read.F
   input_cp2k_resp.F
   input_cp2k_restarts_util.F
@@ -385,8 +374,12 @@ list(
   kpoint_transitional.F
   kpoint_types.F
   kpoint_unfolding.F
+  kpoint_z_vector_solver.F
   kpsym.F
-  libgrpp_integrals.F
+  pseudopotentials/semilocal_ecp.F
+  pseudopotentials/relativistic_ecp.F
+  pseudopotentials/ecp_gpu.F
+  pseudopotentials/grpp_methods.F
   libint_2c_3c.F
   coulomb_integral_interface.F
   libint_wrapper.F
@@ -520,6 +513,8 @@ list(
   pme.F
   pme_tools.F
   population_analyses.F
+  prokyon_control_methods.F
+  prokyon_interface_types.F
   lattice_preconditioner_operator.F
   low_rank_preconditioner_model.F
   preconditioner_apply.F
@@ -531,6 +526,7 @@ list(
   qs_active_space_fci.F
   qs_active_space_methods.F
   qs_active_space_mixing.F
+  qs_active_space_projection.F
   qs_active_space_types.F
   qs_active_space_utils.F
   qcschema.F
@@ -801,6 +797,7 @@ list(
   qs_vxc_atom_utils.F
   qs_vxc_atom.F
   qs_native_grid_cache.F
+  qs_native_grid_interpolation.F
   qs_vxc.F
   qs_wannier90.F
   qs_wf_history_methods.F
@@ -833,7 +830,6 @@ list(
   rpa_gw_static_cohsex.F
   rpa_im_time.F
   rpa_main.F
-  rpa_ri_rs.F
   rpa_sigma_functional.F
   rpa_rse.F
   rpa_im_time_force_types.F
@@ -871,7 +867,6 @@ list(
   semi_empirical_types.F
   semi_empirical_utils.F
   simpar_types.F
-  sirius_interface.F
   smeagol_control_types.F
   smeagol_emtoptions.F
   smeagol_interface.F
@@ -907,6 +902,7 @@ list(
   wannier90_projections.F
   wannier_states.F
   wannier_states_types.F
+  x2c_relativistic_hamiltonian.F
   xas_control.F
   xas_env_types.F
   xas_methods.F
@@ -928,7 +924,6 @@ list(
   aobasis/ai_angmom.F
   aobasis/ai_cartesian_operators.F
   aobasis/ai_contraction.F
-  aobasis/ai_contraction_sphi.F
   aobasis/ai_coulomb.F
   aobasis/ai_coulomb_test.F
   aobasis/ai_elec_field.F
@@ -970,6 +965,48 @@ list(
   arnoldi/arnoldi_methods.F
   arnoldi/arnoldi_types.F
   arnoldi/arnoldi_vector.F)
+
+list(
+  APPEND
+  CP2K_SRCS_F
+  bandstructure/bandstructure_api.F
+  bandstructure/floquet_main.F
+  bandstructure/floquet_types.F
+  bandstructure/floquet_utils.F
+  bandstructure/gw.F
+  bandstructure/gw_gamma_q0_corr.F
+  bandstructure/gw_gamma_q0_corr_types.F
+  bandstructure/gw_ri_rs_chi_sigma_kernels.F
+  bandstructure/gw_ri_rs_evgw0.F
+  bandstructure/gw_ri_rs_gamma.F
+  bandstructure/gw_ri_rs_gamma_q0_corr.F
+  bandstructure/gw_ri_rs_gamma_q0_corr_kernels.F
+  bandstructure/gw_ri_rs_gamma_static_cohsex.F
+  bandstructure/gw_ri_rs_kp.F
+  bandstructure/gw_ri_rs_kp_q0_corr.F
+  bandstructure/gw_ri_rs_kp_sigma_x_steep_terms.F
+  bandstructure/gw_ri_rs_kp_types.F
+  bandstructure/gw_ri_rs_kp_utils.F
+  bandstructure/gw_ri_rs_non_periodic.F
+  bandstructure/gw_ri_rs_setup.F
+  bandstructure/gw_tensor_gamma.F
+  bandstructure/gw_tensor_gamma_3c.F
+  bandstructure/gw_tensor_gamma_q0_corr.F
+  bandstructure/gw_tensor_gamma_static_cohsex.F
+  bandstructure/gw_tensor_kp.F
+  bandstructure/gw_utils.F
+  bandstructure/gw_utils_compute_V_and_W.F
+  bandstructure/gw_utils_dbcsr.F
+  bandstructure/gw_utils_fm.F
+  bandstructure/gw_utils_nevanlinna.F
+  bandstructure/gw_utils_static_cohsex.F
+  bandstructure/post_scf_bandstructure_methods.F
+  bandstructure/post_scf_bandstructure_types.F
+  bandstructure/post_scf_bandstructure_utils.F
+  bandstructure/rpa_ri_rs_gamma.F
+  bandstructure/rpa_ri_rs_kp.F
+  bandstructure/rpa_ri_rs_kp_forces_stress.F
+  bandstructure/rpa_ri_rs_kp_forces_stress_utils.F)
 
 list(
   APPEND
@@ -1086,7 +1123,12 @@ list(
   emd/rt_bse_linearized.F
   emd/rt_bse_io.F
   emd/rt_bse_ri_rs.F
-  emd/rt_bse_types.F)
+  emd/rt_bse_types.F
+  emd/sbe.F
+  emd/sbe_io.F
+  emd/sbe_utils.F
+  emd/sbe_methods.F
+  emd/sbe_types.F)
 
 list(
   APPEND
@@ -1148,7 +1190,8 @@ list(
   minimax/minimax_exp_gw.F
   minimax/minimax_exp_k15.F
   minimax/minimax_exp_k53.F
-  minimax/minimax_rpa.F)
+  minimax/minimax_rpa.F
+  minimax/minimax_rpa_finite_temperature.F)
 
 list(
   APPEND
@@ -1294,8 +1337,10 @@ list(
   pw/cp_linked_list_pw.F
   pw/cube_utils.F
   pw/dct.F
-  pwdft_environment.F
-  pwdft_environment_types.F
+  pwdft/input_cp2k_pwdft.F
+  pwdft/pwdft_environment.F
+  pwdft/pwdft_environment_types.F
+  pwdft/sirius_interface.F
   pw/dg_rho0_types.F
   pw/dgs.F
   pw/dg_types.F
@@ -1363,6 +1408,38 @@ list(
   qmmm/qmmmx_types.F
   qmmm/qmmmx_update.F
   qmmm/qmmmx_util.F)
+
+list(
+  APPEND
+  CP2K_SRCS_F
+  ri_rs/ri_rs_ao_on_grid.F
+  ri_rs/ri_rs_api.F
+  ri_rs/ri_rs_first_geometry_restart.F
+  ri_rs/ri_rs_gamma_dbcsr_matrices.F
+  ri_rs/ri_rs_gamma_exchange.F
+  ri_rs/ri_rs_grid_atomic_clusters.F
+  ri_rs/ri_rs_grid_optimization.F
+  ri_rs/ri_rs_grid_read_from_file.F
+  ri_rs/ri_rs_grid_setup.F
+  ri_rs/ri_rs_input.F
+  ri_rs/ri_rs_kp_G_ll.F
+  ri_rs/ri_rs_kp_X_ll_fft.F
+  ri_rs/ri_rs_kp_compute_Z_lP.F
+  ri_rs/ri_rs_kp_compute_d_lP.F
+  ri_rs/ri_rs_kp_compute_d_lP_analytic.F
+  ri_rs/ri_rs_kp_compute_d_lP_numeric.F
+  ri_rs/ri_rs_kp_d_lP_analytic_types.F
+  ri_rs/ri_rs_kp_exchange_energy.F
+  ri_rs/ri_rs_kp_forces_stress.F
+  ri_rs/ri_rs_kp_metric_and_coulomb_matrices.F
+  ri_rs/ri_rs_kp_orbitals_on_grid.F
+  ri_rs/ri_rs_kp_setup.F
+  ri_rs/ri_rs_kp_types.F
+  ri_rs/ri_rs_memory_budget.F
+  ri_rs/ri_rs_regularized_metric_inverse.F
+  ri_rs/ri_rs_setup.F
+  ri_rs/ri_rs_three_centre_integrals.F
+  ri_rs/ri_rs_types.F)
 
 list(
   APPEND
@@ -1441,6 +1518,7 @@ list(
   tb/xtb_eeq.F
   tb/xtb_ehess.F
   tb/xtb_ehess_force.F
+  tb/xtb_ewald.F
   tb/xtb_hab_force.F
   tb/xtb_hcore.F
   tb/xtb_ks_matrix.F
@@ -1504,13 +1582,13 @@ list(
   xc_adiabatic_methods.F
   xc_adiabatic_utils.F
   xc/cp_linked_list_xc_deriv.F
-  xc/skala_env_types.F
-  xc/skala_feature_keys.F
-  xc/skala_gpw_features.F
-  xc/skala_gpw_functional.F
-  xc/skala_model_selection.F
-  xc/skala_periodic_partition.F
-  xc/skala_torch_api.F
+  xc/skala/skala_env_types.F
+  xc/skala/skala_feature_keys.F
+  xc/skala/skala_gpw_features.F
+  xc/skala/skala_gpw_functional.F
+  xc/skala/skala_model_selection.F
+  xc/skala/skala_periodic_partition.F
+  xc/skala/skala_torch_api.F
   xc_pot_saop.F
   xc_write_output.F
   xc/xc_atom.F
@@ -1570,48 +1648,6 @@ list(
   base/openmp_trace.c
   common/cp_data_dir.c)
 
-list(
-  APPEND
-  CP2K_SRCS_C
-  grpp/grpp_angular_integrals.c
-  grpp/grpp_binomial.c
-  grpp/grpp_diff_gaussian.c
-  grpp/grpp_factorial.c
-  grpp/grpp_fortran.c
-  grpp/grpp_full_grpp_integrals.c
-  grpp/grpp.c
-  grpp/grpp_integrals_gradient.c
-  grpp/grpp_init_finalize.c
-  grpp/grpp_kinetic.c
-  grpp/grpp_lmatrix.c
-  grpp/grpp_momentum.c
-  grpp/grpp_norm_gaussian.c
-  grpp/grpp_nuclear_attraction.c
-  grpp/grpp_nuclear_models.c
-  grpp/grpp_outercore_integrals.c
-  grpp/grpp_overlap.c
-  grpp/grpp_overlap_gradient.c
-  grpp/grpp_parameters.c
-  grpp/grpp_potential.c
-  grpp/grpp_radial_type1_integral.c
-  grpp/grpp_radial_type2_integral.c
-  grpp/grpp_screening.c
-  grpp/grpp_shell.c
-  grpp/grpp_specfunc_bessel_table.c
-  grpp/grpp_specfunc_boys.c
-  grpp/grpp_specfunc_dawson.c
-  grpp/grpp_specfunc_fermi_sk.c
-  grpp/grpp_specfunc_gfun.c
-  grpp/grpp_specfunc_scaled_mod_sph_bessel.c
-  grpp/grpp_spherical_harmonics.c
-  grpp/grpp_spin_orbit_integrals.c
-  grpp/grpp_type1_integrals.c
-  grpp/grpp_type1_mcmurchie_davidson.c
-  grpp/grpp_type2_integrals.c
-  grpp/grpp_utils.c)
-
-list(APPEND CP2K_SRCS_F grpp/libgrpp.F)
-
 set(CP2K_SRCS_CPP torch_c_api.cpp ace_c_api.cpp)
 
 list(APPEND CP2K_SRCS_F openpmd_api.F input/cp_output_handling_openpmd.F
@@ -1661,6 +1697,8 @@ set(CP2K_GRID_SRCS_GPU
 set(CP2K_DBM_SRCS_GPU dbm/dbm_multiply_gpu_kernel.cu)
 set(CP2K_DBM_SRCS_GPU_C dbm/dbm_multiply_opencl.c dbm/dbm_multiply_gpu.c)
 
+set(CP2K_ECP_SRCS_GPU pseudopotentials/semilocal_ecp_gpu.cu)
+
 set(CP2K_FFT_SRCS_GPU fft/gpu/fft_gpu_kernels.cu)
 
 set(CP2K_NNP_SRCS_GPU nnp/gpu/nnp_gpu_acsf.cu nnp/gpu/nnp_gpu_scatter.cu
@@ -1684,6 +1722,7 @@ set(CP2K_PROGS_F
     pseudopotentials/atom_upf_unittest.F
     xc/xc_semilocal_unittest.F
     pseudopotentials/upf_projector_integrals_unittest.F
+    pseudopotentials/semilocal_ecp_unittest.F
     pseudopotentials/upf_local_integrals_unittest.F
     gapw_unittest.F
     kpoint_lattice_fft_unittest.F
@@ -1692,6 +1731,7 @@ set(CP2K_PROGS_F
     motion/cell_opt_utils_unittest.F
     qs_wf_topology_unittest.F
     kubo_unittest.F
+    qs_localization_complex_unittest.F
     spectral_localizer_unittest.F
     quadratic_pseudospectrum_unittest.F
     pw/pw_unittest.F
@@ -1711,5 +1751,5 @@ set(CP2K_PROGS_F
     motion/dumpdcd.F
     motion/xyz2dcd.F
     nequip_unittest.F
-    xc/skala_periodic_partition_unittest.F
+    xc/skala/skala_periodic_partition_unittest.F
     gx_ac_unittest.F)

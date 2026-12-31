@@ -19,6 +19,13 @@ As such, the following documentation applies to the current CP2K master branch a
 `2026.2` and newer.
 ```
 
+```{contents} Table of Contents
+---
+depth: 4
+local:
+---
+```
+
 ## Obtaining source code
 
 CP2K is available as a versioned release tarball or through the Git repository. The directory
@@ -131,25 +138,16 @@ The `-j {nprocs}` argument sets the number of parallel build jobs; it can be omi
 detection of all available CPUs on the current machine, or it can be specified to overwrite the
 default value. The `--preset` argument specifies a CMake preset, which will be explained below at
 [](#cmake-configuration-options); here, the `install_cp2k_toolchain.sh` option `--target-cpu=native`
-(default if omitted) will suggest an appropriate preset based on the compiler and architecture.
+(default if omitted) will suggest an appropriate preset based on the compiler and architecture, e.g.
+`native-gnu-arm64` on a Mac with Apple Silicon.
+
+`build_cp2k.sh` configures, builds, and installs CP2K with `tools/make_cp2k/build_cp2k.sh`, which
+requires [Ninja](https://ninja-build.org). The toolchain installs Ninja by default; a Ninja of the
+system can be used instead with the option `--with-ninja=system` of `install_cp2k_toolchain.sh`.
 
 Everything is under the `CP2K_ROOT` directory mentioned above by default: the CP2K build tree in
 `build/`, and the headers, modules, binary executables and a `cp2k_env` file in `install/`. Options
 are also available to make installed dependencies and program outside of the source tree.
-
-```{warning}
-For packages that depend on libtorch (NequIP/Allegro, DeePMD-kit, GauXC/Skala), the toolchain
-installs a prebuilt libtorch when `--with-libtorch=install` (or simply `--with-libtorch`) is used.
-That package is selected for a specific platform, and for a specific GPU and CUDA version, so it is
-highly recommended to provide your own matching libtorch instead: `--with-libtorch=system` searches
-for an existing libtorch in the system paths, while
-`--with-libtorch=<path-to-libtorch>` uses a libtorch that you installed or built yourself. Otherwise
-poor performance is expected and the calculation may even fail.
-
-This only applies to the toolchain-based build. The [Spack-based build via
-`make_cp2k.sh`](#spack-based-build-via-make_cp2ksh) installs a matching libtorch itself, so no
-manual libtorch installation is needed there.
-```
 
 ```shell
 ./install_cp2k_toolchain.sh --install-dir=/opt/cp2k/toolchain
@@ -179,6 +177,17 @@ The intended output is something like this, with the block of compiler options o
    [...]
 ```
 
+The script `install/bin/launch` alternatively runs a command within the CP2K environment without
+sourcing `cp2k_env` in the current shell, and the script `install/bin/run_tests` starts a regression
+test run, e.g.
+
+```shell
+/opt/cp2k/install/bin/launch cp2k.psmp -v
+/opt/cp2k/install/bin/launch run_tests
+```
+
+Further options for `tests/do_regtest.py` can be appended to `run_tests`, e.g. `run_tests --help`.
+
 #### Pros and Cons
 
 The toolchain-based build is suitable for cases where only the (near-)minimal essential dependencies
@@ -191,6 +200,22 @@ limited. If these features are needed, the Spack-based build as detailed in the 
 more recommended method. In fact, due to difficulties in extending the toolchain for increasingly
 sophisticated configurations involving nested dependencies, it _may_ be slimmed down or retired in
 favor of the modern, well-maintained Spack workflow in the future.
+
+```{warning}
+For packages that depend on libtorch (NequIP/Allegro, DeePMD-kit, GauXC/Skala), the toolchain
+installs a prebuilt libtorch when `--with-libtorch=install` (or simply `--with-libtorch`) is used.
+That package is selected for a specific platform, and for a specific GPU and CUDA version, so it is
+highly recommended to provide your own matching libtorch instead:
+
+- `--with-libtorch=system` searches for an existing libtorch in the system paths, while
+- `--with-libtorch=<path-to-libtorch>` uses a libtorch that you installed or built yourself.
+
+Otherwise poor performance is expected and the calculation may even fail.
+
+This only applies to the toolchain-based build. The [Spack-based build via
+`make_cp2k.sh`](#spack-based-build-via-make_cp2ksh) installs a matching libtorch itself, so no
+manual libtorch installation is needed there.
+```
 
 ### Spack-based build via `make_cp2k.sh`
 
@@ -223,8 +248,8 @@ Use `./make_cp2k.sh --help` to display the complete list of options:
 <summary>Click to see all options (version 3.0)</summary>
 
 ```
-Usage: make_cp2k.sh [-bd | --build_deps]
-                    [-ase ASE_VERSION]
+Usage: make_cp2k.sh [-ase ASE_VERSION]
+                    [-bd | --build_deps]
                     [-bd_only | --build_deps_only]
                     [-bp | --build_path PATH]
                     [-bsl | --build_static_libcp2k]
@@ -234,18 +259,24 @@ Usage: make_cp2k.sh [-bd | --build_deps]
                     [-cv | --cp2k_version (pdbg | psmp | sdbg | ssmp | ssmp-static)]
                     [-df | --disable | --disable_feature (all | FEATURE | PACKAGE | none)]
                     [-ef | --enable | --enable_feature (all | FEATURE | PACKAGE | none)]
-                    [-gm | -gpu  | --gpu_model (<CUDA SM code> | P100 | V100 | T400 | A100 | H100 | H200 | GH200 | B200 | none)]
+                    [-fow | --fail_on_warnings]
+                    [-gm | -gpu  | --gpu_model (<CUDA SM code> | P100 | V100 | T400 | A100 | H100 | H200 | GH200 | B200 |
+                                                <AMD GPU target> | Mi50 | Mi100 | Mi250 | Mi300 | none)]
                     [-gromacs GROMACS_VERSION]
                     [-gv | --gcc_version (10 | 11 | 12 | 13 | 14 | 15 | 16)]
                     [-h | --help]
                     [-ip | --install_path PATH]
                     [-j #PROCESSES]
                     [-mpi | --mpi_mode (mpich | no | openmpi)]
+                    [-ntcc | --no_test_cmake_config]
                     [-np | --num_packages #PACKAGES]
                     [-opencl]
                     [-pc | --print_config]
                     [-preset (asan | native-gnu-x86_64 | native-gnu-arm64 | native-intel | none)]
                     [-rc | --rebuild_cp2k]
+                    [-si | --system_info]
+                    [-sp | --spack_path PATH]
+                    [-target | --spack_target (TARGET | host)]
                     [-t | --test "TESTOPTS"]
                     [-ta | --test_ase]
                     [-tc | --test_coverage]
@@ -259,29 +290,39 @@ Flags:
  -ase                  : Build CP2K with ASE support
  --build_deps          : Force a rebuild of all CP2K dependencies from scratch (removes the spack folder)
  --build_deps_only     : Rebuild ONLY the CP2K dependencies from scratch (removes the spack folder)
- --build_path          : Define the CP2K build path (default: ${CP2K_ROOT})
+ --build_path          : Define the path in which the build folder is created (default: ${CP2K_ROOT})
  --build_static_libcp2k: Build a static CP2K library libcp2k.a instead of the default shared one libcp2k.so
  --build_type          : Set preferred CMake build type for CP2K (default: "Release")
  --check_conventions   : Check compliance with CP2K's coding conventions
  --cp2k_version        : CP2K version to be built (default: "psmp")
  -cray                 : Use Cray specific spack configuration
- --enable_feature      : Enable feature or package (default: all)
  --disable_feature     : Disable feature or package
+ --enable_feature      : Enable feature or package (default: all)
+ --fail_on_warnings    : Fail if the CMake configuration step of CP2K issues any warning
+ --gcc_version         : Use the specified GCC version (default: automatically decided by spack)
+                         On macOS, only the default GCC (16 or later) of the host is supported
+ --gpu_model           : Select GPU model (default: none), i.e. an NVIDIA GPU (CUDA) or an AMD GPU (HIP/ROCm)
+                         AMD GPUs require a ROCm installation in ROCM_PATH (default: /opt/rocm)
  -gromacs              : Build GROMACS with CP2K support
  --help                : Print this help information
- --gcc_version         : Use the specified GCC version (default: automatically decided by spack)
- --gpu_model           : Select GPU model (default: none)
  --install_path        : Define the CP2K installation path (default: ./install)
  -j                    : Maximum number of processes (CPU cores) used in parallel
-                         If the variable OMP_NUM_THREADS is set and the -j flag is not supplied, then
-                         the maximum number of processes is defined by OMP_NUM_THREADS
+                         (default: number of available CPU cores independent of OMP_NUM_THREADS)
  --mpi_mode            : Set preferred MPI mode (default: "mpich")
- --num_packages        : Maximum number of packages built by spack in parallel (default: 4)
+ --no_test_cmake_config: Skip the test of the installed CMake package config of CP2K (find_package(cp2k))
+ --num_packages        : Maximum number of packages built by spack in parallel (default: 2)
  -opencl               : Enable the use of the Open Computing Language (OpenCL)
+ -preset               : Use a CMake configure preset, see "cmake --list-presets" (default: native-gnu-arm64 on Arm64, otherwise native-gnu-x86_64)
  --print_config        : Print the resolved configuration (options.conf) as KEY=value lines to stdout
                          and quit without building anything (all other output goes to stderr)
- -preset               : Use a CMake configure preset, see "cmake --list-presets" (default: native-gnu-x86_64)
  --rebuild_cp2k        : Rebuild CP2K: removes the build folder (default: no)
+ --spack_path          : Define the path in which the spack folder with the CP2K dependencies is created
+                         (default: the path defined by --build_path)
+ --spack_target        : Build all CP2K dependencies for the Spack target TARGET (default: host), e.g. x86_64
+                         for portable binaries (combine with "-preset none" for the CP2K build)
+                         See "spack arch --known-targets" for the available targets
+ --system_info         : Print information about the system (OS, hardware, tools) and quit,
+                         e.g. to be included in a bug report
  --test                : Perform a regression test run after a successful build
  --test_ase            : Build and test CP2K with ASE support
  --test_coverage       : Analyse the code coverage and generate a coverage report
@@ -290,6 +331,7 @@ Flags:
  --use_cache           : Use a "folder", a "MinIO" object storage container (requires podman) or "no" cache
                          Set the environment variable SPACK_CACHE to specify the folder name, e.g.
                          SPACK_CACHE="file://${CP2K_ROOT}/spack_cache" (default)
+                         The Spack bootstrap store is also kept in that folder
  --use_externals       : Use external packages installed on the host system. This results in much
                          faster build times, but it can also cause conflicts with outdated packages
                          pulled in from the host system, e.g. old python or gcc versions
@@ -301,10 +343,12 @@ Hints:
  - Remove the folder ${CP2K_ROOT}/spack to (re)build CP2K and all its dependencies from scratch
    (see also --build_deps flag)
  - The folder ${CP2K_ROOT}/install is updated after each successful run
+ - Set the environment variable REPORT_LOG to a file name to write the output of the
+   optional checks and tests (e.g. --check_conventions, --test) also to that file
 
 Packages: all | ace | cosma | deepmd | dftd4 | dlaf | elpa | gauxc | greenx | hdf5 | libfci |
           libgint | libint2 | libsmeagol | libtorch | libvdwxc | libxs | mimic | openpmd | pexsi | plumed |
-          sirius | spfft | spglib | spla | tblite | trexio | vori 
+          prokyon | sirius | spfft | spglib | spla | tblite | trexio | vori 
 
 Features: cray_pm_accel_energy | cusolver_mp | dbm_gpu | elpa_gpu | grid_gpu | libxc_gpu | fft_gpu |
           spla_gemm_offloading | unified_memory
@@ -313,16 +357,121 @@ Features: cray_pm_accel_energy | cusolver_mp | dbm_gpu | elpa_gpu | grid_gpu | l
 </details><br>
 
 ```{note}
-If the variable `OMP_NUM_THREADS` is set and the `-j` flag is not supplied, then the maximum number of processes
-is defined by `OMP_NUM_THREADS`
+If the `-j` flag is not supplied, then the maximum number of processes is given by the number of available CPU
+cores (e.g. limited by a container or a batch job), whereas the variable `OMP_NUM_THREADS` is ignored
 ```
 
-`make_cp2k.sh` creates and reuses a `spack/` directory under the `CP2K_ROOT`. It contains the local
-Spack installation and dependency stack. Remove or rename it to rebuild all dependencies from
-scratch; `--build_deps` and `--build_deps_only` provide the same behavior from the script.
+By default, `make_cp2k.sh` creates and reuses a `spack/` directory under the `CP2K_ROOT`. It
+contains the local Spack installation and dependency stack. Remove or rename it to rebuild all
+dependencies from scratch; `--build_deps` and `--build_deps_only` provide the same behavior from the
+script.
 
-By default, compiled packages are also stored in a local cache. This significantly accelerates later
-dependency builds; see `--use_cache` for the available cache backends.
+Compiled packages are also stored in a local cache, which significantly accelerates later dependency
+builds. By default, this is the folder `spack_cache/` under the `CP2K_ROOT`, which also contains the
+Spack bootstrap store; see `--use_cache` for the available cache backends.
+
+(build-outside-of-cp2k-root)=
+
+All these folders, the CMake build folder `build/`, and the installation folder `install/` can also
+be created outside of the `CP2K_ROOT`, e.g. with
+
+```shell
+export SPACK_CACHE="file:///work/spack_cache"
+./make_cp2k.sh --spack_path /work/deps --build_path /work/cp2k --install_path /work/cp2k/install
+```
+
+`SPACK_CACHE` requires `file://` followed by the absolute path of the folder, i.e. three slashes in
+total, whereas the paths of the three options can also be relative to the current working directory.
+
+The dependencies are then located in `/work/deps/spack` and CP2K is built in `/work/cp2k/build`. Use
+the same flags and the same `SPACK_CACHE` for each subsequent run. Note that `--build_deps` and
+`--rebuild_cp2k` remove the whole installation folder, i.e. `--install_path` should not point to a
+folder which contains other files.
+
+At the beginning of each run, `make_cp2k.sh` prints information about the system, i.e. the operating
+system, the environment (e.g. container, Cray, or batch job), the CPU, the memory, the versions and
+paths of the tools needed for the build (bash, Python, GNU compilers, CMake, Make, and Git), and the
+available disk space in the build path, the home folder, and the temporary folder. The flag
+`--system_info` (`-si`) prints only this information and quits without checking the prerequisites or
+building anything:
+
+```shell
+./make_cp2k.sh -si
+```
+
+Please include this output when reporting a build problem.
+
+#### GPU builds
+
+The flag `--gpu_model` (`-gpu`) enables the GPU acceleration of CP2K and of the dependencies
+supporting it. NVIDIA GPUs are selected by their model name or CUDA SM code and require a CUDA
+toolkit (`nvcc`), e.g.
+
+```shell
+./make_cp2k.sh -gpu A100
+```
+
+AMD GPUs are selected by their model name (`Mi50`, `Mi100`, `Mi250`, or `Mi300`) or their AMD GPU
+target (e.g. `gfx942`). They require a ROCm installation in `ROCM_PATH` (default: `/opt/rocm`), e.g.
+of a ROCm container image, whose packages are employed by Spack as external packages, i.e. ROCm is
+not built by Spack:
+
+```shell
+./make_cp2k.sh -gpu Mi300
+```
+
+#### Portable builds
+
+By default, Spack builds all dependencies for the CPU of the host, and the CMake preset compiles
+CP2K with `-march=native` (`-mcpu=native` on Arm64). Such binaries may fail on older CPUs, e.g. on
+another node type of a cluster. The flag `--spack_target` (`-target`) selects another Spack target
+for all dependencies, e.g. the generic target `x86_64`, and `-preset none` builds CP2K without
+architecture-specific flags:
+
+```shell
+./make_cp2k.sh -target x86_64 -preset none
+```
+
+The available targets are listed by `spack arch --known-targets`. All dependencies get a new hash
+for another target and are thus rebuilt, unless a binary cache provides them for that target. The
+target of an existing Spack environment is not changed. Use `--build_deps` (`-bd`) to rebuild the
+dependencies after changing the target.
+
+(native-build-on-macos)=
+
+#### Native build on macOS
+
+`make_cp2k.sh` also builds CP2K natively on macOS with Apple Silicon. Since `gcc` and `g++` of macOS
+are Apple Clang and the BSD tools of macOS are not GNU compatible, the GNU compilers and GNU tools
+have to be installed first, together with a recent `bash` and Python (the `python3` of macOS is too
+old for Spack), e.g. with [Homebrew](https://brew.sh):
+
+```shell
+brew install gcc make gpatch cmake gnu-sed bash python wget xz
+```
+
+The commands `gcc`, `g++`, and `gfortran` have to refer to the GNU compilers of the same version.
+Homebrew installs `gfortran`, but only `gcc-<version>` and `g++-<version>`, thus create links named
+`gcc` and `g++` to these in a folder that precedes `/usr/bin` in the `PATH`, e.g.
+`/opt/homebrew/bin`. Likewise, prepend `/opt/homebrew/opt/gnu-sed/libexec/gnubin` to the `PATH` for
+GNU sed. `make_cp2k.sh` checks these prerequisites and prints a hint if one is missing.
+
+On macOS, GCC 16 or later is required, because older GCC versions fail to compile the C++ headers of
+the current macOS SDK. Only this default GCC of the host is used for CP2K and all its dependencies,
+even if other GCC versions are installed (e.g. `gcc@14` from Homebrew), since several GCC versions
+known to Spack make the concretization of the dependencies explode. Thus, the flag `-gv` accepts
+only the version of the default GCC on macOS.
+
+On Arm64 (macOS and Linux `aarch64`), the CMake preset `native-gnu-arm64` is used by default.
+
+On macOS, LibTorch is built with GCC for the CPU only, i.e. without Metal (MPS) support. This
+applies also to DeePMD-kit and GauXC, which use LibTorch.
+
+MPICH selects the libfabric provider `sockets` by default on macOS, whose spinning progress threads
+slow down concurrent MPI runs drastically, e.g. during a regression test run. Therefore, the script
+`install/bin/launch` (and the file `cp2k_env` of a toolchain build with MPICH) sets
+`FI_PROVIDER=tcp`, unless `FI_PROVIDER` is already defined. Set `export FI_PROVIDER=tcp` also when
+running CP2K with MPICH on macOS in other ways.
 
 #### Build steps and configuration files
 
@@ -335,9 +484,11 @@ itself, the other steps are separate scripts in the folder `tools/make_cp2k`:
    `install/config/deps.conf`.
 1. `build_cp2k.sh` configures, builds, and installs CP2K with CMake and writes
    `install/config/build.conf`.
-1. `check_conventions.sh`, `run_regtests.sh`, `test_coverage.sh`, `test_performance.sh`,
-   `build_gromacs.sh`, and `build_ase.sh` perform the optional checks, tests, and builds requested
-   by the flags.
+1. `test_cmake_config.sh` tests the installed CMake package config of CP2K (`find_package(cp2k)`),
+   unless it is skipped with `--no_test_cmake_config`. `check_conventions.sh`, `run_regtests.sh`,
+   `test_coverage.sh`, `test_performance.sh`, `build_gromacs.sh`, and `build_ase.sh` perform the
+   optional checks, tests, and builds requested by the flags. `build_gromacs.sh` and `build_ase.sh`
+   run their tests with `test_gromacs.sh` and `test_ase.sh`.
 
 The step scripts read their settings only from the configuration files passed as arguments. These
 files contain `KEY=value` lines, and `unset KEY` lines for unset variables. The resolved
@@ -404,6 +555,12 @@ Alternatively, the ASE version can be specified explicitly using the `-ase` flag
 
 but note that the current CP2K development works only with the ASE master branch.
 
+The ASE tests can be rerun later without rebuilding using
+
+```shell
+./tools/make_cp2k/test_ase.sh install/bin/launch
+```
+
 (build-gromacs-cp2k)=
 
 #### GROMACS/CP2K QM/MM
@@ -419,6 +576,12 @@ for CP2K versions newer than v2026.2. Other (older) GROMACS versions can be buil
 
 ```shell
 ./make_cp2k.sh -bd -gromacs v2025.2 --test_gromacs
+```
+
+The GROMACS/CP2K QM/MM test can be rerun later without rebuilding using
+
+```shell
+./tools/make_cp2k/test_gromacs.sh install/bin/launch
 ```
 
 A Dockerfile for building GROMACS/CP2K within a container with `podman` is also available. A usage
@@ -452,7 +615,8 @@ Here are some other important general options you may want to know:
   convenience, while an install from [package manager distributions](./distributions) respects the
   `GNUInstallDirs` convention.
 - `-DBUILD_SHARED_LIBS` Specifies if shared libraries (e.g. `libcp2k.so`) will be built. Default is
-  `ON`; if set `OFF`, static libraries (e.g. `libcp2k.a`) will be built instead.
+  `ON`, suitable for [pycp2k integration](../technologies/python.md#installation); if set to `OFF`,
+  static libraries (e.g. `libcp2k.a`) will be built instead.
 - `-DCMAKE_POSITION_INDEPENDENT_CODE` Specifies if position-independent code is enabled.
 
 Along with some options with CP2K:
@@ -463,9 +627,11 @@ Along with some options with CP2K:
   directory, which CP2K prioritizes when attempting to retrieve the data. It should *always* be
   specified as an absolute path. It is created by copying over the existing `data` directory to the
   location during installation. Default is `share/cp2k/data` under `-DCMAKE_INSTALL_PREFIX`.
-- `-DCP2K_INSTALL_UNITTESTS` Specifies whether to install unit-test executables. Default is `ON`.
-- `-DCP2K_ENABLE_CONSISTENCY_CHECKS` Only used for
-  [testing](https://dashboard.cp2k.org/archive/misc/index.html).
+- `-DCP2K_INSTALL_UNITTESTS` Specifies whether to build and install unit-test executables. Default
+  is `ON`, which also generates a list `unit_tests_{version}.txt` alongside the executables to be
+  picked up in subsequent [regtesting](../development/regtesting).
+- `-DCP2K_ENABLE_CONSISTENCY_CHECKS` Only used to ensure consistency between existing source files
+  and known filenames in a [dashboard test](https://dashboard.cp2k.org/archive/misc/index.html).
 - `-DCP2K_USE_CRAY_PM_ENERGY` Enables power monitoring on Cray systems.
 - `-DCP2K_USE_CRAY_PM_ACCEL_ENERGY` Enables power monitoring of accelerators on Cray systems.
 - `-DCP2K_USE_DBCSR_CONFIG` Make dbcsr cmake options (`DBCSR_USE_BLA`) available.
@@ -525,7 +691,10 @@ Two directories will be created under `CP2K_ROOT` in this procedure.
   generic `rm -r build/` will work.
 - `install/` (name determined by `-DCMAKE_INSTALL_PREFIX`) contains the installed CP2K files. Unlike
   `build/`, `install/` must be kept in place as it includes several important subdirectories:
-  - `bin` for binary executables like `cp2k.psmp` and soft links;
+  - `bin` for binary executables and soft links;
   - `include` for module files and headers;
   - `lib` or `lib64` (name determined by `-DCMAKE_INSTALL_LIBDIR`) for libraries; and
   - `share` for some other files such as basis data (`-DCP2K_DATA_DIR`).
+
+Binary executables under `install/bin/` include the main `cp2k.psmp` program, some auxiliary tools
+like `graph.psmp`, and with `-DCP2K_INSTALL_UNITTESTS=ON`, a number of unit tests `*_unittest.psmp`.

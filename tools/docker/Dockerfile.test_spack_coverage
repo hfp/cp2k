@@ -40,6 +40,7 @@ RUN ${APT_GET} update && \
     zlib1g-dev \
     zstd \
     && rm -rf /var/lib/apt/lists/*
+RUN test -x /usr/bin/gnutee && ln -s /usr/bin/gnutee /usr/local/bin/tee
 
 ARG IMAGE_TAG="spack_coverage"
 ENV IMAGE_TAG="${IMAGE_TAG}"
@@ -61,7 +62,9 @@ COPY ./tools/spack ./tools/spack
 COPY ./tools/docker ./tools/docker
 COPY ./make_cp2k.sh .
 COPY ./tools/make_cp2k ./tools/make_cp2k
-RUN ./make_cp2k.sh -bd_only -cv psmp -gpu none  -j${NUM_PROCS} -mpi mpich -np ${NUM_PACKAGES} -ue --test_coverage
+# Keep downloaded source archives out of the dependency layer.
+RUN ./make_cp2k.sh -bd_only -cv psmp -gpu none  -j${NUM_PROCS} -mpi mpich -np ${NUM_PACKAGES} -ue --test_coverage \
+    && ./spack/spack/bin/spack clean --downloads
 
 ###### Stage 2: Build CP2K ######
 
@@ -75,7 +78,10 @@ COPY ./tests ./tests
 COPY ./tools/build_utils ./tools/build_utils
 COPY ./tools/conventions ./tools/conventions
 
-RUN ./make_cp2k.sh -cv psmp  -gpu none -j${NUM_PROCS} -mpi mpich --test_coverage
+ARG GIT_COMMIT_SHA
+ENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
+
+RUN REPORT_LOG=/mnt/report.log ./make_cp2k.sh -cv psmp  -gpu none -j${NUM_PROCS} -mpi mpich --test_coverage
 
 ###### Stage 3: Install CP2K ######
 
@@ -88,6 +94,7 @@ RUN ${APT_GET} update && \
     g++ gcc gfortran \
     python3 \
     && rm -rf /var/lib/apt/lists/*
+RUN test -x /usr/bin/gnutee && ln -s /usr/bin/gnutee /usr/local/bin/tee
 
 WORKDIR /opt/cp2k
 
@@ -110,6 +117,9 @@ RUN ldconfig
 
 # Copy data from coverage analysis
 COPY --from=build_cp2k /workspace /workspace
+
+# Keep the report of the coverage test run
+COPY --from=build_cp2k /mnt/report.log /mnt/report.log
 
 # Create entrypoint and finalise container build
 WORKDIR /mnt

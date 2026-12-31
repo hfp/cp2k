@@ -63,15 +63,17 @@ CONTAINS
 !> \param rs_array_out Multidimensional array - matrices are duplicated on each MPI rank
 !>                     dim  1 : spin, dim 2 : rows, dim 3 : cols, dim 4 : image index
 !> \param cell_to_index_out Cell to index array for the destination array
+!> \param spins_to_repl Number of spins to replicate -- upper bound in rs_arra_out spin index
 !> \date 11.2025
 !> \author Stepan Marek
 ! **************************************************************************************************
-   SUBROUTINE replicate_rs_matrices(rs_dbcsr_in, kpoint_in, rs_array_out, cell_to_index_out)
+   SUBROUTINE replicate_rs_matrices(rs_dbcsr_in, kpoint_in, rs_array_out, cell_to_index_out, spins_to_repl)
       ! dimension 1 : spin, dimension 2 : image cell index
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: rs_dbcsr_in
       TYPE(kpoint_type), POINTER                         :: kpoint_in
       REAL(KIND=dp), DIMENSION(:, :, :, :)               :: rs_array_out
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index_out
+      INTEGER, OPTIONAL                                  :: spins_to_repl
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'replicate_rs_matrices'
 
@@ -94,7 +96,11 @@ CONTAINS
       sab_kp_src => kpoint_in%sab_nl
       ! NOTE : The first index in matrix_s_kp is not spin index, but number of derivatives.
       !        But, for matrix_ks_kp, this is indeed the spin index.
-      n_spin = SIZE(rs_dbcsr_in, 1)
+      IF (PRESENT(spins_to_repl)) THEN
+         n_spin = spins_to_repl
+      ELSE
+         n_spin = SIZE(rs_dbcsr_in, 1)
+      END IF
       CALL dbcsr_get_info(rs_dbcsr_in(1, 1)%matrix, group=group, matrix_type=matrix_sym)
       DO ispin = 1, n_spin
          CALL neighbor_list_iterator_create(iterator, sab_kp_src)
@@ -278,8 +284,9 @@ CONTAINS
 !> \param atom_from_bf Atom index of each row/column basis function.
 !> \param index_to_cell Candidate lattice translations, indexed (direction, image).
 !> \param xkp Target k-point in reciprocal-cell coordinates.
+!> \param use_stable_pbc Match the periodic images used to construct the k-point states.
 ! **************************************************************************************************
-   SUBROUTINE fm_gamma_to_kp(cfm_kp, fm_gamma, cell, particle_set, atom_from_bf, index_to_cell, xkp)
+   SUBROUTINE fm_gamma_to_kp(cfm_kp, fm_gamma, cell, particle_set, atom_from_bf, index_to_cell, xkp, use_stable_pbc)
       TYPE(cp_cfm_type), INTENT(INOUT)                   :: cfm_kp
       TYPE(cp_fm_type), INTENT(IN)                       :: fm_gamma
       TYPE(cell_type), INTENT(IN), POINTER               :: cell
@@ -287,6 +294,7 @@ CONTAINS
       INTEGER, DIMENSION(:), INTENT(IN)                  :: atom_from_bf
       INTEGER, DIMENSION(:, :), INTENT(IN)               :: index_to_cell
       REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: xkp
+      LOGICAL, INTENT(IN)                                :: use_stable_pbc
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'fm_gamma_to_kp'
 
@@ -333,7 +341,7 @@ CONTAINS
                i_atom = atom_from_bf(row_indices(i_row))
                IF (i_atom /= i_atom_old) THEN
                   CALL minimum_image_weights(particle_set(i_atom)%r, particle_set(j_atom)%r, &
-                                             cell, index_to_cell, weights)
+                                             cell, index_to_cell, weights, use_stable_pbc)
                   ! The weights identify the nearest images; use only the last eligible phase.
                   i_mic_cell = FINDLOC(weights > 0.0_dp .AND. &
                                        ALL(ABS(index_to_cell) <= 1, DIM=1), .TRUE., DIM=1, BACK=.TRUE.)
@@ -433,12 +441,16 @@ CONTAINS
       phase_factor = CMPLX(COS(twopi*SUM(xkp(:)*index_to_cell(:, imindex))), &
                            SIN(twopi*SUM(xkp(:)*index_to_cell(:, imindex))), KIND=dp)
 
-      DO i = 1, SIZE(ks_array_out, 1)
-         DO j = 1, SIZE(ks_array_out, 2)
+      !$OMP PARALLEL DO DEFAULT(NONE) &
+      !$OMP PRIVATE(i,j) &
+      !$OMP SHARED(ks_array_out, rs_array_in, deriv_factor, phase_factor)
+      DO j = 1, SIZE(ks_array_out, 2)
+         DO i = 1, SIZE(ks_array_out, 1)
             ks_array_out(i, j) = ks_array_out(i, j) + &
                                  deriv_factor*phase_factor*rs_array_in(i, j)
          END DO
       END DO
+      !$OMP END PARALLEL DO
    END SUBROUTINE add_rs_to_kp
 ! **************************************************************************************************
 !> \brief Adds given kpoint matrix to all rs matrices

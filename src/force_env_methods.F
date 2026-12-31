@@ -57,7 +57,9 @@ MODULE force_env_methods
    USE cp_subsys_types,                 ONLY: cp_subsys_get,&
                                               cp_subsys_p_type,&
                                               cp_subsys_set,&
-                                              cp_subsys_type
+                                              cp_subsys_type,&
+                                              pack_subsys_particles,&
+                                              unpack_subsys_particles
    USE cp_units,                        ONLY: cp_unit_from_cp2k
    USE eip_environment_types,           ONLY: eip_environment_type
    USE eip_silicon,                     ONLY: eip_bazant,&
@@ -145,6 +147,10 @@ MODULE force_env_methods
                                               particle_list_type
    USE particle_types,                  ONLY: particle_type
    USE physcon,                         ONLY: debye
+   USE prokyon_control_methods,         ONLY: prokyon_add_structure,&
+                                              prokyon_calc_energy,&
+                                              prokyon_calc_energy_force,&
+                                              prokyon_reset_ml_steps
    USE pw_env_types,                    ONLY: pw_env_get,&
                                               pw_env_type
    USE pw_methods,                      ONLY: pw_axpy,&
@@ -163,6 +169,8 @@ MODULE force_env_methods
    USE qs_apt_fdiff_methods,            ONLY: apt_fdiff
    USE qs_basis_rotation_methods,       ONLY: qs_basis_rotation
    USE qs_energy_types,                 ONLY: qs_energy_type
+   USE qs_environment_methods,          ONLY: qs_env_rebuild_pw_env,&
+                                              qs_env_symmetry_grids
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type,&
                                               set_qs_env
@@ -170,6 +178,7 @@ MODULE force_env_methods
    USE qs_mo_types,                     ONLY: mo_set_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_wf_history_methods,           ONLY: wfi_purge_history
    USE qs_wf_history_types,             ONLY: qs_wf_history_type,&
                                               wfi_clear
    USE restraint,                       ONLY: restraint_control
@@ -223,14 +232,15 @@ CONTAINS
       REAL(KIND=dp), PARAMETER                           :: ateps = 1.0E-6_dp
 
       CHARACTER(LEN=default_string_length)               :: unit_string
-      INTEGER                                            :: ikind, nat, ndigits, nfixed_atoms, &
-                                                            nfixed_atoms_total, nkind, &
-                                                            output_unit, print_forces, print_grrm, &
-                                                            print_scine
+      INTEGER :: ikind, nat, ndigits, nfixed_atoms, nfixed_atoms_total, nkind, nparticle, &
+         output_unit, print_forces, print_grrm, print_scine
       LOGICAL :: calculate_forces, calculate_stress_tensor, do_apt_fd, energy_consistency, &
-         eval_ef, linres_run, my_skip, print_components
+         eval_ef, include_fixed_atoms, include_fixed_core, include_fixed_fe, include_fixed_forces, &
+         include_fixed_motion, include_fixed_shell, linres_run, my_skip, print_components, &
+         purge_history, use_prokyon
       REAL(KIND=dp)                                      :: checksum, e_entropy, e_gap, e_pot, &
-                                                            fconv, sum_energy
+                                                            fconv, prokyon_energy, sum_energy
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: f_fixed, f_tmp
       REAL(KIND=dp), DIMENSION(3)                        :: grand_total_force, total_force
       TYPE(atprop_type), POINTER                         :: atprop_env
       TYPE(cell_type), POINTER                           :: cell
@@ -241,10 +251,11 @@ CONTAINS
       TYPE(molecule_kind_type), POINTER                  :: molecule_kind
       TYPE(particle_list_type), POINTER                  :: core_particles, particles, &
                                                             shell_particles
-      TYPE(section_vals_type), POINTER                   :: print_key
+      TYPE(qs_energy_type), POINTER                      :: energy
+      TYPE(section_vals_type), POINTER                   :: motion_print_section, print_key
       TYPE(virial_type), POINTER                         :: virial
 
-      NULLIFY (logger, virial, subsys, atprop_env, cell)
+      NULLIFY (logger, virial, subsys, atprop_env, cell, motion_print_section)
       logger => cp_get_default_logger()
       eval_ef = .TRUE.
       my_skip = .FALSE.
@@ -254,6 +265,7 @@ CONTAINS
       e_gap = -1.0_dp
       e_entropy = -1.0_dp
       unit_string = ""
+      use_prokyon = .FALSE.
 
       IF (PRESENT(eval_energy_forces)) eval_ef = eval_energy_forces
       IF (PRESENT(skip_external_control)) my_skip = skip_external_control
@@ -280,8 +292,34 @@ CONTAINS
          CASE (use_fist_force)
             CALL fist_calc_energy_force(force_env%fist_env)
          CASE (use_qs_force)
-            CALL force_env_refresh_kpoint_symmetry(force_env, fd_energy=.NOT. calculate_forces)
-            CALL qs_calc_energy_force(force_env%qs_env, calculate_forces, energy_consistency, linres_run)
+            IF (ASSOCIATED(force_env%prokyon_env)) THEN
+               IF (calculate_forces) THEN
+                  CALL prokyon_calc_energy_force(force_env%prokyon_env, subsys, prokyon_energy, use_prokyon)
+               ELSE IF (.NOT. linres_run) THEN
+                  CALL prokyon_calc_energy(force_env%prokyon_env, subsys, prokyon_energy, use_prokyon)
+               END IF
+            END IF
+            IF (use_prokyon) THEN
+               CALL get_qs_env(force_env%qs_env, energy=energy)
+               energy%total = prokyon_energy
+            ELSE
+               CALL force_env_refresh_kpoint_symmetry(force_env, fd_energy=.NOT. calculate_forces)
+               CALL prokyon_reset_ml_steps(force_env%prokyon_env, purge_history)
+               IF (purge_history) CALL wfi_purge_history(force_env%qs_env)
+               CALL qs_calc_energy_force(force_env%qs_env, calculate_forces, energy_consistency, linres_run)
+               ! Energy-only evaluations have no forces to train on
+               IF (ASSOCIATED(force_env%prokyon_env) .AND. calculate_forces) THEN
+                  ! Possible with IGNORE_CONVERGENCE_FAILURE or if the run is stopped during the SCF
+                  IF (force_env%qs_env%scf_convergence_available .AND. &
+                      .NOT. force_env%qs_env%scf_converged) THEN
+                     CALL cp_warn(__LOCATION__, "The SCF did not converge. Prokyon is not trained on"// &
+                                  " this structure.")
+                  ELSE
+                     CALL force_env_get(force_env, potential_energy=e_pot)
+                     CALL prokyon_add_structure(force_env%prokyon_env, subsys=subsys, cp_energy=e_pot)
+                  END IF
+               END IF
+            END IF
          CASE (use_pwdft_force)
             IF (virial%pv_availability .AND. calculate_stress_tensor) THEN
                CALL pwdft_calc_energy_force(force_env%pwdft_env, calculate_forces,.NOT. virial%pv_numer)
@@ -358,6 +396,9 @@ CONTAINS
       CALL m_memory()
 
       ! Some additional tasks..
+      include_fixed_fe = .FALSE.
+      include_fixed_motion = .FALSE.
+      IF (ALLOCATED(force_env%f_with_fixed_atoms)) DEALLOCATE (force_env%f_with_fixed_atoms)
       IF (.NOT. my_skip) THEN
          ! Flexible Partitioning
          IF (ASSOCIATED(force_env%fp_env)) THEN
@@ -365,14 +406,45 @@ CONTAINS
                CALL fp_eval(force_env%fp_env, subsys, cell)
             END IF
          END IF
-         ! Constraints ONLY of Fixed Atom type
-         CALL fix_atom_control(force_env)
+         include_fixed_atoms = .FALSE.
+         IF (calculate_forces) THEN
+            CALL section_vals_val_get(force_env%force_env_section, &
+                                      "PRINT%FORCES%INCLUDE_FIXED_ATOMS", &
+                                      l_val=include_fixed_fe)
+            IF (include_fixed_fe) THEN
+               include_fixed_fe = BTEST(cp_print_key_should_output(logger%iter_info, &
+                                                                   force_env%force_env_section, "PRINT%FORCES"), cp_p_file)
+            END IF
+            IF (ASSOCIATED(force_env%root_section)) THEN
+               motion_print_section => section_vals_get_subs_vals(force_env%root_section, &
+                                                                  "MOTION%PRINT", &
+                                                                  can_return_null=.TRUE.)
+               IF (ASSOCIATED(motion_print_section)) THEN
+                  CALL section_vals_val_get(motion_print_section, "FORCES%INCLUDE_FIXED_ATOMS", &
+                                            l_val=include_fixed_forces)
+                  CALL section_vals_val_get(motion_print_section, "CORE_FORCES%INCLUDE_FIXED_ATOMS", &
+                                            l_val=include_fixed_core)
+                  CALL section_vals_val_get(motion_print_section, "SHELL_FORCES%INCLUDE_FIXED_ATOMS", &
+                                            l_val=include_fixed_shell)
+                  include_fixed_motion = include_fixed_forces .OR. include_fixed_core .OR. include_fixed_shell
+               END IF
+            END IF
+            include_fixed_atoms = include_fixed_fe .OR. include_fixed_motion
+         END IF
          ! All Restraints
          CALL restraint_control(force_env)
-         ! Virtual Sites
-         CALL vsite_force_control(force_env)
          ! External Potential
          CALL add_external_potential(force_env)
+         ! Virtual Sites
+         CALL vsite_force_control(force_env)
+         IF (include_fixed_atoms) THEN
+            CALL force_env_get(force_env, subsys=subsys)
+            CALL cp_subsys_get(subsys, nparticle=nparticle)
+            ALLOCATE (f_fixed(3*nparticle))
+            CALL pack_subsys_particles(subsys, f=f_fixed)
+         END IF
+         ! Constraints ONLY of Fixed Atom type, after all forces have been added
+         CALL fix_atom_control(force_env)
          ! Rescale forces if requested
          CALL rescale_forces(force_env)
       END IF
@@ -422,6 +494,11 @@ CONTAINS
                                    i_val=ndigits)
          CALL section_vals_val_get(force_env%force_env_section, "PRINT%FORCES%FORCE_UNIT", &
                                    c_val=unit_string)
+         IF (include_fixed_fe .AND. ALLOCATED(f_fixed)) THEN
+            ALLOCATE (f_tmp(SIZE(f_fixed)))
+            CALL pack_subsys_particles(subsys, f=f_tmp)
+            CALL unpack_subsys_particles(subsys, f=f_fixed)
+         END IF
          IF (ASSOCIATED(core_particles) .OR. ASSOCIATED(shell_particles)) THEN
             CALL write_forces(particles, print_forces, "Atomic", ndigits, unit_string, &
                               total_force, zero_force_core_shell_atom=.TRUE.)
@@ -439,8 +516,14 @@ CONTAINS
          ELSE
             CALL write_forces(particles, print_forces, "Atomic", ndigits, unit_string, total_force)
          END IF
+         IF (include_fixed_fe .AND. ALLOCATED(f_fixed)) CALL unpack_subsys_particles(subsys, f=f_tmp)
       END IF
       CALL cp_print_key_finished_output(print_forces, logger, force_env%force_env_section, "PRINT%FORCES")
+      IF (include_fixed_motion .AND. ALLOCATED(f_fixed)) THEN
+         CALL MOVE_ALLOC(f_fixed, force_env%f_with_fixed_atoms)
+      END IF
+      IF (ALLOCATED(f_fixed)) DEALLOCATE (f_fixed)
+      IF (ALLOCATED(f_tmp)) DEALLOCATE (f_tmp)
 
       ! Write stress tensor
       IF (virial%pv_availability) THEN
@@ -454,7 +537,8 @@ CONTAINS
                                          l_val=print_components)
                CALL section_vals_val_get(force_env%force_env_section, "PRINT%STRESS_TENSOR%STRESS_UNIT", &
                                          c_val=unit_string)
-               IF (print_components) THEN
+               ! The contributions to the stress tensor (overlap, Hartree, ...) are only known if QS was called
+               IF (print_components .AND. .NOT. use_prokyon) THEN
                   IF ((.NOT. virial%pv_numer) .AND. (force_env%in_use == use_qs_force)) THEN
                      CALL write_stress_tensor_components(virial, output_unit, cell, unit_string)
                   END IF
@@ -477,10 +561,10 @@ CONTAINS
                                            "PRINT%STRESS_TENSOR")
       END IF
 
-      ! Atomic energy
+      ! Atomic energy, not available if Prokyon predicted the energy
       output_unit = cp_print_key_unit_nr(logger, force_env%force_env_section, "PRINT%PROGRAM_RUN_INFO", &
                                          extension=".Log")
-      IF (atprop_env%energy) THEN
+      IF (atprop_env%energy .AND. .NOT. use_prokyon) THEN
          CALL force_env%para_env%sum(atprop_env%atener)
          CALL force_env_get(force_env, potential_energy=e_pot)
          IF (output_unit > 0) THEN
@@ -648,6 +732,11 @@ CONTAINS
       CALL set_kpoint_info(kpoints, full_grid=use_full_grid, &
                            inversion_symmetry_only=use_inversion_symmetry_only)
 
+      IF (dynamic_symmetry .AND. ALLOCATED(kpoints%integration_grids)) THEN
+         ! A changing cell can alter the PW grids and their spatial group.
+         CALL qs_env_rebuild_pw_env(force_env%qs_env)
+         CALL qs_env_symmetry_grids(force_env%qs_env, kpoints%integration_grids, kpoints%angular_rotations)
+      END IF
       CALL kpoint_reset_initialization(kpoints)
       CALL kpoint_initialize(kpoints, particle_set, cell)
       CALL kpoint_env_initialize(kpoints, para_env, blacs_env, with_aux_fit=dft_control%do_admm)

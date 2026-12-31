@@ -1,12 +1,18 @@
-"H2_NATIVE_SKALA_GPW_FORCE.inp"         = [{matcher = "M072", tol = 1e-4, ref = 2.41025053E-03}]
+"H2_NATIVE_SKALA_GPW_FORCE.inp"         = [{matcher = "M072", tol = 1e-4, ref = 1.12719123E-03}]
 "H2_NATIVE_SKALA_GPW_SMOOTH_STRESS.inp" = [
-  {matcher = "E_total", tol = 1e-8, ref = -0.96570776066437},
-  {matcher = "M072", tol = 1e-4, ref = 5.55352375E-05},
-  {matcher = "M031", tol = 1e-5, ref = -1.65014555674E+05}
+  {matcher = "E_total", tol = 1e-8, ref = -1.03111953575190},
+  {matcher = "M072", tol = 1e-4, ref = 3.97187519E-05},
+  {matcher = "M031", tol = 1e-5, ref = -1.33465934184E+04}
 ]
-"H2_NATIVE_SKALA_GPW_STRESS.inp"        = [{matcher = "E_total", tol = 1e-8, ref = -0.96609591046645}]
+"H2_NATIVE_SKALA_GPW_STRESS.inp"        = [{matcher = "E_total", tol = 1e-8, ref = -0.96609659786978}]
+"H4_NATIVE_SKALA_GPW_REFTRAJ.inp"       = [{matcher = "E_total", tol = 1e-8, ref = -2.460116975795994}]
 "HF_NATIVE_SKALA_GPW_NLCC_FORCE.inp"    = [
   {matcher = "M072", tol = 1e-4, ref = 1.65530631E-01},
   {matcher = "M031", tol = 1e-4, ref = -9.43064556589E+06},
   {matcher = "SKALA_GAPW_composite_electrons", tol = 1e-8, ref = 9.224035848776019}
+]
+"H2_USPP_SKALA.inp"                     = [
+  {matcher = "M011", tol = 1e-8, ref = -1.198136723202471},
+  {matcher = "Atomic_force_1_z", tol = 1e-6, ref = 0.140426029},
+  {matcher = "M031", tol = 1e-6, ref = 90102.3888883}
 ]

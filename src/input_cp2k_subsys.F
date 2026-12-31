@@ -13,12 +13,9 @@
 ! **************************************************************************************************
 MODULE input_cp2k_subsys
 
-   USE bibliography,                    ONLY: Goedecker1996,&
-                                              Guidon2010,&
-                                              Hartwigsen1998,&
-                                              Krack2005,&
-                                              VandeVondele2005a,&
-                                              VandeVondele2007
+   USE bibliography,                    ONLY: &
+        FloresMoreno2006, Goedecker1996, Guidon2010, Hartwigsen1998, Krack2005, McGrath2005, &
+        Mirhosseini2026, Oleynichenko2023, VandeVondele2005a, VandeVondele2007
    USE cell_types,                      ONLY: &
         cell_sym_cubic, cell_sym_hexagonal_gamma_120, cell_sym_hexagonal_gamma_60, &
         cell_sym_monoclinic, cell_sym_monoclinic_gamma_ab, cell_sym_none, cell_sym_orthorhombic, &
@@ -95,7 +92,8 @@ CONTAINS
                           "3. The vectors set by A, B, C together;"//newline// &
                           "4. If none above exist, the external file set by TOPOLOGY/COORD_FILE_NAME with "// &
                           "suitable TOPOLOGY/COORD_FILE_FORMAT may also be parsed for FORCE_EVAL/SUBSYS/CELL "// &
-                          "but not for FORCE_EVAL/QMMM/CELL.")
+                          "but not for FORCE_EVAL/QMMM/CELL, and TOPOLOGY/MULTIPLE_UNIT_CELL will be "// &
+                          "copied to CELL/MULTIPLE_UNIT_CELL.")
       CALL create_cell_section_low(section, periodic)
 
       NULLIFY (subsection)
@@ -103,7 +101,8 @@ CONTAINS
                           description="Input parameters needed to set up the reference cell for "// &
                           "FORCE_EVAL/SUBSYS/CELL. This option can be used to keep the FFT grid "// &
                           "fixed while running a cell optimization or NpT molecular dynamics. "// &
-                          "Check the &CELL section for further details.")
+                          "Check the &CELL section for further details.", &
+                          citations=[McGrath2005])
       CALL create_cell_section_low(subsection, periodic)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
@@ -249,10 +248,14 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="MULTIPLE_UNIT_CELL", &
-                          description="Specifies the numbers of repetition in space (X, Y, Z) of the defined cell, "// &
-                          "assuming it as a unit cell. This keyword affects only the CELL specification. The same keyword "// &
-                          "in SUBSYS%TOPOLOGY%MULTIPLE_UNIT_CELL should be modified in order to affect the coordinates "// &
-                          "specification.", usage="MULTIPLE_UNIT_CELL 1 1 1", &
+                          description="Specifies the numbers of repetition in space (X, Y, Z) "// &
+                          "of the defined cell, assuming it as a unit cell. This keyword affects "// &
+                          "only the cell (box) specification: unless this section does not give any "// &
+                          "definitions through ABC, A, B, C, or CELL_FILE_NAME, so that cell is also "// &
+                          "read from the file SUBSYS%TOPOLOGY%COORD_FILE_NAME with supported format, "// &
+                          "the identically named keyword SUBSYS%TOPOLOGY%MULTIPLE_UNIT_CELL should be "// &
+                          "modified in order to affect the coordinates specification.", &
+                          usage="MULTIPLE_UNIT_CELL 1 1 1", &
                           n_var=3, default_i_vals=[1, 1, 1], repeats=.FALSE.)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
@@ -1239,14 +1242,16 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="POTENTIAL_FILE_NAME", &
-                          description="The name of the file where to find this kinds pseudopotential."// &
-                          " Default file is specified in DFT section.", &
-                          usage="POTENTIAL_FILE_NAME <PSEUDO-POTENTIAL-FILE-NAME>", default_c_val="-", n_var=1)
+                          description="Name of the pseudopotential file for this kind, optionally including a path. "// &
+                          "For POTENTIAL UPF, this selects the original UPF file. "// &
+                          "Otherwise it selects a library file, overriding the DFT section.", &
+                          usage="POTENTIAL_FILE_NAME <PSEUDO-POTENTIAL-FILE-NAME>", &
+                          type_of_var=lchar_t, default_lc_val="-", n_var=1)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="POTENTIAL_TYPE", &
-                          description="The type of this kinds pseudopotential (ECP, ALL, GTH, UPS).", &
+                          description="See [POTENTIAL](#CP2K_INPUT.FORCE_EVAL.SUBSYS.KIND.POTENTIAL) for the available types.", &
                           deprecation_notice="Use 'POTENTIAL <TYPE> ...' instead.", &
                           usage="POTENTIAL_TYPE <TYPE>", default_c_val="", n_var=1)
       CALL section_add_keyword(section, keyword)
@@ -1255,13 +1260,26 @@ CONTAINS
       CALL keyword_create(keyword, __LOCATION__, name="POTENTIAL", &
                           variants=["POT"], &
                           description= &
-                          "The type (ECP, ALL, GTH, UPS) and name of the "// &
-                          "pseudopotential for the defined kind. Use GTH potentials "// &
-                          "for most GPW calculations, ECP for Gaussian-integral effective core "// &
-                          "potentials, and ALL for all-electron calculations.", &
-                          usage="POTENTIAL [type] <POTENTIAL-NAME>", type_of_var=char_t, &
+                          "Selects the potential for this kind. CP2K infers the type from the prefix of names "// &
+                          "such as `GTH-PBE-q6`. For new GPW calculations, prefer a matching GTH potential and basis "// &
+                          "from the UZH protocol when available for the element and functional. In DFT, set "// &
+                          "`POTENTIAL_FILE_NAME POTENTIAL_UZH` and `BASIS_SET_FILE_NAME BASIS_MOLOPT_UZH`. "// &
+                          "For oxygen with PBE, use `POTENTIAL GTH-PBE-q6` and `BASIS_SET DZVP-MOLOPT-PBE-GTH-q6`. "// &
+                          "`POTENTIAL ECP <name>` selects a semilocal Gaussian effective core potential from a library. "// &
+                          "`POTENTIAL GENECP <file>` reads scalar Gaussian GenECP blocks. `POTENTIAL MOLECP <file>` "// &
+                          "reads explicit Molpro ECP blocks, including optional spin-orbit terms. Supply only ECP "// &
+                          "blocks with one element symbol per header, without basis sets or job directives. "// &
+                          "`POTENTIAL GRPP <file>` reads the starred `ecp.inp` format of libgrpp, including AREP, ESOP "// &
+                          "and outer-core pseudospinors. "// &
+                          "Set [GRPP_CORE_ELECTRONS](#CP2K_INPUT.FORCE_EVAL.SUBSYS.KIND.GRPP_CORE_ELECTRONS) for each "// &
+                          "GRPP kind and enable DFT%SOC for spin-orbit coupling. `POTENTIAL UPF <file>` reads a Unified "// &
+                          "Pseudopotential Format file. With POTENTIAL UPF, specify the file using "// &
+                          "KIND%POTENTIAL_FILE_NAME. Use `POTENTIAL ALL` for all-electron calculations or "// &
+                          "`POTENTIAL CNEO` for quantum nuclei.", &
+                          usage="POTENTIAL [type] <name-or-file>", type_of_var=char_t, &
                           default_c_vals=[" ", " "], &
-                          citations=[Goedecker1996, Hartwigsen1998, Krack2005], n_var=-1)
+                          citations=[Goedecker1996, Hartwigsen1998, Krack2005, Mirhosseini2026, &
+                                     FloresMoreno2006, Oleynichenko2023], n_var=-1)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -1279,10 +1297,17 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      CALL keyword_create(keyword, __LOCATION__, name="GRPP_CORE_ELECTRONS", &
+                          description="Number of electrons replaced by POTENTIAL GRPP. Required because the file "// &
+                          "identifies the element by nuclear charge only. Set to zero for an empty core.", &
+                          usage="GRPP_CORE_ELECTRONS 28", default_i_val=-1)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
       CALL keyword_create(keyword, __LOCATION__, name="ECP_SEMI_LOCAL", &
                           description="Use ECPs in the original semi-local form."// &
-                          " This requires the availability of the corresponding integral library."// &
-                          " If set to False, a fully nonlocal one-center expansion of the ECP is constructed.", &
+                          " CP2K integrates the angular projections and radial Gaussian channels directly."// &
+                          " Conversion to a separable potential (F) is not supported.", &
                           usage="ECP_SEMI_LOCAL {T,F}", default_l_val=.TRUE., lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
@@ -1459,6 +1484,41 @@ CONTAINS
       CALL section_release(subsection)
 
       CALL create_potential_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      CALL section_create(subsection, __LOCATION__, name="GRPP_CHANNEL", repeats=.TRUE., &
+                          description="Add a spin-orbit splitting or an outer-core correction to a scalar ECP. "// &
+                          "Use atomic units. Supply all channels of the same (l,j) together on this kind.")
+      CALL keyword_create(keyword, __LOCATION__, name="L", default_i_val=-1, &
+                          description="Orbital angular momentum of this channel.")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="TWO_J", default_i_val=-1, &
+                          description="For outer-core corrections use twice j (2*l+1 or 2*l-1) and U_nlj-U_val,lj. "// &
+                          "Omit for the spin-orbit difference U_(l+1/2)-U_(l-1/2). CP2K applies 2/(2*l+1).")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="POWER", n_var=-1, type_of_var=integer_t, &
+                          description="Powers n of the radial terms c*r**(n-2)*exp(-beta*r**2).")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="EXPONENT", n_var=-1, type_of_var=real_t, &
+                          description="Gaussian exponents beta in the order of POWER.")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="COEFFICIENT", n_var=-1, type_of_var=real_t, &
+                          description="Potential coefficients c in the order of POWER.")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="CORE_EXPONENT", n_var=-1, type_of_var=real_t, &
+                          description="Gaussian exponents of the outer-core orbital.")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="CORE_COEFFICIENT", n_var=-1, type_of_var=real_t, &
+                          description="Contraction coefficients of radially normalized r**l*exp(-alpha*r**2) primitives.")
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
@@ -1844,13 +1904,16 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
-      CALL keyword_create( &
-         keyword, __LOCATION__, name="MULTIPLE_UNIT_CELL", &
-         description="Specifies the numbers of repetition in space (X, Y, Z) of the defined cell, "// &
-         "assuming it as a unit cell. This keyword affects only the coordinates specification. The same keyword "// &
-         "in SUBSYS%CELL%MULTIPLE_UNIT_CELL should be modified in order to affect the cell "// &
-         "specification.", usage="MULTIPLE_UNIT_CELL 1 1 1", &
-         n_var=3, default_i_vals=[1, 1, 1], repeats=.FALSE.)
+      CALL keyword_create(keyword, __LOCATION__, name="MULTIPLE_UNIT_CELL", &
+                          description="Specifies the numbers of repetition in space (X, Y, Z) "// &
+                          "of the defined cell, assuming it as a unit cell. This keyword affects "// &
+                          "only the coordinates specification: unless the SUBSYS%CELL section "// &
+                          "does not give any definitions so that cell is also read from the file "// &
+                          "COORD_FILE_NAME with supported format, the identically named keyword "// &
+                          "SUBSYS%CELL%MULTIPLE_UNIT_CELL should be modified in order to affect "// &
+                          "the cell specification.", &
+                          usage="MULTIPLE_UNIT_CELL 1 1 1", &
+                          n_var=3, default_i_vals=[1, 1, 1], repeats=.FALSE.)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -1969,7 +2032,10 @@ CONTAINS
       NULLIFY (keyword)
       CALL section_create(section, __LOCATION__, "CENTER_COORDINATES", &
                           description="Allows centering the coordinates of the system in the box. "// &
-                          "The centering point can be defined by the user.", &
+                          "The centering point can be defined by the user. "// &
+                          "Centering shifts the atoms relative to the real-space grid, which can change "// &
+                          "the total energy slightly; see the notes on centered coordinates in the "// &
+                          "[restarting](../../../../methods/restarting) section of the documentation.", &
                           n_keywords=1, n_subsections=0, repeats=.FALSE.)
 
       CALL keyword_create(keyword, __LOCATION__, name="_SECTION_PARAMETERS_", &
@@ -2455,8 +2521,8 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, &
                           name="N", &
-                          description="principal quantum number of the "// &
-                          "orbitals to which the correction is applied. Ignored unless pwdft is used for the calculations", &
+                          description="Principal quantum number of the corrected shell. "// &
+                          "Required for tensorial DFT+U in Quickstep and also used by PWDFT.", &
                           repeats=.FALSE., &
                           n_var=1, &
                           type_of_var=integer_t, &
@@ -2479,7 +2545,7 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, &
                           name="J", &
-                          description="J parameter in the theory of Dudarev et al. Ignored unless pwdft is used", &
+                          description="Hund's J for Lowdin or tensorial DFT+U in Quickstep, or for PWDFT.", &
                           repeats=.FALSE., &
                           n_var=1, &
                           type_of_var=real_t, &
@@ -2687,70 +2753,6 @@ CONTAINS
                           type_of_var=real_t, &
                           default_r_vals=[0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp], &
                           usage="SHELL_CHARGE 0.0 0.0 1.0 0.0")
-      CALL section_add_keyword(subsection, keyword)
-      CALL keyword_release(keyword)
-
-      CALL section_add_subsection(section, subsection)
-      CALL section_release(subsection)
-
-      NULLIFY (subsection)
-
-      CALL section_create(subsection, __LOCATION__, &
-                          name="MINIMUM_TRACKING_LINEAR_RESPONSE", &
-                          description="Controls the minimum tracking linear response "// &
-                          "procedure used to compute Hubbard U and Hund's J parameters. "// &
-                          "In this approach, a localized perturbation is applied to a "// &
-                          "selected +U +J subspace located on the specific atom "// &
-                          "and the response of the subspace averaged Hartree+XC interactions "// &
-                          "with respect to the perturbation is calculated as the U and J values.", &
-                          n_keywords=3, &
-                          n_subsections=0, &
-                          repeats=.FALSE.)
-
-      CALL keyword_create(keyword, __LOCATION__, &
-                          name="_SECTION_PARAMETERS_", &
-                          description="Enables or disables the MINIMUM_TRACKING_LINEAR_RESPONSE "// &
-                          "section.", &
-                          usage="&MINIMUM_TRACKING_LINEAR_RESPONSE ON", &
-                          default_l_val=.FALSE., &
-                          lone_keyword_l_val=.TRUE.)
-      CALL section_add_keyword(subsection, keyword)
-      CALL keyword_release(keyword)
-
-      CALL keyword_create(keyword, __LOCATION__, &
-                          name="INDEX_PERTURBED_ATOM", &
-                          description="Index of the atom to which the perturbing potential "// &
-                          "is applied in the minimum-tracking linear-response "// &
-                          "calculation. The index is the order of atoms in "// &
-                          "the full structure.", &
-                          repeats=.FALSE., &
-                          n_var=1, &
-                          type_of_var=integer_t, &
-                          default_i_val=-1, &
-                          usage="INDEX_PERTURBED_ATOM 5")
-      CALL section_add_keyword(subsection, keyword)
-      CALL keyword_release(keyword)
-
-      CALL keyword_create(keyword, __LOCATION__, &
-                          name="PERTURBATION_STRENGTH", &
-                          description="Specifies the list of perturbation strengths used "// &
-                          "in the minimum tracking linear response calculation of U and J "// &
-                          "parameters. Each value defines the magnitude of an applied "// &
-                          "constraining potential in a separate perturbation calculation. "// &
-                          "If no unit is given, values are interpreted in hartree "// &
-                          "(atomic units). Explicit units such as [eV] may be provided "// &
-                          "in the input. At least 3 and at most 9 values must be given.", &
-                          repeats=.FALSE., &
-                          n_var=-1, &
-                          type_of_var=real_t, &
-                          unit_str="hartree", &
-                          default_r_vals=[ &
-                          cp_unit_to_cp2k(value=-0.2_dp, unit_str="eV"), &
-                          cp_unit_to_cp2k(value=-0.1_dp, unit_str="eV"), &
-                          cp_unit_to_cp2k(value=0.0_dp, unit_str="eV"), &
-                          cp_unit_to_cp2k(value=0.1_dp, unit_str="eV"), &
-                          cp_unit_to_cp2k(value=0.2_dp, unit_str="eV")], &
-                          usage="PERTURBATION_STRENGTH [eV] -0.20 -0.10 0.00 0.10 0.20")
       CALL section_add_keyword(subsection, keyword)
       CALL keyword_release(keyword)
 

@@ -5,25 +5,27 @@
 /*  SPDX-License-Identifier: GPL-2.0-or-later                                 */
 /*----------------------------------------------------------------------------*/
 
-#if defined(__CUSOLVERMP)
+#if defined(__CUSOLVER) || defined(__CUSOLVERMP)
 
 #include "../base/cp_assert.h"
 #include "../offload/offload_library.h"
 #include <cuComplex.h>
 #include <cuda_runtime.h>
 #include <cusolverDn.h>
-#include <cusolverMp.h>
 #include <math.h>
-#include <mpi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__CUSOLVERMP)
+#include <cusolverMp.h>
+#include <mpi.h>
 #if defined(__CUSOLVERMP_NCCL)
 #include <nccl.h>
 #else
 #include <cal.h>
+#endif
 #endif
 
 /*******************************************************************************
@@ -83,7 +85,7 @@ static void check_nccl_device_visibility(MPI_Comm comm,
   }
 }
 
-#else
+#elif defined(__CUSOLVERMP)
 /*******************************************************************************
  * \brief Decode given cal error.
  * \author Ole Schuett
@@ -239,19 +241,21 @@ static char *cusolverGetErrorString(cusolverStatus_t status) {
   } while (0)
 
 /*******************************************************************************
- * \brief cuSOLVERMp execution resources owned by a BLACS environment.
+ * \brief cuSOLVER execution resources owned by a BLACS environment.
  ******************************************************************************/
 typedef struct {
-  MPI_Comm comm;
   int device, nprow, npcol;
   cudaStream_t stream;
-  cusolverMpHandle_t handle;
   cusolverDnHandle_t dense;
+#if defined(__CUSOLVERMP)
+  MPI_Comm comm;
+  cusolverMpHandle_t handle;
   cusolverMpGrid_t grid;
 #if defined(__CUSOLVERMP_NCCL)
   ncclComm_t nccl_comm;
 #else
   cal_comm_t cal_comm;
+#endif
 #endif
 } cp_fm_cusolver_context;
 
@@ -260,6 +264,7 @@ typedef struct {
  * CUDA ordinals can differ between processes even for the same physical GPU.
  ******************************************************************************/
 int cp_fm_cusolver_devices_ok(int fortran_comm) {
+#if defined(__CUSOLVERMP)
   MPI_Comm comm = MPI_Comm_f2c(fortran_comm);
   const int device = offload_get_chosen_device();
   int ok = (device >= 0), ranks;
@@ -288,6 +293,10 @@ int cp_fm_cusolver_devices_ok(int fortran_comm) {
   MPI_Comm_free(&node);
   MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm);
   return ok;
+#else
+  (void)fortran_comm;
+  return offload_get_chosen_device() >= 0;
+#endif
 }
 
 void cp_fm_cusolver_context_destroy(void **context);
@@ -300,7 +309,12 @@ static cp_fm_cusolver_context *get_context(void **context,
                                            const int nprow, const int npcol,
                                            const int local) {
   const int device = offload_get_chosen_device();
+#if defined(__CUSOLVERMP)
   MPI_Comm comm = MPI_Comm_f2c(fortran_comm);
+#else
+  (void)fortran_comm;
+  cp_assert(local);
+#endif
   cp_fm_cusolver_context *ctx = *context;
   if (ctx && (ctx->dense != NULL) != local) {
     cp_fm_cusolver_context_destroy(context);
@@ -313,9 +327,11 @@ static cp_fm_cusolver_context *get_context(void **context,
 #endif
   offload_activate_chosen_device();
   if (ctx) {
+#if defined(__CUSOLVERMP)
     int comparison;
     MPI_Comm_compare(comm, ctx->comm, &comparison);
     cp_assert(comparison == MPI_IDENT || comparison == MPI_CONGRUENT);
+#endif
     cp_assert(ctx->device == device && ctx->nprow == nprow &&
               ctx->npcol == npcol);
     return ctx;
@@ -323,7 +339,9 @@ static cp_fm_cusolver_context *get_context(void **context,
 
   ctx = calloc(1, sizeof(*ctx));
   cp_assert(ctx);
+#if defined(__CUSOLVERMP)
   MPI_Comm_dup(comm, &ctx->comm);
+#endif
   ctx->device = device;
   ctx->nprow = nprow;
   ctx->npcol = npcol;
@@ -334,6 +352,7 @@ static cp_fm_cusolver_context *get_context(void **context,
     *context = ctx;
     return ctx;
   }
+#if defined(__CUSOLVERMP)
   int rank, nranks;
   MPI_Comm_rank(ctx->comm, &rank);
   MPI_Comm_size(ctx->comm, &nranks);
@@ -367,6 +386,7 @@ static cp_fm_cusolver_context *get_context(void **context,
                                             ctx->cal_comm, nprow, npcol,
                                             CUSOLVERMP_GRID_MAPPING_ROW_MAJOR));
 #endif
+#endif
   *context = ctx;
   return ctx;
 }
@@ -385,6 +405,7 @@ void cp_fm_cusolver_context_destroy(void **context) {
   CUDA_CHECK(cudaSetDevice(ctx->device));
   if (ctx->dense) {
     CUSOLVER_CHECK(cusolverDnDestroy(ctx->dense));
+#if defined(__CUSOLVERMP)
   } else {
     CUSOLVER_CHECK(cusolverMpDestroyGrid(ctx->grid));
     CUSOLVER_CHECK(cusolverMpDestroy(ctx->handle));
@@ -393,9 +414,12 @@ void cp_fm_cusolver_context_destroy(void **context) {
 #else
     CAL_CHECK(cal_comm_destroy(ctx->cal_comm));
 #endif
+#endif
   }
   CUDA_CHECK(cudaStreamDestroy(ctx->stream));
+#if defined(__CUSOLVERMP)
   MPI_Comm_free(&ctx->comm);
+#endif
   free(ctx);
   *context = NULL;
   CUDA_CHECK(cudaSetDevice(device));
@@ -452,6 +476,7 @@ int cp_fm_cusolver_uses_dense(int n, int nprow, int npcol) {
   return nprow == 1 && npcol == 1 && n <= 16384;
 }
 
+#if defined(__CUSOLVERMP)
 /* The distributed HEGVD solver reads the lower triangle. Skip the upper-right
  * rectangle, respecting the independent host and device leading dimensions. */
 static void copy_hegvd_input(cuDoubleComplex *dst, size_t dst_ld,
@@ -471,6 +496,33 @@ static void copy_hegvd_input(cuDoubleComplex *dst, size_t dst_ld,
         cudaMemcpyHostToDevice, stream));
   }
 }
+#endif
+
+#if defined(__CUSOLVERMP)
+/*******************************************************************************
+ * \brief Reserve scratch space collectively before entering the next Mp call.
+ * Free memory is a snapshot. Check the actual allocations on every rank too.
+ ******************************************************************************/
+static int reserve_workspace(int comm, void **device, size_t bytes, void **host,
+                             size_t host_bytes) {
+  size_t available, total;
+  CUDA_CHECK(cudaMemGetInfo(&available, &total));
+  int ok = available >= bytes;
+  if (ok) {
+    cudaError_t allocation = cudaMalloc(device, bytes);
+    if (allocation == cudaSuccess && host)
+      allocation = cudaMallocHost(host, host_bytes);
+    if (allocation == cudaErrorMemoryAllocation) {
+      (void)cudaGetLastError();
+      ok = 0;
+    } else {
+      CUDA_CHECK(allocation);
+    }
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_Comm_f2c(comm));
+  return ok;
+}
+#endif
 
 /*******************************************************************************
  * \brief Solve a standard or type-1 generalized FP64 eigenproblem. Matrices
@@ -481,7 +533,8 @@ static void copy_hegvd_input(cuDoubleComplex *dst, size_t dst_ld,
 void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
                           int nprow, int npcol, int myprow, int mypcol,
                           const void *a, const void *b, int ldb, void *z,
-                          int ldz, double *w, int nev, int is_complex) {
+                          int ldz, double *w, int nev, int is_complex,
+                          int *retry) {
   const int n = desc[2], mb = desc[4], nb = desc[5];
   const int generalized = ldb >= 0;
   const int local = cp_fm_cusolver_uses_dense(n, nprow, npcol);
@@ -491,19 +544,25 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
   const int rsrc = desc[6], csrc = desc[7], lda = desc[8];
   cp_assert(n > 0 && desc[3] == n && nev >= 0 && nev <= n);
   cp_assert(mb > 0 && nb > 0 && rsrc == csrc);
-  const int rows = cusolverMpNUMROC(n, mb, myprow, rsrc, nprow);
-  const int cols = cusolverMpNUMROC(n, nb, mypcol, csrc, npcol);
+  int rows = n, cols = n, zcols = generalized ? nev : n;
+#if defined(__CUSOLVERMP)
+  cusolverMpMatrixDescriptor_t layout = NULL;
+  if (!local) {
+    rows = cusolverMpNUMROC(n, mb, myprow, rsrc, nprow);
+    cols = cusolverMpNUMROC(n, nb, mypcol, csrc, npcol);
+    zcols = generalized ? cusolverMpNUMROC(nev, nb, mypcol, csrc, npcol) : cols;
+    CUSOLVER_CHECK(cusolverMpCreateMatrixDesc(&layout, ctx->grid, dtype, n, n,
+                                              mb, nb, rsrc, csrc, lda));
+  }
+#else
+  cp_assert(local && myprow == 0 && mypcol == 0);
+#endif
   cp_assert(lda >= 1 && lda >= rows && ldz >= rows && cols >= 0);
   cp_assert(!generalized || ldb >= rows);
   const size_t elem =
       dtype == CUDA_C_64F ? sizeof(cuDoubleComplex) : sizeof(double);
   cp_assert((size_t)cols <= SIZE_MAX / elem / lda);
   const size_t bytes = (size_t)lda * cols * elem;
-
-  cusolverMpMatrixDescriptor_t layout = NULL;
-  if (!local)
-    CUSOLVER_CHECK(cusolverMpCreateMatrixDesc(&layout, ctx->grid, dtype, n, n,
-                                              mb, nb, rsrc, csrc, lda));
 
   // One allocation for A, Z, optional B, W and info. Each matrix starts at
   // a cudaMalloc-aligned address, even on a rank with no local columns.
@@ -514,13 +573,23 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
   const int nmats = 1 + !local + generalized;
   cp_assert(pitch <= (SIZE_MAX - wbytes - sizeof(int)) / nmats);
   unsigned char *storage = NULL;
-  CUDA_CHECK(
-      cudaMalloc((void **)&storage, nmats * pitch + wbytes + sizeof(int)));
+  const size_t storage_bytes = nmats * pitch + wbytes + sizeof(int);
+  void *dwork = NULL, *hwork = NULL;
+#if defined(__CUSOLVERMP)
+  if (*retry) {
+    cp_assert(!local && !generalized && !is_complex);
+    if (!reserve_workspace(fortran_comm, (void **)&storage, storage_bytes, NULL,
+                           0))
+      goto cleanup;
+  } else
+#endif
+    CUDA_CHECK(cudaMalloc((void **)&storage, storage_bytes));
   void *a_dev = storage, *z_dev = local ? storage : storage + pitch;
   void *b_dev = generalized ? storage + (nmats - 1) * pitch : NULL;
   double *w_dev = (double *)(storage + nmats * pitch);
   int *info_dev = (int *)(w_dev + n);
 
+#if defined(__CUSOLVERMP)
   if (bytes && rows > 0 && is_complex && generalized && !local) {
     const int top_rows = cusolverMpNUMROC(n / 2, mb, myprow, rsrc, nprow);
     const int left_cols = cusolverMpNUMROC(n / 2, nb, mypcol, csrc, npcol);
@@ -528,7 +597,9 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
                      ctx->stream);
     copy_hegvd_input(b_dev, lda, b, ldb, rows, cols, top_rows, left_cols,
                      ctx->stream);
-  } else if (bytes && rows > 0) {
+  } else
+#endif
+      if (bytes && rows > 0) {
     CUDA_CHECK(
         cudaMemcpyAsync(a_dev, a, bytes, cudaMemcpyHostToDevice, ctx->stream));
     if (generalized) {
@@ -540,11 +611,11 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
 
   // Older cuSOLVERMp versions need valid matrix pointers for the standard
   // query.
-  void *dwork = NULL, *hwork = NULL;
   int found = nev;
   if (local) {
     solve_local(ctx->dense, n, lda, nev, a_dev, b_dev, w_dev, info_dev, dtype,
                 elem, &dwork, &found);
+#if defined(__CUSOLVERMP)
   } else {
     size_t dsize, hsize;
     if (generalized) {
@@ -557,8 +628,16 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
           ctx->handle, "V", CUBLAS_FILL_MODE_UPPER, n, a_dev, 1, 1, layout,
           w_dev, z_dev, 1, 1, layout, dtype, &dsize, &hsize));
     }
-    CUDA_CHECK(cudaMalloc(&dwork, dsize ? dsize : 1));
-    CUDA_CHECK(cudaMallocHost(&hwork, hsize ? hsize : 1));
+    if (*retry) {
+      if (!reserve_workspace(fortran_comm, &dwork, dsize ? dsize : 1, &hwork,
+                             hsize ? hsize : 1)) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+        goto cleanup;
+      }
+    } else {
+      CUDA_CHECK(cudaMalloc(&dwork, dsize ? dsize : 1));
+      CUDA_CHECK(cudaMallocHost(&hwork, hsize ? hsize : 1));
+    }
 
     if (generalized) {
       CUSOLVER_CHECK(cusolverMpSygvd(
@@ -577,13 +656,12 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
     CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
     CAL_CHECK(cal_stream_sync(ctx->cal_comm, ctx->stream));
 #endif
+#endif
   }
   int info = -1;
   CUDA_CHECK(cudaMemcpyAsync(&info, info_dev, sizeof(info),
                              cudaMemcpyDeviceToHost, ctx->stream));
   // The generalized interface returns only the requested local columns.
-  const int zcols =
-      generalized ? cusolverMpNUMROC(nev, nb, mypcol, csrc, npcol) : cols;
   if (rows > 0 && zcols > 0) {
     CUDA_CHECK(cudaMemcpy2DAsync(z, ldz * elem, z_dev, lda * elem, rows * elem,
                                  zcols, cudaMemcpyDeviceToHost, ctx->stream));
@@ -601,12 +679,20 @@ void cp_fm_cusolver_solve(void **context, int fortran_comm, const int desc[9],
     abort();
   }
 
+  *retry = 0;
+#if defined(__CUSOLVERMP)
+cleanup:
+#endif
   if (hwork)
     CUDA_CHECK(cudaFreeHost(hwork));
-  CUDA_CHECK(cudaFree(dwork));
-  CUDA_CHECK(cudaFree(storage));
+  if (dwork)
+    CUDA_CHECK(cudaFree(dwork));
+  if (storage)
+    CUDA_CHECK(cudaFree(storage));
+#if defined(__CUSOLVERMP)
   if (layout)
     CUSOLVER_CHECK(cusolverMpDestroyMatrixDesc(layout));
+#endif
 }
 
 #endif

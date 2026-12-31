@@ -111,12 +111,13 @@ MODULE message_passing
    INTEGER, PARAMETER, PUBLIC :: file_amode_excl = MPI_MODE_EXCL
    INTEGER, PARAMETER, PUBLIC :: file_amode_append = MPI_MODE_APPEND
 #else
+#include "mpiwrap/cp_mpi_serial.h"
    LOGICAL, PARAMETER :: cp2k_is_parallel = .FALSE.
    INTEGER, PARAMETER, PUBLIC :: mp_any_tag = -1
    INTEGER, PARAMETER, PUBLIC :: mp_any_source = -2
-   MPI_COMM_TYPE, PARAMETER :: mp_comm_null_handle = -3
-   MPI_COMM_TYPE, PARAMETER :: mp_comm_self_handle = -11
-   MPI_COMM_TYPE, PARAMETER :: mp_comm_world_handle = -12
+   MPI_COMM_TYPE, PARAMETER :: mp_comm_null_handle = CP_MPI_SERIAL_COMM_NULL
+   MPI_COMM_TYPE, PARAMETER :: mp_comm_self_handle = CP_MPI_SERIAL_COMM_SELF
+   MPI_COMM_TYPE, PARAMETER :: mp_comm_world_handle = CP_MPI_SERIAL_COMM_WORLD
    MPI_REQUEST_TYPE, PARAMETER :: mp_request_null_handle = -4
    MPI_WIN_TYPE, PARAMETER :: mp_win_null_handle = -5
    MPI_FILE_TYPE, PARAMETER :: mp_file_null_handle = -6
@@ -840,7 +841,7 @@ MODULE message_passing
 
 #if !defined(__parallel)
    ! This communicator is to be used in serial mode to emulate a valid communicator which is not a compiler constant
-   INTEGER, PARAMETER, PRIVATE :: mp_comm_default_handle = 1
+   INTEGER, PARAMETER, PRIVATE :: mp_comm_default_handle = CP_MPI_SERIAL_COMM_DEFAULT
    TYPE(mp_comm_type), PARAMETER, PRIVATE :: mp_comm_default = mp_comm_type(mp_comm_default_handle)
 #endif
 
@@ -985,7 +986,7 @@ MODULE message_passing
    ! we make some assumptions on the length of INTEGERS, REALS and LOGICALS
    INTEGER, PARAMETER :: intlen = BIT_SIZE(0)/8
    INTEGER, PARAMETER :: reallen = 8
-   INTEGER, PARAMETER :: loglen = BIT_SIZE(0)/8
+   INTEGER(KIND=int_8), PARAMETER :: loglen = BIT_SIZE(0)/8
    INTEGER, PARAMETER :: charlen = 1
 
    LOGICAL, PUBLIC, SAVE :: mp_collect_timings = .FALSE.
@@ -2627,6 +2628,11 @@ CONTAINS
 !>        node: the free memory minimized and the occupied memory maximized over all ranks of comm.
 !>        Unlike the resident memory of a process, the occupied memory of the node also covers
 !>        memory that a driver holds (e.g., pinned host memory).
+!>
+!>        The free memory assumes that the job has the node for itself (node exclusive), as jobs
+!>        are usually executed in supercomputing centers. Other jobs on the same node and a
+!>        memory limit set by the scheduler (e.g., sbatch --mem of Slurm) are not taken into
+!>        account.
 !> \param comm communicator whose ranks share the node(s)
 !> \param mem_avail_GB free memory per MPI rank in GB (0.0 if not exposed)
 !> \param mem_node_used_GB occupied memory of the node per MPI rank in GB
@@ -3436,7 +3442,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*real_8_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(real_8_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3478,7 +3484,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*int_4_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(int_4_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3520,7 +3526,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*int_8_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(int_8_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3562,7 +3568,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*real_4_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(real_4_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3604,7 +3610,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*real_8_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(real_8_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3646,7 +3652,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*int_4_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(int_4_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3688,7 +3694,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*int_8_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(int_8_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -3730,7 +3736,7 @@ CONTAINS
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_allreduce @ "//routineN)
          msg = res
          DEALLOCATE (res)
-         CALL add_perf(perf_id=3, count=1, msg_size=msglen*real_4_size)
+         CALL add_perf(perf_id=3, count=1, msg_size=msglen*INT(real_4_size, int_8))
 #else
          MARK_USED(msg)
          MARK_USED(comm)
@@ -4339,10 +4345,6 @@ CONTAINS
          INTEGER                                            :: ierr
          INTEGER(KIND=mpi_address_kind), &
             ALLOCATABLE, DIMENSION(:)               :: displacements
-#if defined(__MPI_F08)
-         ! Even OpenMPI 5.x misses mpi_get_address in the F08 interface
-         EXTERNAL                                   :: mpi_get_address
-#endif
 #endif
          MPI_DATA_TYPE, ALLOCATABLE, DIMENSION(:) :: old_types
 
@@ -4550,7 +4552,7 @@ CONTAINS
          MARK_USED(type_descriptor)
          CALL MPI_File_read_all(fh%handle, buffer, ndims*msglen, MPI_CHARACTER, MPI_STATUS_IGNORE, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_file_set_errhandler @ MPI_File_read_all")
-         CALL add_perf(perf_id=28, count=1, msg_size=ndims*msglen)
+         CALL add_perf(perf_id=28, count=1, msg_size=INT(ndims, int_8)*msglen)
 #else
          MARK_USED(msglen)
          MARK_USED(ndims)
@@ -4605,7 +4607,7 @@ CONTAINS
          CALL mpi_file_set_errhandler(fh%handle, MPI_ERRORS_RETURN, ierr)
          CALL MPI_File_write_all(fh%handle, buffer, ndims*msglen, MPI_CHARACTER, MPI_STATUS_IGNORE, ierr)
          IF (ierr /= 0) CALL mp_stop(ierr, "mpi_file_set_errhandler @ MPI_File_write_all")
-         CALL add_perf(perf_id=28, count=1, msg_size=ndims*msglen)
+         CALL add_perf(perf_id=28, count=1, msg_size=INT(ndims, int_8)*msglen)
 #else
          MARK_USED(msglen)
          MARK_USED(ndims)

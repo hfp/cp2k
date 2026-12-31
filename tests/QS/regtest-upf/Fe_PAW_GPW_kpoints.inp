@@ -1,5 +1,5 @@
 &GLOBAL
-  PROJECT Fe_PAW_GPW_kpoints
+  PROJECT Fe_PAW_${QS_METHOD-GPW}_kpoints
   RUN_TYPE ENERGY
 &END GLOBAL
 
@@ -21,7 +21,7 @@
     &END MGRID
     &QS
       EPS_DEFAULT 1.E-7
-      METHOD GPW
+      METHOD ${QS_METHOD-GPW}
       USPP_METHOD INVERSE_1C
     &END QS
     &SCF
@@ -42,7 +42,7 @@
   &END DFT
   &SUBSYS
     &CELL
-      ABC [bohr] 5.6 6.1 6.4
+      ABC [bohr] ${FE_CELL-5.6 6.1 6.4}
     &END CELL
     &COORD
       UNIT bohr

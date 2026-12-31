@@ -414,6 +414,10 @@ CONTAINS
 
       mo_array(1)%nelectron = mo_array(1)%homo
       mo_array(2)%nelectron = mo_array(2)%homo
+      ! With a fixed magnetic moment, smearing sets the spin populations independently.
+      IF (.NOT. smear%do_smear .OR. smear%fixed_mag_mom == -1.0_dp) THEN
+         mo_array(1:2)%n_el_f = REAL(mo_array(1:2)%nelectron, dp)
+      END IF
       multiplicity_new = mo_array(1)%nelectron - mo_array(2)%nelectron + 1
 
       IF (multiplicity_new /= multiplicity_old) THEN
@@ -676,6 +680,7 @@ CONTAINS
          END IF
 
          ! Find the highest (fractional) occupied MO which will be now the HOMO
+         mo_set%homo = mo_set%lfomo - 1
          DO imo = nmo, mo_set%lfomo, -1
             IF (mo_set%occupation_numbers(imo) > probe(1)%eps_hp) THEN
                mo_set%homo = imo
@@ -730,6 +735,15 @@ CONTAINS
                nelec = mo_set%n_el_f
             END IF
          END IF
+         ! FIXED_MAGNETIC_MOMENT can leave this spin without electrons
+         IF (nelec < EPSILON(nelec)) THEN
+            mo_set%occupation_numbers(:) = 0.0_dp
+            mo_set%homo = 0
+            mo_set%lfomo = 1
+            mo_set%kTS = 0.0_dp
+            CALL timestop(handle)
+            RETURN
+         END IF
          SELECT CASE (smear%method)
          CASE (smear_fermi_dirac)
             IF (.NOT. PRESENT(eval_deriv)) THEN
@@ -762,6 +776,7 @@ CONTAINS
             CPWARN_IF(is_large .AND. my_emit_warnings, "Fermi-Dirac smearing includes the first MO")
 
             ! Find the highest (fractional) occupied MO which will be now the HOMO
+            mo_set%homo = mo_set%lfomo - 1
             DO imo = nmo, mo_set%lfomo, -1
                IF (mo_set%occupation_numbers(imo) > smear%eps_fermi_dirac) THEN
                   mo_set%homo = imo
@@ -821,6 +836,7 @@ CONTAINS
             END IF
 
             ! Find the highest (fractional) occupied MO which will be now the HOMO
+            mo_set%homo = mo_set%lfomo - 1
             DO imo = nmo, mo_set%lfomo, -1
                IF (ABS(mo_set%occupation_numbers(imo)) > smear%eps_fermi_dirac) THEN
                   mo_set%homo = imo
@@ -901,10 +917,11 @@ CONTAINS
             mo_set%homo = nmo
          END SELECT
 
-         ! Check, if the smearing involves more than one MO
-         IF (mo_set%lfomo == mo_set%homo) THEN
-            mo_set%homo = nomo
-            mo_set%lfomo = nomo + 1
+         ! Check, if the smearing involves more than one MO; a single MO counts as occupied
+         ! only if it is fully occupied, a fractional magnetic moment keeps its fractional MO
+         IF (mo_set%lfomo == mo_set%homo .AND. &
+             mo_set%occupation_numbers(mo_set%homo) > mo_set%maxocc - smear%eps_fermi_dirac) THEN
+            mo_set%lfomo = mo_set%homo + 1
          ELSE
             mo_set%uniform_occupation = .FALSE.
          END IF

@@ -38,6 +38,7 @@ MODULE cp_control_utils
                                               cp_unit_to_cp2k
    USE eeq_input,                       ONLY: read_eeq_param
    USE force_fields_input,              ONLY: read_gp_section
+   USE ieee_arithmetic,                 ONLY: ieee_is_finite
    USE input_constants,                 ONLY: &
         admm1_type, admm2_type, admmp_type, admmq_type, admms_type, constant_env, custom_env, &
         do_admm_aux_exch_func_bee, do_admm_aux_exch_func_bee_libxc, do_admm_aux_exch_func_default, &
@@ -58,15 +59,16 @@ MODULE cp_control_utils
         gapw_1c_large, gapw_1c_medium, gapw_1c_orb, gapw_1c_small, gapw_1c_very_large, &
         gaussian_env, gfn1xtb, gfn_tblite, kg_tnadd_embed, kg_tnadd_embed_ri, no_admm_type, &
         numerical, ramp_env, real_time_propagation, rtp_bse_screening_alpha, rtp_method_bse, &
-        rtp_method_bse_linearized, sccs_andreussi, sccs_derivative_cd3, sccs_derivative_cd5, &
-        sccs_derivative_cd7, sccs_derivative_fft, sccs_fattebert_gygi, sccs_saa_andreussi, sic_ad, &
-        sic_eo, sic_list_all, sic_list_unpaired, sic_mauri_spz, sic_mauri_us, sic_none, slater, &
-        tblite_cli_born_kernel_auto, tblite_cli_solution_state_gsolv, tblite_cli_solvation_alpb, &
-        tblite_cli_solvation_cpcm, tblite_cli_solvation_gb, tblite_cli_solvation_gbe, &
-        tblite_cli_solvation_gbsa, tblite_guess_ceh, tblite_mixer_memory_inherit, &
-        tblite_scc_mixer_auto, tblite_scc_mixer_cp2k, tblite_scc_mixer_none, &
-        tblite_scc_mixer_tblite, tblite_solver_gvd, tblite_solver_gvr, tddfpt_dipole_length, &
-        tddfpt_kernel_stda, use_mom_ref_user, xtb_vdw_type_d3, xtb_vdw_type_d4, xtb_vdw_type_none
+        rtp_method_bse_linearized, rtp_method_sbe, sccs_andreussi, sccs_derivative_cd3, &
+        sccs_derivative_cd5, sccs_derivative_cd7, sccs_derivative_fft, sccs_fattebert_gygi, &
+        sccs_saa_andreussi, sic_ad, sic_eo, sic_list_all, sic_list_unpaired, sic_mauri_spz, &
+        sic_mauri_us, sic_none, slater, tblite_cli_born_kernel_auto, &
+        tblite_cli_solution_state_gsolv, tblite_cli_solvation_alpb, tblite_cli_solvation_cpcm, &
+        tblite_cli_solvation_gb, tblite_cli_solvation_gbe, tblite_cli_solvation_gbsa, &
+        tblite_guess_ceh, tblite_mixer_memory_inherit, tblite_scc_mixer_auto, &
+        tblite_scc_mixer_cp2k, tblite_scc_mixer_none, tblite_scc_mixer_tblite, tblite_solver_gvd, &
+        tblite_solver_gvr, tddfpt_dipole_length, tddfpt_kernel_stda, use_mom_ref_user, &
+        xtb_vdw_type_d3, xtb_vdw_type_d4, xtb_vdw_type_none
    USE input_cp2k_check,                ONLY: rtbse_kernel_defaults,&
                                               xc_functionals_expand
    USE input_cp2k_dft,                  ONLY: create_dft_section
@@ -81,9 +83,12 @@ MODULE cp_control_utils
                                               default_string_length,&
                                               dp
    USE mathconstants,                   ONLY: fourpi
+   USE mathlib,                         ONLY: det_3x3
    USE pair_potential_types,            ONLY: pair_potential_reallocate
    USE periodic_table,                  ONLY: get_ptable_info
    USE qs_cdft_utils,                   ONLY: read_cdft_control_section
+   USE skala_model_selection,           ONLY: get_gauxc_section,&
+                                              get_skala_native_section
    USE smeagol_control_types,           ONLY: read_smeagol_control
    USE string_utilities,                ONLY: uppercase
    USE util,                            ONLY: sort
@@ -122,7 +127,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: dft_section
       TYPE(cell_type), OPTIONAL, POINTER                 :: cell
 
-      CHARACTER(LEN=default_path_length)                 :: basis_set_file_name, gauxc_model_name, &
+      CHARACTER(LEN=default_path_length)                 :: basis_set_file_name, &
                                                             intensities_file_name, &
                                                             potential_file_name
       CHARACTER(LEN=default_string_length)               :: line
@@ -131,8 +136,9 @@ CONTAINS
       INTEGER                                            :: admmtype, i_rep, ios, irep, isize, &
                                                             kg_tnadd_method, method_id, n_rep, &
                                                             nrep, xc_deriv_method_id
-      LOGICAL :: at_end, do_hfx, do_ot, do_rpa_admm, do_rtp, exopt1, exopt2, exopt3, explicit, &
-         is_present, l_param, local_moment_possible, native_skala_grid, not_SE, was_present
+      LOGICAL :: at_end, do_hfx, do_ot, do_rpa_admm, do_rtp, do_smear, exopt1, exopt2, exopt3, &
+         explicit, fixed_magnetic_moment_explicit, is_present, l_param, local_moment_possible, &
+         multiplicity_explicit, not_SE, was_present
       REAL(KIND=dp)                                      :: density_cut, gradient_cut, tau_cut
       REAL(KIND=dp), DIMENSION(:), POINTER               :: pol
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -197,23 +203,15 @@ CONTAINS
          CPABORT("XC_FUNCTIONAL section missing.")
       END IF
 
-      dft_control%use_gauxc = .FALSE.
-      native_skala_grid = .FALSE.
+      dft_control%use_model_backend = .FALSE.
       IF (is_present) THEN
-         xc_gauxc_subsection => section_vals_get_subs_vals(xc_fun_section, "GAUXC")
-         IF (ASSOCIATED(xc_gauxc_subsection)) THEN
-            CALL section_vals_val_get(xc_gauxc_subsection, "_SECTION_PARAMETERS_", &
-                                      l_val=dft_control%use_gauxc)
-         END IF
-         xc_skala_native_subsection => section_vals_get_subs_vals(xc_fun_section, "SKALA_NATIVE")
-         IF (ASSOCIATED(xc_skala_native_subsection)) THEN
-            CALL section_vals_val_get(xc_skala_native_subsection, "_SECTION_PARAMETERS_", &
-                                      l_val=native_skala_grid)
-         END IF
-         IF (dft_control%use_gauxc .AND. native_skala_grid) THEN
+         xc_gauxc_subsection => get_gauxc_section(xc_section)
+         xc_skala_native_subsection => get_skala_native_section(xc_section)
+         IF (ASSOCIATED(xc_gauxc_subsection) .AND. ASSOCIATED(xc_skala_native_subsection)) THEN
             CPABORT("GAUXC and SKALA_NATIVE are mutually exclusive XC functionals.")
          END IF
-         dft_control%use_gauxc = dft_control%use_gauxc .OR. native_skala_grid
+         dft_control%use_model_backend = ASSOCIATED(xc_gauxc_subsection) .OR. &
+                                         ASSOCIATED(xc_skala_native_subsection)
       END IF
 
       scf_section => section_vals_get_subs_vals(dft_section, "SCF")
@@ -227,18 +225,6 @@ CONTAINS
 
       dft_control%lsd = (dft_control%nspins > 1)
       dft_control%use_kinetic_energy_density = xc_uses_kinetic_energy_density(xc_fun_section, dft_control%lsd)
-      IF (dft_control%use_gauxc) THEN
-         IF (native_skala_grid) THEN
-            dft_control%use_kinetic_energy_density = .TRUE.
-         ELSE
-            CALL section_vals_val_get(xc_gauxc_subsection, "MODEL", c_val=gauxc_model_name)
-            gauxc_model_name = ADJUSTL(gauxc_model_name)
-            CALL uppercase(gauxc_model_name)
-            IF (TRIM(gauxc_model_name) /= "" .AND. TRIM(gauxc_model_name) /= "NONE") THEN
-               dft_control%use_kinetic_energy_density = .TRUE.
-            END IF
-         END IF
-      END IF
       tmp_section => section_vals_get_subs_vals(dft_section, "KG_METHOD")
       CALL section_vals_get(tmp_section, explicit=explicit)
       IF (explicit) THEN
@@ -499,6 +485,23 @@ CONTAINS
          END IF
       END IF
 
+      ! With smearing, both spins share one Fermi level and the magnetic moment is free, unless
+      ! SCF%SMEAR%FIXED_MAGNETIC_MOMENT fixes it. MULTIPLICITY then only sets the start of the SCF,
+      ! which an explicit FIXED_MAGNETIC_MOMENT confirms
+      CALL section_vals_val_get(dft_section, "MULTIPLICITY", explicit=multiplicity_explicit)
+      CALL section_vals_val_get(scf_section, "SMEAR%_SECTION_PARAMETERS_", l_val=do_smear)
+      CALL section_vals_val_get(scf_section, "SMEAR%FIXED_MAGNETIC_MOMENT", &
+                                explicit=fixed_magnetic_moment_explicit)
+      IF (multiplicity_explicit .AND. dft_control%uks .AND. do_smear .AND. &
+          .NOT. fixed_magnetic_moment_explicit) THEN
+         CALL cp_warn(__LOCATION__, "MULTIPLICITY only sets the start of the SCF with SCF%SMEAR: "// &
+                      "both spins share one Fermi level and the magnetic moment is free. Set "// &
+                      "SCF%SMEAR%FIXED_MAGNETIC_MOMENT to the magnetic moment n(up) - n(down) "// &
+                      "to fix the moment, to -1 to keep the numbers of spin-up and spin-down "// &
+                      "electrons given by MULTIPLICITY, or to -100 for a free magnetic moment "// &
+                      "without this warning.")
+      END IF
+
       !Read the HAIR PROBES input section if present
       hairy_probes_section => section_vals_get_subs_vals(dft_section, "HAIRY_PROBES")
       CALL section_vals_get(hairy_probes_section, n_repetition=nrep, explicit=is_present)
@@ -521,16 +524,6 @@ CONTAINS
       dft_control%dft_plus_u = .FALSE.
       CALL section_vals_val_get(dft_section, "PLUS_U_METHOD", i_val=method_id)
       dft_control%plus_u_method_id = method_id
-
-      ! Minimum tracking linear response U and J
-      CALL section_vals_val_get(dft_section, "EPS_U_J_LOOP", r_val=dft_control%eps_u_j_loop)
-      CALL section_vals_val_get(dft_section, "MAX_MTLR_LOOP", i_val=dft_control%max_mtlr_iter)
-      CALL section_vals_val_get(dft_section, "MTLR_REFERENCE_SCF", &
-                                explicit=dft_control%mtlr_reference_scf_explicit)
-      IF (dft_control%mtlr_reference_scf_explicit) THEN
-         CALL section_vals_val_get(dft_section, "MTLR_REFERENCE_SCF", &
-                                   l_val=dft_control%mtlr_reference_scf)
-      END IF
 
       ! Smearing in use
       dft_control%smear = .FALSE.
@@ -606,7 +599,7 @@ CONTAINS
       CALL section_vals_get(tmp_section, n_repetition=nrep, explicit=is_present)
       IF (is_present) THEN
          ALLOCATE (dft_control%efield_fields(nrep))
-         CALL read_efield_sections(dft_control, tmp_section, cell)
+         CALL read_efield_sections(dft_control, tmp_section, do_rtp, cell)
          IF (do_rtp) THEN
             IF (.NOT. dft_control%rtp_control%velocity_gauge) THEN
                dft_control%apply_efield_field = .TRUE.
@@ -932,6 +925,14 @@ CONTAINS
       tmp_section => section_vals_get_subs_vals(dft_section, "SMEAGOL")
       CALL read_smeagol_control(dft_control%smeagol_control, tmp_section)
 
+      ! spin-orbit coupling of the GTH pseudopotentials or of X2C in the total energy
+      CALL section_vals_val_get(dft_section, "SOC%_SECTION_PARAMETERS_", l_val=is_present)
+      IF (is_present) THEN
+         CALL section_vals_val_get(dft_section, "SOC%METHOD", i_val=dft_control%soc_method)
+         CALL section_vals_val_get(dft_section, "SOC%SELF_CONSISTENT", &
+                                   l_val=dft_control%soc_self_consistent)
+      END IF
+
    END SUBROUTINE read_dft_control
 
 ! **************************************************************************************************
@@ -1246,6 +1247,26 @@ CONTAINS
       CALL section_vals_val_get(qs_section, "EXTRAPOLATION_ORDER", i_val=qs_control%wf_extrapolation_order)
 
       CALL section_vals_val_get(qs_section, "USPP_METHOD", i_val=qs_control%uspp_method)
+      CALL section_vals_val_get(qs_section, "UPF_INVERSE_COMPACT", l_val=qs_control%upf_inverse_compact)
+      CALL section_vals_val_get(qs_section, "UPF_INVERSE_HIGH_ORDER", l_val=qs_control%upf_inverse_high_order)
+      CALL section_vals_val_get(qs_section, "UPF_ANGULAR_REFERENCE_CELL", explicit=explicit)
+      IF (explicit) THEN
+         CALL section_vals_val_get(qs_section, "UPF_ANGULAR_REFERENCE_CELL", r_vals=scal)
+         ASSOCIATE (reference => qs_control%upf_angular_reference_cell)
+            reference = RESHAPE(scal, [3, 3])
+            IF (.NOT. ALL(ieee_is_finite(reference))) CPABORT("Invalid UPF angular reference lattice")
+            IF (PRESENT(cell)) THEN
+               IF (ASSOCIATED(cell)) THEN
+                  DO j = 1, 3
+                     CALL cell_transform_input_cartesian(cell, reference(:, j))
+                  END DO
+               END IF
+            END IF
+            IF (det_3x3(reference) <= 0.0_dp) THEN
+               CPABORT("The UPF angular reference lattice must have positive volume")
+            END IF
+         END ASSOCIATE
+      END IF
 
       !Method
       CALL section_vals_val_get(qs_section, "METHOD", i_val=qs_control%method_id)
@@ -2501,10 +2522,10 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'write_dft_control'
 
       CHARACTER(LEN=20)                                  :: tmpStr
-      INTEGER                                            :: handle, i, i_rep, max_mtlr_iter, n_rep, &
-                                                            output_unit
+      INTEGER                                            :: handle, i, i_rep, n_rep, output_unit
       REAL(KIND=dp)                                      :: density_cut, density_smooth_cut_range, &
-                                                            eps_u_j_loop, gradient_cut, tau_cut
+                                                            gradient_cut, tau_cut
+      REAL(KIND=dp), DIMENSION(3)                        :: efield_vnm
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(enumeration_type), POINTER                    :: enum
       TYPE(keyword_type), POINTER                        :: keyword
@@ -2612,14 +2633,6 @@ CONTAINS
                "DFT+U| Method", ADJUSTR(TRIM(enum_i2c(enum, dft_control%plus_u_method_id)))
             WRITE (UNIT=output_unit, FMT="(T2,A)") &
                "DFT+U| Check atomic kind information for details"
-            IF (dft_control%mtlr_u_j) THEN
-               CALL section_vals_val_get(dft_section, "EPS_U_J_LOOP", r_val=eps_u_j_loop)
-               WRITE (UNIT=output_unit, FMT="(T2,A,T67,ES14.7E3)") &
-                  "MTLR U J| EPS_U_J_LOOP", eps_u_j_loop
-               CALL section_vals_val_get(dft_section, "MAX_MTLR_LOOP", i_val=max_mtlr_iter)
-               WRITE (UNIT=output_unit, FMT="(T2,A,T67,I10)") &
-                  "MTLR U J| MAX_MTLR_LOOP", max_mtlr_iter
-            END IF
             CALL section_release(section)
          END IF
 
@@ -2674,6 +2687,16 @@ CONTAINS
             IF (NORM2(dft_control%period_efield%polarisation) < EPSILON(0.0_dp)) THEN
                CPABORT("Invalid (too small) polarisation vector specified for PERIODIC_EFIELD")
             END IF
+         END IF
+
+         IF (dft_control%apply_efield) THEN
+            WRITE (UNIT=output_unit, FMT="(A)") ""
+            efield_vnm(:) = cp_unit_from_cp2k(dft_control%efield_fields(1)%efield%strength, "Vnm-1")* &
+                            dft_control%efield_fields(1)%efield%polarisation(1:3)
+            WRITE (UNIT=output_unit, FMT="(T2,A,T66,1X,ES14.6)") &
+               "EFIELD| Constant electric field [V/nm]:    x", efield_vnm(1), &
+               "EFIELD|                                    y", efield_vnm(2), &
+               "EFIELD|                                    z", efield_vnm(3)
          END IF
 
          IF (dft_control%do_sccs) THEN
@@ -3382,11 +3405,13 @@ CONTAINS
 !> \brief ...
 !> \param dft_control ...
 !> \param efield_section ...
+!> \param do_rtp real-time propagation (time-dependent field); otherwise the field is constant
 !> \param cell ...
 ! **************************************************************************************************
-   SUBROUTINE read_efield_sections(dft_control, efield_section, cell)
+   SUBROUTINE read_efield_sections(dft_control, efield_section, do_rtp, cell)
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(section_vals_type), POINTER                   :: efield_section
+      LOGICAL, INTENT(IN)                                :: do_rtp
       TYPE(cell_type), OPTIONAL, POINTER                 :: cell
 
       CHARACTER(LEN=default_path_length)                 :: file_name
@@ -3410,12 +3435,17 @@ CONTAINS
             CPABORT("Both INTENSITY and AMPLITUDE provided in EFIELD section.")
          END IF
 
-         IF (intensity_explicit) THEN
-            efield%amplitude = SQRT(efield%strength/(3.50944_dp*10.0_dp**16))
-         END IF
-
-         IF (amplitude_explicit) THEN
-            efield%strength = (3.50944_dp*10.0_dp**16)*(efield%amplitude)**2
+         IF (do_rtp) THEN
+            ! Light wave: INTENSITY in W/cm^2, AMPLITUDE is the peak field in a.u.
+            IF (intensity_explicit) THEN
+               efield%amplitude = SQRT(efield%strength/(3.50944_dp*10.0_dp**16))
+            END IF
+            IF (amplitude_explicit) THEN
+               efield%strength = (3.50944_dp*10.0_dp**16)*(efield%amplitude)**2
+            END IF
+         ELSE IF (amplitude_explicit) THEN
+            ! Constant field: INTENSITY or AMPLITUDE is the field strength in a.u.
+            efield%strength = efield%amplitude
          END IF
 
          CALL section_vals_val_get(efield_section, "POLARISATION", i_rep_section=i, &
@@ -3424,6 +3454,16 @@ CONTAINS
          efield%polarisation = tmp_vals
          IF (PRESENT(cell)) THEN
             IF (ASSOCIATED(cell)) CALL cell_transform_input_cartesian(cell, efield%polarisation(1:3))
+         END IF
+         IF (.NOT. do_rtp) THEN
+            ! Constant field: POLARISATION is only the direction of the field
+            IF (NORM2(efield%polarisation) < EPSILON(0.0_dp)) THEN
+               CPABORT("Invalid (too small) polarisation vector specified for EFIELD")
+            END IF
+            IF (ABS(NORM2(tmp_vals) - 1.0_dp) > 1.0E-6_dp) THEN
+               CPWARN("EFIELD: POLARISATION does not have length 1 and is normalised to length 1")
+            END IF
+            efield%polarisation(:) = efield%polarisation(:)/NORM2(efield%polarisation)
          END IF
          CALL section_vals_val_get(efield_section, "PHASE", i_rep_section=i, &
                                    r_val=efield%phase_offset)
@@ -3500,7 +3540,7 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: rtp_section
 
       INTEGER                                            :: default_energies, default_screening, i, &
-                                                            j, n_elems
+                                                            j, method_type, n_elems
       INTEGER, DIMENSION(:), POINTER                     :: tmp
       LOGICAL                                            :: is_present, linearize_bse_propagation, &
                                                             local_moment_possible
@@ -3515,8 +3555,26 @@ CONTAINS
                                 i_val=dft_control%rtp_control%aspc_order)
       CALL section_vals_val_get(rtp_section, "EXP_ACCURACY", &
                                 r_val=dft_control%rtp_control%eps_exp)
+      ! Marek : In case RTBSE and SBE sections are present, abort
       CALL section_vals_val_get(rtp_section, "RTBSE%_SECTION_PARAMETERS_", &
                                 i_val=dft_control%rtp_control%rtp_method)
+      CALL section_vals_get(section_vals_get_subs_vals(rtp_section, &
+                                                       "STRONG_FIELD_PROPAGATION_IN_SOLIDS"), &
+                            explicit=is_present)
+      CALL section_vals_val_get(rtp_section, "STRONG_FIELD_PROPAGATION_IN_SOLIDS%METHOD", &
+                                i_val=method_type)
+      ! Check whether strong field propagation should be done
+      IF (is_present) THEN
+         SELECT CASE (method_type)
+         CASE (rtp_method_sbe)
+            IF (dft_control%rtp_control%rtp_method == rtp_method_bse) THEN
+               CPABORT("Cannot use strong field propagation in solids and BSE yet")
+            END IF
+            dft_control%rtp_control%rtp_method = rtp_method_sbe
+         CASE default
+            CPABORT("Requested method for strong field propagation in solids not implemented")
+         END SELECT
+      END IF
       CALL section_vals_val_get(rtp_section, "RTBSE%RTBSE_HAMILTONIAN", &
                                 i_val=dft_control%rtp_control%rtbse_ham)
       CALL section_vals_val_get(rtp_section, "RTBSE%LINEARIZED_BSE_PROPAGATION", &

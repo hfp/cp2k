@@ -40,9 +40,11 @@ int fft_fftw_init_lib(const fftw_plan_type fftw_planning_flag,
 
 /*******************************************************************************
  * \brief Finalize the FFT library (if not done externally).
+ * \param wisdom_file Path to the FFTW wisdom file (NULL/empty to skip export).
+ * \param comm MPI communicator spanning ranks participating in finalization.
  * \author Frederick Stein, Ole Schuett
  ******************************************************************************/
-void fft_fftw_finalize_lib(const char *wisdom_file);
+void fft_fftw_finalize_lib(const char *wisdom_file, const cp_mpi_comm_t comm);
 
 /*******************************************************************************
  * \brief Whether a distributed FFT implementation is available.
@@ -55,6 +57,11 @@ bool fft_fftw_lib_use_mpi();
  * \author Frederick Stein
  ******************************************************************************/
 bool fft_fftw_lib_has_guru_interface();
+
+/*******************************************************************************
+ * \brief Whether the FFTW library can export and import wisdom.
+ ******************************************************************************/
+bool fft_fftw_lib_has_wisdom();
 
 /*******************************************************************************
  * \brief Allocate buffer of type double.

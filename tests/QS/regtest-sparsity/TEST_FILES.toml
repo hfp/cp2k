@@ -1,8 +1,8 @@
 # changing sparsities (for various methods)
-"Ar-ref-1.inp" = [{matcher = "E_total", tol = 2e-13, ref = -41.93881704581073}]
-"Ar-ref-2.inp" = [{matcher = "E_total", tol = 1e-13, ref = -42.09263109466298}]
-"Ar-ref-3.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.11488838284233}]
-"Ar-ref-4.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.28547136846753}]
-"Ar-ref-5.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.11488838284232}]
-"Ar-ref-6.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.28547136846756}]
+"Ar-ref-1.inp" = [{matcher = "E_total", tol = 2e-13, ref = -41.93881704594619}]
+"Ar-ref-2.inp" = [{matcher = "E_total", tol = 1e-13, ref = -42.09263109467627}]
+"Ar-ref-3.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.11488838297398}]
+"Ar-ref-4.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.28547136847956}]
+"Ar-ref-5.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.11488838297399}]
+"Ar-ref-6.inp" = [{matcher = "E_total", tol = 2e-13, ref = -42.28547136847959}]
 #EOF

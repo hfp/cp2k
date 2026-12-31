@@ -21,8 +21,7 @@ MODULE qs_tddfpt2_methods
                                               cp_cfm_create,&
                                               cp_cfm_get_element,&
                                               cp_cfm_release,&
-                                              cp_cfm_type,&
-                                              cp_fm_to_cfm
+                                              cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type,&
                                               rixs_control_type,&
                                               tddfpt2_control_type
@@ -68,7 +67,6 @@ MODULE qs_tddfpt2_methods
                                               rskp_transform_prepare,&
                                               rskp_transform_release
    USE kpoint_types,                    ONLY: get_kpoint_info,&
-                                              kpoint_env_p_type,&
                                               kpoint_env_type,&
                                               kpoint_type
    USE lri_environment_methods,         ONLY: lri_print_stat
@@ -1028,10 +1026,9 @@ CONTAINS
                                                             cfm_moment, cfm_operator, cfm_work
       TYPE(cp_cfm_type), POINTER                         :: cmo_coeff_source
       TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
-      TYPE(cp_fm_type)                                   :: fm_operator_imag, fm_operator_real
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: overlap_deriv
       TYPE(dft_control_type), POINTER                    :: dft_control
-      TYPE(kpoint_env_p_type), DIMENSION(:), POINTER     :: kp_env
+      TYPE(kpoint_env_type), DIMENSION(:), POINTER       :: kp_env
       TYPE(kpoint_env_type), POINTER                     :: kp
       TYPE(kpoint_type), POINTER                         :: kpoints
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos_kp
@@ -1072,7 +1069,7 @@ CONTAINS
       nao_spin = 0
       nkp_local = MAX(0, kp_range(2) - kp_range(1) + 1)
       IF (nkp_local > 0) THEN
-         kp => kp_env(1)%kpoint_env
+         kp => kp_env(1)
          mos_kp => kp%mos
          CPASSERT(ASSOCIATED(mos_kp))
          CPASSERT(SIZE(mos_kp) == nspins)
@@ -1128,7 +1125,7 @@ CONTAINS
          my_kpgrp = (ikp >= kp_range(1) .AND. ikp <= kp_range(2))
          IF (my_kpgrp) THEN
             ikp_local = ikp - kp_range(1) + 1
-            kp => kp_env(ikp_local)%kpoint_env
+            kp => kp_env(ikp_local)
             mos_kp => kp%mos
          ELSE
             NULLIFY (kp, mos_kp)
@@ -1153,8 +1150,6 @@ CONTAINS
                CALL cp_fm_struct_create(fm_struct, nrow_global=nao, ncol_global=nao, &
                                         para_env=para_env, context=blacs_env_all)
                CALL cp_cfm_create(cfm_operator, fm_struct)
-               CALL cp_fm_create(fm_operator_real, fm_struct)
-               CALL cp_fm_create(fm_operator_imag, fm_struct)
                CALL cp_fm_struct_release(fm_struct)
             END IF
 
@@ -1191,9 +1186,7 @@ CONTAINS
             DO ideriv = 1, nderivs
                IF (.NOT. use_scf_moment_dipoles) THEN
                   ! Keep the existing transpose convention: these terms form C^T A C.
-                  CALL rskp_transform_evaluate(transform, ideriv, ikp, kpoints%xkp, &
-                                               fm_operator_real, fm_operator_imag)
-                  CALL cp_fm_to_cfm(fm_operator_real, fm_operator_imag, cfm_operator)
+                  CALL rskp_transform_evaluate(transform, ideriv, ikp, kpoints%xkp, cfm=cfm_operator)
                   CALL parallel_gemm("N", "N", nao, nmo_spin(ispin), nao, z_one, cfm_operator, &
                                      cfm_mo_coeff_global, z_zero, cfm_work)
                   CALL parallel_gemm("T", "N", nmo_spin(ispin), nmo_spin(ispin), nao, z_one, &
@@ -1239,8 +1232,6 @@ CONTAINS
                CALL cp_cfm_release(cfm_operator)
                CALL cp_cfm_release(cfm_work)
                CALL cp_cfm_release(cfm_mo_coeff_global)
-               CALL cp_fm_release(fm_operator_real)
-               CALL cp_fm_release(fm_operator_imag)
             END IF
             DEALLOCATE (eigenvalues_kp)
             spin_offset = spin_offset + homo_spin(ispin)*nvirt_spin(ispin)

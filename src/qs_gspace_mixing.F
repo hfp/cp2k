@@ -13,9 +13,14 @@ MODULE qs_gspace_mixing
                                               Kerker1981,&
                                               cite_reference
    USE cp_control_types,                ONLY: dft_control_type
+   USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
+   USE cp_dbcsr_operations,             ONLY: dbcsr_deallocate_matrix_set
    USE kinds,                           ONLY: dp
-   USE mathconstants,                   ONLY: z_one,&
-                                              z_zero
+   USE kpoint_methods,                  ONLY: bvk_supercell_from_images,&
+                                              bvk_supercell_to_images
+   USE kpoint_types,                    ONLY: get_kpoint_info,&
+                                              kpoint_type
+   USE mathconstants,                   ONLY: z_zero
    USE mathlib,                         ONLY: invert_matrix
    USE message_passing,                 ONLY: mp_para_env_type
    USE pw_methods,                      ONLY: pw_integrate_function,&
@@ -32,10 +37,14 @@ MODULE qs_gspace_mixing
                                               pulay_mixing_nr
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
-   USE qs_mixing_utils,                 ONLY: mixing_density
+   USE qs_ks_types,                     ONLY: qs_ks_env_type
+   USE qs_mixing_utils,                 ONLY: rho_g_and_density_matrix_to_vector,&
+                                              vector_to_rho_g_and_density_matrix
+   USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_rho_atom_types,               ONLY: rho_atom_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -51,6 +60,8 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief  Driver for the g-space mixing, calls the proper routine given the
 !>requested method
+!>        If Hartree-Fock exchange is computed from the density matrix, the density matrix is mixed
+!>        with the same coefficients. Kerker damping acts on the density on the grid only.
 !> \param qs_env ...
 !> \param mixing_method ...
 !> \param mixing_store ...
@@ -78,26 +89,37 @@ CONTAINS
       COMPLEX(KIND=dp)                                   :: tmp
       INTEGER                                            :: handle, iatom, ig, ispin, natom, ng, &
                                                             nspin
-      LOGICAL                                            :: gapw
+      LOGICAL                                            :: complete_upf_density, do_kpoints, gapw
       REAL(KIND=dp), DIMENSION(:), POINTER               :: tot_rho_r
       TYPE(cp_1d_z_p_type), ALLOCATABLE                  :: density(:)
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: density_matrix, rho_ao_kp
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_nl
       TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
+      TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(rho_atom_type), DIMENSION(:), POINTER         :: rho_atom
 
       CALL timeset(routineN, handle)
 
-      CALL get_qs_env(qs_env, dft_control=dft_control)
+      CALL get_qs_env(qs_env, dft_control=dft_control, ks_env=ks_env)
       IF (.NOT. (dft_control%qs_control%dftb .OR. dft_control%qs_control%xtb .OR. &
                  dft_control%qs_control%semi_empirical)) THEN
 
          CPASSERT(ASSOCIATED(mixing_store))
-         NULLIFY (rho_atom, rho_g, rho_r, tot_rho_r)
-         CALL qs_rho_get(rho, rho_g=rho_g, rho_r=rho_r, tot_rho_r=tot_rho_r)
+         NULLIFY (density_matrix, rho_atom, rho_g, rho_r, tot_rho_r)
+         CALL qs_rho_get(rho, rho_ao_kp=rho_ao_kp, rho_g=rho_g, rho_r=rho_r, tot_rho_r=tot_rho_r)
 
          nspin = SIZE(rho_g, 1)
-         CALL mixing_density(mixing_store, rho_g, density, auxiliary)
+         IF (mixing_store%mix_density_matrix) THEN
+            CALL get_qs_env(qs_env, do_kpoints=do_kpoints, kpoints=kpoints, sab_orb=sab_nl)
+            IF (do_kpoints) CALL get_kpoint_info(kpoints, sab_nl=sab_nl)
+            CALL bvk_supercell_from_images(rho_ao_kp, sab_nl, kpoints, density_matrix)
+         END IF
+         CALL rho_g_and_density_matrix_to_vector(mixing_store, rho_g, para_env, density, &
+                                                 density_matrix, auxiliary)
          ng = SIZE(density(1)%cc)
          CPASSERT(ng == SIZE(mixing_store%rhoin(1)%cc))
          gapw = dft_control%qs_control%gapw
@@ -161,10 +183,10 @@ CONTAINS
             CALL modified_broyden_mixing(qs_env, mixing_store, density, para_env)
             mixing_store%iter_method = "MBroy"
          ELSE IF (mixing_method == multisecant_mixing_nr) THEN
-            CPASSERT(.NOT. gapw)
-            CPASSERT(rho_g(1)%pw_grid%ngpts < HUGE(ng) - mixing_store%naux)
-            CALL multisecant_mixing(mixing_store, density, para_env, rho_g(1)%pw_grid%gsq, &
-                                    INT(rho_g(1)%pw_grid%ngpts) + mixing_store%naux)
+            IF (gapw) THEN
+               CPABORT("MULTISECANT_MIXING is not implemented for GAPW. Use BROYDEN_MIXING instead.")
+            END IF
+            CALL multisecant_mixing(qs_env, mixing_store, density, para_env, rho_g(1)%pw_grid%gsq)
             mixing_store%iter_method = "MSec."
          END IF
 
@@ -179,24 +201,23 @@ CONTAINS
             END DO
          END IF
 
-         IF (mixing_store%naux > 0) THEN
-            IF (ALLOCATED(mixing_store%aux_buffer)) THEN
-               ng = SIZE(rho_g(1)%array)
-               DO ispin = 1, nspin
-                  rho_g(ispin)%array = density(ispin)%cc(:ng)
-                  auxiliary(:, ispin) = REAL(density(ispin)%cc(ng + 1:), dp)*rho_g(ispin)%pw_grid%vol
-               END DO
-            END IF
-            CALL para_env%bcast(auxiliary, 0)
+         CALL vector_to_rho_g_and_density_matrix(mixing_store, density, para_env, rho_g, &
+                                                 density_matrix, auxiliary)
+         IF (mixing_store%mix_density_matrix) THEN
+            CALL bvk_supercell_to_images(density_matrix, sab_nl, kpoints, rho_ao_kp)
+            CALL dbcsr_deallocate_matrix_set(density_matrix)
          END IF
          ! A skipped update already has a consistent real-space density.
          IF (iter_count + 1 <= mixing_store%nskip_mixing) THEN
             CALL timestop(handle)
             RETURN
          END IF
+         complete_upf_density = .FALSE.
+         IF (gapw .AND. ASSOCIATED(ks_env)) complete_upf_density = qs_upf_inverse_scf_active(ks_env)
          DO ispin = 1, nspin
             CALL pw_transfer(rho_g(ispin), rho_r(ispin))
-            tot_rho_r(ispin) = pw_integrate_function(rho_r(ispin), isign=-1)
+            ! The complete UPF charge already includes the atomic contributions.
+            IF (.NOT. complete_upf_density) tot_rho_r(ispin) = pw_integrate_function(rho_r(ispin), isign=-1)
          END DO
       END IF
 
@@ -318,10 +339,11 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief G-space mixing performed via the Kerker damping on the density on the grid
-!>        thus affecting only the caluclation of the potential, but not the denisity matrix
+!>        If Hartree-Fock exchange is computed from the density matrix, the density matrix is mixed
+!>        with the same factor, but without the Kerker damping
 !> \param qs_env ...
 !> \param mixing_store ...
-!> \param density Local mixing vectors, including any auxiliary coordinates.
+!> \param density Local vectors with rho(G) and, if they are mixed, P and the auxiliary coordinates.
 !> \par History
 !>      02.2009
 !> \author MI
@@ -412,10 +434,10 @@ CONTAINS
 !> \brief Pulay Mixing using as metrics for the residual the Kerer damping factor
 !>        The mixing is applied directly on the density in reciprocal space,
 !>        therefore it affects the potentials
-!>        on the grid but not the density matrix
+!>        on the grid. The density matrix is only mixed if Hartree-Fock exchange is computed from it
 !> \param qs_env ...
 !> \param mixing_store ...
-!> \param density Local mixing vectors, including any auxiliary coordinates.
+!> \param density Local vectors with rho(G) and, if they are mixed, P and the auxiliary coordinates.
 !> \param para_env ...
 !> \param vol Cell volume for the Pulay metric.
 !> \par History
@@ -668,7 +690,7 @@ CONTAINS
 !>        are coupled in magnetic metals
 !> \param qs_env ...
 !> \param mixing_store ...
-!> \param density Local mixing vectors, including any auxiliary coordinates.
+!> \param density Local vectors with rho(G) and, if they are mixed, P and the auxiliary coordinates.
 !> \param para_env ...
 !> \par History
 !>      03.2009
@@ -685,16 +707,15 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'broyden_mixing'
 
-      COMPLEX(dp)                                        :: cc_mix
-      COMPLEX(dp), ALLOCATABLE, DIMENSION(:, :)          :: res_rho
+      COMPLEX(dp)                                        :: cc_mix, residual
       INTEGER                                            :: handle, i, iatom, ib, ig, ispin, j, jb, &
                                                             n1, n2, natom, nb, nbuffer, ng, nspin
       LOGICAL                                            :: gapw, only_kerker
       REAL(dp)                                           :: alpha_eff, dcpc_h_res, dcpc_s_res, &
                                                             delta_norm, f_mix, inv_err, res_norm, &
                                                             valh, vals, w0
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: c, c_spin, g
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a, a_spin, b
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: c, g
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a, b
       REAL(dp), DIMENSION(2)                             :: norms
       REAL(dp), DIMENSION(:), POINTER                    :: kerker_eff
       TYPE(dft_control_type), POINTER                    :: dft_control
@@ -715,8 +736,6 @@ CONTAINS
       w0 = mixing_store%broy_w0
       nbuffer = mixing_store%nbuffer
       gapw = dft_control%qs_control%gapw
-
-      ALLOCATE (res_rho(ng, nspin))
 
       mixing_store%ncall = mixing_store%ncall + 1
       IF (mixing_store%ncall == 1) THEN
@@ -741,13 +760,13 @@ CONTAINS
             alpha_eff = MERGE(mixing_store%alpha_mag, mixing_store%alpha, ispin == 2)
             kerker_eff => mixing_store%kerker_factor
             IF (ispin == 2) kerker_eff => mixing_store%kerker_factor_mag
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, f_mix) &
-!$OMP SHARED(ng, ispin, mixing_store, density, res_rho, alpha_eff, kerker_eff)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, f_mix, residual) &
+!$OMP SHARED(ng, ispin, mixing_store, density, alpha_eff, kerker_eff)
             DO ig = 1, ng
-               res_rho(ig, ispin) = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
-               mixing_store%last_res(ispin)%cc(ig) = res_rho(ig, ispin)
+               residual = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
+               mixing_store%last_res(ispin)%cc(ig) = residual
                f_mix = alpha_eff*kerker_eff(ig)
-               density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + f_mix*res_rho(ig, ispin)
+               density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + f_mix*residual
                mixing_store%rhoin_old(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig)
                mixing_store%rhoin(ispin)%cc(ig) = density(ispin)%cc(ig)
             END DO
@@ -778,7 +797,7 @@ CONTAINS
          END DO
       ELSE
 
-         ALLOCATE (a(nb, nb), a_spin(nb, nb), b(nb, nb), c(nb), c_spin(nb), g(nb))
+         ALLOCATE (a(nb, nb), b(nb, nb), c(nb), g(nb))
          a = 0.0_dp
          b = 0.0_dp
          c = 0.0_dp
@@ -788,15 +807,15 @@ CONTAINS
          delta_norm = 0.0_dp
          res_norm = 0.0_dp
          DO ispin = 1, nspin
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig) &
-!$OMP SHARED(ng, ib, ispin, mixing_store, density, res_rho) REDUCTION(+:delta_norm, res_norm)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, residual) &
+!$OMP SHARED(ng, ib, ispin, mixing_store, density) REDUCTION(+:delta_norm, res_norm)
             DO ig = 1, ng
-               res_rho(ig, ispin) = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
-               mixing_store%res_buffer(ib, ispin)%cc(ig) = res_rho(ig, ispin) - mixing_store%last_res(ispin)%cc(ig)
-               mixing_store%last_res(ispin)%cc(ig) = res_rho(ig, ispin)
+               residual = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
+               mixing_store%res_buffer(ib, ispin)%cc(ig) = residual - mixing_store%last_res(ispin)%cc(ig)
+               mixing_store%last_res(ispin)%cc(ig) = residual
                res_norm = res_norm + &
-                          REAL(res_rho(ig, ispin), dp)*REAL(res_rho(ig, ispin), dp) + &
-                          AIMAG(res_rho(ig, ispin))*AIMAG(res_rho(ig, ispin))
+                          REAL(residual, dp)*REAL(residual, dp) + &
+                          AIMAG(residual)*AIMAG(residual)
                delta_norm = delta_norm + &
                             REAL(mixing_store%res_buffer(ib, ispin)%cc(ig), dp)* &
                             REAL(mixing_store%res_buffer(ib, ispin)%cc(ig), dp) + &
@@ -866,20 +885,16 @@ CONTAINS
                      END IF
                   END DO
                END IF
-
-               CALL broyden_history_products(mixing_store%res_buffer(1:nb, ispin), res_rho(:, ispin), &
-                                             mixing_store%p_metric, mixing_store%ig_max, a_spin, c_spin)
-               a(:, :) = a(:, :) + a_spin(:, :)
-               c(:) = c(:) + c_spin(:)
             END DO
-            CALL para_env%sum(a)
-            CALL para_env%sum(c)
+            CALL broyden_history_products(mixing_store, ib, para_env, a, c)
             DO jb = 1, nb
                a(jb, jb) = w0 + a(jb, jb)
             END DO
             CALL invert_matrix(a, b, inv_err)
 
             CALL dgemv('T', nb, nb, 1.0_dp, B, nb, C, 1, 0.0_dp, G, 1)
+         ELSE
+            IF (ALLOCATED(mixing_store%broyden_gram)) DEALLOCATE (mixing_store%broyden_gram)
          END IF
 
          DO ispin = 1, nspin
@@ -887,7 +902,7 @@ CONTAINS
             kerker_eff => mixing_store%kerker_factor
             IF (ispin == 2) kerker_eff => mixing_store%kerker_factor_mag
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, jb, cc_mix, f_mix) &
-!$OMP SHARED(ng, nb, ispin, mixing_store, density, res_rho, res_norm, g, alpha_eff, kerker_eff)
+!$OMP SHARED(ng, nb, ispin, mixing_store, density, res_norm, g, alpha_eff, kerker_eff)
             DO ig = 1, ng
                cc_mix = z_zero
                DO jb = 1, nb
@@ -896,7 +911,7 @@ CONTAINS
                f_mix = alpha_eff*kerker_eff(ig)
 
                IF (res_norm > 1.E-14_dp) density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + &
-                                                                 f_mix*res_rho(ig, ispin) + cc_mix
+                                                                 f_mix*mixing_store%last_res(ispin)%cc(ig) + cc_mix
                mixing_store%rhoin_old(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig)
                mixing_store%rhoin(ispin)%cc(ig) = density(ispin)%cc(ig)
             END DO
@@ -937,10 +952,8 @@ CONTAINS
             END IF
          END DO
 
-         DEALLOCATE (a, a_spin, b, c, c_spin, g)
+         DEALLOCATE (a, b, c, g)
       END IF
-
-      DEALLOCATE (res_rho)
 
       CALL timestop(handle)
 
@@ -953,7 +966,7 @@ CONTAINS
 !>        history entry and one set of Broyden coefficients, as in broyden_mixing
 !> \param qs_env ...
 !> \param mixing_store ...
-!> \param density Local mixing vectors, including any auxiliary coordinates.
+!> \param density Local vectors with rho(G) and, if they are mixed, P and the auxiliary coordinates.
 !> \param para_env ...
 ! **************************************************************************************************
 
@@ -966,16 +979,15 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'modified_broyden_mixing'
 
-      COMPLEX(dp)                                        :: cc_mix
-      COMPLEX(dp), ALLOCATABLE, DIMENSION(:, :)          :: res_rho
+      COMPLEX(dp)                                        :: cc_mix, residual
       INTEGER                                            :: handle, i, iatom, ib, ig, ispin, j, jb, &
                                                             kb, n1, n2, natom, nb, nbuffer, ng, &
                                                             nspin
       LOGICAL                                            :: can_update, gapw, only_kerker
       REAL(dp) :: alpha_eff, broy_w0, broy_wmax, broy_wmin, broy_wref, dcpc_h_res, dcpc_s_res, &
          delta_norm, f_mix, inv_err, res_norm, valh, vals
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: c, c_spin, g
-      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a, a_spin, b
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: c, g
+      REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: a, b
       REAL(dp), DIMENSION(2)                             :: norms
       REAL(dp), DIMENSION(:), POINTER                    :: kerker_eff
       TYPE(dft_control_type), POINTER                    :: dft_control
@@ -1001,8 +1013,6 @@ CONTAINS
       nbuffer = mixing_store%nbuffer
       gapw = dft_control%qs_control%gapw
 
-      ALLOCATE (res_rho(ng, nspin))
-
       mixing_store%ncall = mixing_store%ncall + 1
       IF (mixing_store%ncall == 1) THEN
          only_kerker = .TRUE.
@@ -1026,13 +1036,13 @@ CONTAINS
             alpha_eff = MERGE(mixing_store%alpha_mag, mixing_store%alpha, ispin == 2)
             kerker_eff => mixing_store%kerker_factor
             IF (ispin == 2) kerker_eff => mixing_store%kerker_factor_mag
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, f_mix) &
-!$OMP SHARED(ng, ispin, mixing_store, density, res_rho, alpha_eff, kerker_eff)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, f_mix, residual) &
+!$OMP SHARED(ng, ispin, mixing_store, density, alpha_eff, kerker_eff)
             DO ig = 1, ng
-               res_rho(ig, ispin) = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
-               mixing_store%last_res(ispin)%cc(ig) = res_rho(ig, ispin)
+               residual = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
+               mixing_store%last_res(ispin)%cc(ig) = residual
                f_mix = alpha_eff*kerker_eff(ig)
-               density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + f_mix*res_rho(ig, ispin)
+               density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + f_mix*residual
                mixing_store%rhoin_old(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig)
                mixing_store%rhoin(ispin)%cc(ig) = density(ispin)%cc(ig)
             END DO
@@ -1063,7 +1073,7 @@ CONTAINS
          END DO
       ELSE
 
-         ALLOCATE (a(nb, nb), a_spin(nb, nb), b(nb, nb), c(nb), c_spin(nb), g(nb))
+         ALLOCATE (a(nb, nb), b(nb, nb), c(nb), g(nb))
          a = 0.0_dp
          b = 0.0_dp
          c = 0.0_dp
@@ -1073,15 +1083,15 @@ CONTAINS
          delta_norm = 0.0_dp
          res_norm = 0.0_dp
          DO ispin = 1, nspin
-!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig) &
-!$OMP SHARED(ng, ib, ispin, mixing_store, density, res_rho) REDUCTION(+:delta_norm, res_norm)
+!$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, residual) &
+!$OMP SHARED(ng, ib, ispin, mixing_store, density) REDUCTION(+:delta_norm, res_norm)
             DO ig = 1, ng
-               res_rho(ig, ispin) = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
-               mixing_store%res_buffer(ib, ispin)%cc(ig) = res_rho(ig, ispin) - mixing_store%last_res(ispin)%cc(ig)
-               mixing_store%last_res(ispin)%cc(ig) = res_rho(ig, ispin)
+               residual = density(ispin)%cc(ig) - mixing_store%rhoin(ispin)%cc(ig)
+               mixing_store%res_buffer(ib, ispin)%cc(ig) = residual - mixing_store%last_res(ispin)%cc(ig)
+               mixing_store%last_res(ispin)%cc(ig) = residual
                res_norm = res_norm + &
-                          REAL(res_rho(ig, ispin), dp)*REAL(res_rho(ig, ispin), dp) + &
-                          AIMAG(res_rho(ig, ispin))*AIMAG(res_rho(ig, ispin))
+                          REAL(residual, dp)*REAL(residual, dp) + &
+                          AIMAG(residual)*AIMAG(residual)
                delta_norm = delta_norm + &
                             REAL(mixing_store%res_buffer(ib, ispin)%cc(ig), dp)* &
                             REAL(mixing_store%res_buffer(ib, ispin)%cc(ig), dp) + &
@@ -1160,14 +1170,8 @@ CONTAINS
                      END IF
                   END DO
                END IF
-
-               CALL broyden_history_products(mixing_store%res_buffer(1:nb, ispin), res_rho(:, ispin), &
-                                             mixing_store%p_metric, mixing_store%ig_max, a_spin, c_spin)
-               a(:, :) = a(:, :) + a_spin(:, :)
-               c(:) = c(:) + c_spin(:)
             END DO
-            CALL para_env%sum(a)
-            CALL para_env%sum(c)
+            CALL broyden_history_products(mixing_store, ib, para_env, a, c)
             DO jb = 1, nb
                c(jb) = mixing_store%weight(jb, 1)*c(jb)
                DO kb = 1, nb
@@ -1179,6 +1183,7 @@ CONTAINS
 
             CALL dgemv('T', nb, nb, 1.0_dp, B, nb, C, 1, 0.0_dp, G, 1)
          ELSE
+            IF (ALLOCATED(mixing_store%broyden_gram)) DEALLOCATE (mixing_store%broyden_gram)
             DO ispin = 1, nspin
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig) SHARED(ng, ib, ispin, mixing_store)
                DO ig = 1, ng
@@ -1194,7 +1199,7 @@ CONTAINS
             kerker_eff => mixing_store%kerker_factor
             IF (ispin == 2) kerker_eff => mixing_store%kerker_factor_mag
 !$OMP PARALLEL DO DEFAULT(NONE) SCHEDULE(STATIC) PRIVATE(ig, jb, cc_mix, f_mix) &
-!$OMP SHARED(ng, nb, ispin, mixing_store, density, res_rho, res_norm, g, alpha_eff, kerker_eff)
+!$OMP SHARED(ng, nb, ispin, mixing_store, density, res_norm, g, alpha_eff, kerker_eff)
             DO ig = 1, ng
                cc_mix = z_zero
                DO jb = 1, nb
@@ -1203,7 +1208,7 @@ CONTAINS
                f_mix = alpha_eff*kerker_eff(ig)
 
                IF (res_norm > 1.E-14_dp) density(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig) + &
-                                                                 f_mix*res_rho(ig, ispin) + cc_mix
+                                                                 f_mix*mixing_store%last_res(ispin)%cc(ig) + cc_mix
                mixing_store%rhoin_old(ispin)%cc(ig) = mixing_store%rhoin(ispin)%cc(ig)
                mixing_store%rhoin(ispin)%cc(ig) = density(ispin)%cc(ig)
             END DO
@@ -1246,441 +1251,264 @@ CONTAINS
             END IF
          END DO
 
-         DEALLOCATE (a, a_spin, b, c, c_spin, g)
+         DEALLOCATE (a, b, c, g)
       END IF
-
-      DEALLOCATE (res_rho)
 
       CALL timestop(handle)
 
    END SUBROUTINE modified_broyden_mixing
 
 ! **************************************************************************************************
-!> \brief Local metric products for Broyden history vectors and the current residual.
-!> \param history Normalized residual differences.
-!> \param residual Current residual.
-!> \param metric Mixing metric.
-!> \param ng Number of local entries included in the metric.
-!> \param a Symmetric history overlap matrix.
+!> \brief Update the metric products for the replaced Broyden history entry.
+!> \param mixing_store Mixing history and unweighted overlap matrix.
+!> \param ib Ring buffer entry replaced in this iteration.
+!> \param para_env Parallel environment.
+!> \param a Symmetric history overlap matrix, before weights and regularization.
 !> \param c History projections of the current residual.
 ! **************************************************************************************************
-   SUBROUTINE broyden_history_products(history, residual, metric, ng, a, c)
-      TYPE(cp_1d_z_p_type), INTENT(IN)                   :: history(:)
-      COMPLEX(dp), INTENT(IN)                            :: residual(:)
-      REAL(dp), INTENT(IN)                               :: metric(:)
-      INTEGER, INTENT(IN)                                :: ng
+   SUBROUTINE broyden_history_products(mixing_store, ib, para_env, a, c)
+      TYPE(mixing_storage_type), INTENT(INOUT)           :: mixing_store
+      INTEGER, INTENT(IN)                                :: ib
+      TYPE(mp_para_env_type), POINTER                    :: para_env
       REAL(dp), INTENT(OUT)                              :: a(:, :), c(:)
 
-      INTEGER                                            :: ig, jb, kb, nb
-      REAL(dp)                                           :: prod
+      COMPLEX(dp)                                        :: history_j, history_k, residual
+      INTEGER                                            :: first, ig, ispin, jb, kb, last, nb, ng
+      REAL(dp)                                           :: overlap, projection, products(SIZE(c), 2)
 
-      nb = SIZE(history)
-      a(:, :) = 0.0_dp
-      c(:) = 0.0_dp
-      ! Partition the long vectors; each thread accumulates private small arrays.
-!$OMP PARALLEL DEFAULT(NONE) SHARED(history, residual, metric, ng, nb) &
-!$OMP PRIVATE(ig, jb, kb, prod) REDUCTION(+:A, c)
-      DO jb = 1, nb
-         DO kb = jb, nb
-            prod = 0.0_dp
+      nb = SIZE(c)
+      ng = mixing_store%ig_max
+      first = ib
+      last = ib
+      IF (.NOT. ALLOCATED(mixing_store%broyden_gram)) THEN
+         ALLOCATE (mixing_store%broyden_gram(mixing_store%nbuffer, mixing_store%nbuffer))
+         ! Reconstruct any retained history after a metric change or a skipped step.
+         first = 1
+         last = nb
+      END IF
+
+      DO kb = first, last
+         products = 0.0_dp
+         DO ispin = 1, SIZE(mixing_store%last_res)
+!$OMP PARALLEL DEFAULT(NONE) SHARED(mixing_store, ispin, ng, nb, kb) &
+!$OMP PRIVATE(ig, jb, history_j, history_k, residual, overlap, projection) REDUCTION(+:products)
+            DO jb = 1, nb
+               overlap = 0.0_dp
+               projection = 0.0_dp
 !$OMP DO SCHEDULE(STATIC)
-            DO ig = 1, ng
-               prod = prod + metric(ig)*( &
-                      REAL(history(jb)%cc(ig), dp)*REAL(history(kb)%cc(ig), dp) + &
-                      AIMAG(history(jb)%cc(ig))*AIMAG(history(kb)%cc(ig)))
+               DO ig = 1, ng
+                  history_j = mixing_store%res_buffer(jb, ispin)%cc(ig)
+                  history_k = mixing_store%res_buffer(kb, ispin)%cc(ig)
+                  residual = mixing_store%last_res(ispin)%cc(ig)
+                  overlap = overlap + mixing_store%p_metric(ig)*( &
+                            REAL(history_j, dp)*REAL(history_k, dp) + AIMAG(history_j)*AIMAG(history_k))
+                  projection = projection + mixing_store%p_metric(ig)*( &
+                               REAL(history_j, dp)*REAL(residual, dp) + AIMAG(history_j)*AIMAG(residual))
+               END DO
+!$OMP END DO NOWAIT
+               products(jb, 1) = overlap
+               products(jb, 2) = projection
             END DO
-!$OMP END DO NOWAIT
-            a(kb, jb) = prod
-         END DO
-         prod = 0.0_dp
-!$OMP DO SCHEDULE(STATIC)
-         DO ig = 1, ng
-            prod = prod + metric(ig)*( &
-                   REAL(history(jb)%cc(ig), dp)*REAL(residual(ig), dp) + &
-                   AIMAG(history(jb)%cc(ig))*AIMAG(residual(ig)))
-         END DO
-!$OMP END DO NOWAIT
-         c(jb) = prod
-      END DO
 !$OMP END PARALLEL
-      DO jb = 1, nb
-         DO kb = jb + 1, nb
-            a(jb, kb) = a(kb, jb)
          END DO
+         CALL para_env%sum(products)
+         mixing_store%broyden_gram(:nb, kb) = products(:, 1)
+         mixing_store%broyden_gram(kb, :nb) = products(:, 1)
       END DO
+      a = mixing_store%broyden_gram(:nb, :nb)
+      c = products(:, 2)
    END SUBROUTINE broyden_history_products
 
 ! **************************************************************************************************
 !> \brief Multisecant scheme to perform charge density Mixing
-!>        as preconditioner we use the Kerker damping factor
 !>        The mixing is applied directly on the density in reciprocal space,
 !>        therefore it affects the potentials
-!>        on the grid but not the density matrix
+!>        on the grid. The density matrix is only mixed if Hartree-Fock exchange is computed from it
+!>
+!>        Multisecant form of Broyden's second method, L. D. Marks and D. R. Luke,
+!>        Phys. Rev. B 78, 075114 (2008). ρ_n(G) is the density used in step n and
+!>        g_n(G) = ρ_out(G) - ρ_n(G) its residual. The next density is
+!>
+!>           ρ_n+1(G) = ρ_n(G) + p(G) + σ K(G) u(G)
+!>
+!>           p(G) = - Σ_j [ρ_j(G) - ρ_n(G)] z_j     (step predicted by the stored steps j)
+!>           u(G) = g_n(G) - Σ_j y_j(G) z_j         (part of g_n not described by the stored steps)
+!>           y_j(G) = g_j(G) - g_n(G)
+!>
+!>        σ: step size, K(G): Kerker factor. The coefficients z_j are a fit of g_n(G) by the y_j(G),
+!>        stabilized by λ (REGULARIZATION):
+!>
+!>           Σ_j [(y_i|y_j) + λ δ_ij] z_j = (y_i|g_n)     (a|b) = Re Σ_G w(G) a*(G) b(G)
+!>
+!>        For this fit ρ_j - ρ_n and y_j are both divided by the norm of y_j. The weight w(G) is 1
+!>        for low G vectors and one common number for high G vectors, so that both contribute.
+!>        All sums over G contain the total density and the magnetization density.
+!> \param qs_env ...
 !> \param mixing_store ...
-!> \param density Local mixing vectors, including any auxiliary coordinates.
+!> \param density Local vectors with rho(G) and, if they are mixed, P and the auxiliary coordinates.
 !> \param para_env ...
 !> \param g2 Squared physical G vectors; auxiliary coordinates are not Fourier modes.
-!> \param ng_global Total distributed vector length including auxiliary coordinates.
 !> \par History
 !>      05.2009
 !> \author MI
 ! **************************************************************************************************
-   SUBROUTINE multisecant_mixing(mixing_store, density, para_env, g2, ng_global)
+   SUBROUTINE multisecant_mixing(qs_env, mixing_store, density, para_env, g2)
 
+      TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(mixing_storage_type), POINTER                 :: mixing_store
       TYPE(cp_1d_z_p_type), INTENT(IN)                   :: density(:)
       TYPE(mp_para_env_type), POINTER                    :: para_env
       REAL(KIND=dp), INTENT(IN)                          :: g2(:)
-      INTEGER, INTENT(IN)                                :: ng_global
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'multisecant_mixing'
-      COMPLEX(KIND=dp), PARAMETER                        :: cmone = (-1.0_dp, 0.0_dp), &
-                                                            cone = (1.0_dp, 0.0_dp), &
-                                                            czero = (0.0_dp, 0.0_dp)
+      REAL(KIND=dp), PARAMETER                           :: g2_low_high = 4.0_dp, &
+                                                            min_step_fraction = 0.1_dp
 
-      COMPLEX(dp)                                        :: saa, yaa
-      COMPLEX(dp), ALLOCATABLE, DIMENSION(:)             :: gn_global, pgn, res_matrix_global, &
-                                                            tmp_vec, ugn
-      COMPLEX(dp), ALLOCATABLE, DIMENSION(:, :)          :: a_matrix, res_matrix, sa, step_matrix, ya
-      COMPLEX(dp), DIMENSION(:), POINTER                 :: gn
-      INTEGER                                            :: handle, ib, ib_next, ib_prev, ig, &
-                                                            ig_global, iig, ispin, jb, kb, nb, &
-                                                            nbuffer, ng, nspin
-      LOGICAL                                            :: use_zgemm, use_zgemm_rev
-      REAL(dp) :: alpha, alpha_eff, f_mix, gn_norm, gn_norm_old, inv_err, n_low, n_up, pgn_norm, &
-         prec, r_step, reg_par, sigma_max, sigma_tilde, step_size
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: norm_res, norm_res_low, norm_res_up
+      COMPLEX(dp), ALLOCATABLE, DIMENSION(:, :)          :: pgn, ugn
+      COMPLEX(dp), ALLOCATABLE, DIMENSION(:, :, :)       :: res_matrix, step_matrix
+      INTEGER                                            :: handle, ib, ib_next, ispin, jb, kb, nb, &
+                                                            nbuffer, ng, ng_pw, nspin
+      REAL(dp)                                           :: gn_norm, inv_err, pgn_norm, step_size, &
+                                                            w_high
+      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: norm_low, norm_res, norm_up, res_gn, &
+                                                            weight, z
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: b_matrix, binv_matrix
       REAL(dp), DIMENSION(:), POINTER                    :: kerker_eff
-      REAL(dp), SAVE                                     :: sigma_old = 1.0_dp
 
       CPASSERT(ASSOCIATED(mixing_store))
 
       CALL timeset(routineN, handle)
 
-      NULLIFY (gn)
-
-      use_zgemm = .FALSE.
-      use_zgemm_rev = .TRUE.
-
-      ! prepare the parameters
-
       nspin = SIZE(density)
-      ng = SIZE(mixing_store%rhoin_buffer(1, 1)%cc)
-      alpha = mixing_store%alpha
-
-      sigma_max = mixing_store%sigma_max
-      reg_par = mixing_store%reg_par
-      r_step = mixing_store%r_step
+      ng = SIZE(density(1)%cc)
+      ng_pw = SIZE(g2)
       nbuffer = mixing_store%nbuffer
 
       ! determine the step number, and multisecant iteration
       nb = MIN(mixing_store%ncall, nbuffer - 1)
       ib = MODULO(mixing_store%ncall, nbuffer) + 1
-      IF (mixing_store%ncall > 0) THEN
-         ib_prev = MODULO(mixing_store%ncall - 1, nbuffer) + 1
-      ELSE
-         ib_prev = 0
-      END IF
       mixing_store%ncall = mixing_store%ncall + 1
       ib_next = MODULO(mixing_store%ncall, nbuffer) + 1
 
-      ! compute the residual gn and its norm gn_norm
+      ! residual of the density that entered this step
       DO ispin = 1, nspin
          ! Start from the last accepted state, including skipped/simple mixing steps.
          IF (nb == 0) mixing_store%rhoin_buffer(ib, ispin)%cc = mixing_store%rhoin(ispin)%cc
-         gn => mixing_store%res_buffer(ib, ispin)%cc
-         gn_norm = 0.0_dp
-         DO ig = 1, ng
-            gn(ig) = (density(ispin)%cc(ig) - mixing_store%rhoin_buffer(ib, ispin)%cc(ig))
-            gn_norm = gn_norm + &
-                      REAL(gn(ig), dp)*REAL(gn(ig), dp) + AIMAG(gn(ig))*AIMAG(gn(ig))
-         END DO
-         CALL para_env%sum(gn_norm)
-         gn_norm = SQRT(gn_norm)
-         mixing_store%norm_res_buffer(ib, ispin) = gn_norm
+         mixing_store%res_buffer(ib, ispin)%cc = density(ispin)%cc - &
+                                                 mixing_store%rhoin_buffer(ib, ispin)%cc
       END DO
 
       IF (nb == 0) THEN
-         !simple mixing
-         DO ispin = 1, nspin
-            IF (ispin >= 2 .AND. nspin >= 2) THEN
-               alpha_eff = mixing_store%alpha_mag
-               kerker_eff => mixing_store%kerker_factor_mag
-            ELSE
-               alpha_eff = mixing_store%alpha
-               kerker_eff => mixing_store%kerker_factor
-            END IF
-            DO ig = 1, ng
-               f_mix = alpha_eff*kerker_eff(ig)
-               density(ispin)%cc(ig) = mixing_store%rhoin_buffer(1, ispin)%cc(ig) + &
-                                       f_mix*mixing_store%res_buffer(1, ispin)%cc(ig)
-               mixing_store%rhoin_buffer(ib_next, ispin)%cc(ig) = density(ispin)%cc(ig)
+         CALL gmix_potential_only(qs_env, mixing_store, density)
+      ELSE
+         ALLOCATE (step_matrix(ng, nb, nspin), res_matrix(ng, nb, nspin))
+         ALLOCATE (pgn(ng, nspin), ugn(ng, nspin))
+         ALLOCATE (norm_res(nb), norm_low(nb), norm_up(nb), res_gn(nb), z(nb), weight(ng))
+         ALLOCATE (b_matrix(nb, nb), binv_matrix(nb, nb))
+
+         ! steps ρ_j - ρ_n and residual differences y_j with respect to the present step
+         norm_res = 0.0_dp
+         norm_low = 0.0_dp
+         norm_up = 0.0_dp
+         DO jb = 1, nb
+            kb = MERGE(jb, jb + 1, jb < ib)
+            DO ispin = 1, nspin
+               step_matrix(:, jb, ispin) = mixing_store%rhoin_buffer(kb, ispin)%cc - &
+                                           mixing_store%rhoin_buffer(ib, ispin)%cc
+               res_matrix(:, jb, ispin) = mixing_store%res_buffer(kb, ispin)%cc - &
+                                          mixing_store%res_buffer(ib, ispin)%cc
+               norm_res(jb) = norm_res(jb) + SUM(ABS(res_matrix(:, jb, ispin))**2)
+               norm_low(jb) = norm_low(jb) + &
+                              SUM(ABS(res_matrix(:ng_pw, jb, ispin))**2, MASK=g2 < g2_low_high)
+               norm_up(jb) = norm_up(jb) + &
+                             SUM(ABS(res_matrix(:ng_pw, jb, ispin))**2, MASK=g2 >= g2_low_high)
             END DO
          END DO
-         CALL timestop(handle)
-         RETURN
-      END IF
+         CALL para_env%sum(norm_res)
+         CALL para_env%sum(norm_low)
+         CALL para_env%sum(norm_up)
+         norm_res = SQRT(norm_res)
+         ! the column of a step that did not change the residual is zero and stays zero
+         WHERE (norm_res <= 0.0_dp) norm_res = 1.0_dp
 
-      ! allocate temporary arrays
-      ! step_matrix  S ngxnb
-      ALLOCATE (step_matrix(ng, nb))
-      ! res_matrix Y  ngxnb
-      ALLOCATE (res_matrix(ng, nb))
-      ! matrix A  nbxnb
-      ALLOCATE (a_matrix(nb, ng_global))
-      ! PSI nb vector of norms
-      ALLOCATE (norm_res(nb))
-      ALLOCATE (norm_res_low(nb))
-      ALLOCATE (norm_res_up(nb))
+         ! weight w(G) of the fit, g2_low_high [bohr^-2] separates the low from the high G vectors
+         weight = 1.0_dp
+         ! Auxiliary-only changes have no Fourier low/high norm to rebalance.
+         IF (ANY(norm_low > 0.0_dp) .AND. ANY(norm_up > 0.0_dp)) THEN
+            w_high = SUM(SQRT(norm_low)/norm_res)/SUM(SQRT(norm_up)/norm_res)
+            WHERE (g2 >= g2_low_high) weight(:ng_pw) = w_high
+         END IF
 
-      ! matrix B   nbxnb
-      ALLOCATE (b_matrix(nb, nb))
-      ! matrix B_inv   nbxnb
-      ALLOCATE (binv_matrix(nb, nb))
+         DO jb = 1, nb
+            step_matrix(:, jb, :) = step_matrix(:, jb, :)/norm_res(jb)
+            res_matrix(:, jb, :) = res_matrix(:, jb, :)/norm_res(jb)
+         END DO
 
-      ALLOCATE (gn_global(ng_global))
-      ALLOCATE (res_matrix_global(ng_global))
-      IF (use_zgemm) THEN
-         ALLOCATE (sa(ng, ng_global))
-         ALLOCATE (ya(ng, ng_global))
+         ! coefficients z_j of the stored steps
+         b_matrix = 0.0_dp
+         res_gn = 0.0_dp
+         DO ispin = 1, nspin
+            DO jb = 1, nb
+               DO kb = 1, nb
+                  b_matrix(kb, jb) = b_matrix(kb, jb) + &
+                                     SUM(weight*REAL(CONJG(res_matrix(:, kb, ispin))* &
+                                                     res_matrix(:, jb, ispin), dp))
+               END DO
+               res_gn(jb) = res_gn(jb) + &
+                            SUM(weight*REAL(CONJG(res_matrix(:, jb, ispin))* &
+                                            mixing_store%res_buffer(ib, ispin)%cc, dp))
+            END DO
+         END DO
+         CALL para_env%sum(b_matrix)
+         CALL para_env%sum(res_gn)
+         DO jb = 1, nb
+            b_matrix(jb, jb) = b_matrix(jb, jb) + mixing_store%reg_par
+         END DO
+         CALL invert_matrix(b_matrix, binv_matrix, inv_err)
+         z(:) = MATMUL(binv_matrix, res_gn)
+
+         ! step p predicted by the stored steps and part u of the residual not described by them
+         DO ispin = 1, nspin
+            pgn(:, ispin) = 0.0_dp
+            ugn(:, ispin) = 0.0_dp
+            DO jb = 1, nb
+               pgn(:, ispin) = pgn(:, ispin) - step_matrix(:, jb, ispin)*z(jb)
+               ugn(:, ispin) = ugn(:, ispin) - res_matrix(:, jb, ispin)*z(jb)
+            END DO
+            ugn(:, ispin) = mixing_store%res_buffer(ib, ispin)%cc + ugn(:, ispin)
+         END DO
+
+         ! step size for u: σ = MAX_STEP or, with R_FACTOR > 0, σ = R_FACTOR*|p|/|g_n|, restricted to
+         ! min_step_fraction*MAX_STEP ... MAX_STEP. With σ = 0 the density would never change again
+         ! once g_n is orthogonal to all y_j (p = 0).
+         step_size = mixing_store%sigma_max
+         IF (mixing_store%r_step > 0.0_dp) THEN
+            pgn_norm = SUM(ABS(pgn)**2)
+            gn_norm = 0.0_dp
+            DO ispin = 1, nspin
+               gn_norm = gn_norm + SUM(ABS(mixing_store%res_buffer(ib, ispin)%cc)**2)
+            END DO
+            CALL para_env%sum(pgn_norm)
+            CALL para_env%sum(gn_norm)
+            IF (gn_norm > 0.0_dp) THEN
+               step_size = MAX(min_step_fraction*step_size, &
+                               MIN(step_size, mixing_store%r_step*SQRT(pgn_norm/gn_norm)))
+            END IF
+         END IF
+
+         ! the Kerker factor damps only u, p already contains the response of the density
+         DO ispin = 1, nspin
+            kerker_eff => mixing_store%kerker_factor
+            IF (ispin == 2) kerker_eff => mixing_store%kerker_factor_mag
+            density(ispin)%cc = mixing_store%rhoin_buffer(ib, ispin)%cc + pgn(:, ispin) + &
+                                step_size*kerker_eff*ugn(:, ispin)
+         END DO
       END IF
-      IF (use_zgemm_rev) THEN
-         ALLOCATE (tmp_vec(nb))
-      END IF
-      ALLOCATE (pgn(ng))
-      ALLOCATE (ugn(ng))
 
       DO ispin = 1, nspin
-         ! Select spin-channel-specific mixing parameters
-         IF (ispin >= 2 .AND. nspin >= 2) THEN
-            alpha_eff = mixing_store%alpha_mag
-            kerker_eff => mixing_store%kerker_factor_mag
-         ELSE
-            alpha_eff = mixing_store%alpha
-            kerker_eff => mixing_store%kerker_factor
-         END IF
-         ! generate the global vector with the present residual
-         gn => mixing_store%res_buffer(ib, ispin)%cc
-         gn_global = z_zero
-         DO ig = 1, ng
-            ig_global = mixing_store%ig_global_index(ig)
-            gn_global(ig_global) = gn(ig)
-         END DO
-         CALL para_env%sum(gn_global)
-
-         ! compute steps (matrix S) and residual differences (matrix Y)
-         ! with respect to the present
-         ! step and the present residual (use stored rho_in and res_buffer)
-
-         ! These quantities are pre-conditioned by means of Kerker factor multipliccation
-
-         DO jb = 1, nb + 1
-            IF (jb < ib) THEN
-               kb = jb
-            ELSE IF (jb > ib) THEN
-               kb = jb - 1
-            ELSE
-               CYCLE
-            END IF
-            norm_res(kb) = 0.0_dp
-            norm_res_low(kb) = 0.0_dp
-            norm_res_up(kb) = 0.0_dp
-            DO ig = 1, ng
-
-               prec = 1.0_dp
-
-               step_matrix(ig, kb) = prec*(mixing_store%rhoin_buffer(jb, ispin)%cc(ig) - &
-                                           mixing_store%rhoin_buffer(ib, ispin)%cc(ig))
-               res_matrix(ig, kb) = (mixing_store%res_buffer(jb, ispin)%cc(ig) - &
-                                     mixing_store%res_buffer(ib, ispin)%cc(ig))
-               norm_res(kb) = norm_res(kb) + REAL(res_matrix(ig, kb), dp)*REAL(res_matrix(ig, kb), dp) + &
-                              AIMAG(res_matrix(ig, kb))*AIMAG(res_matrix(ig, kb))
-               IF (ig <= SIZE(g2)) THEN
-                  IF (g2(ig) < 4.0_dp) THEN
-                     norm_res_low(kb) = norm_res_low(kb) + &
-                                        REAL(res_matrix(ig, kb), dp)*REAL(res_matrix(ig, kb), dp) + &
-                                        AIMAG(res_matrix(ig, kb))*AIMAG(res_matrix(ig, kb))
-                  ELSE
-                     norm_res_up(kb) = norm_res_up(kb) + &
-                                       REAL(res_matrix(ig, kb), dp)*REAL(res_matrix(ig, kb), dp) + &
-                                       AIMAG(res_matrix(ig, kb))*AIMAG(res_matrix(ig, kb))
-                  END IF
-               END IF
-               res_matrix(ig, kb) = prec*res_matrix(ig, kb)
-            END DO
-         END DO !jb
-
-         ! normalize each column of S and Y => Snorm Ynorm
-         CALL para_env%sum(norm_res)
-         CALL para_env%sum(norm_res_up)
-         CALL para_env%sum(norm_res_low)
-         norm_res(1:nb) = 1.0_dp/SQRT(norm_res(1:nb))
-         n_low = 0.0_dp
-         n_up = 0.0_dp
-         DO jb = 1, nb
-            n_low = n_low + norm_res_low(jb)/norm_res(jb)
-            n_up = n_up + norm_res_up(jb)/norm_res(jb)
-         END DO
-         ! Auxiliary-only changes have no Fourier low/high norm to rebalance.
-         IF (n_low > 0.0_dp .AND. n_up > 0.0_dp) THEN
-            DO ig = 1, SIZE(g2)
-               IF (g2(ig) > 4.0_dp) THEN
-                  step_matrix(ig, 1:nb) = step_matrix(ig, 1:nb)*SQRT(n_low/n_up)
-                  res_matrix(ig, 1:nb) = res_matrix(ig, 1:nb)*SQRT(n_low/n_up)
-               END IF
-            END DO
-         END IF
-         DO kb = 1, nb
-            step_matrix(1:ng, kb) = step_matrix(1:ng, kb)*norm_res(kb)
-            res_matrix(1:ng, kb) = res_matrix(1:ng, kb)*norm_res(kb)
-         END DO
-
-         ! compute A as [(Ynorm^t Ynorm) + (alpha I)]^(-1) Ynorm^t
-         ! compute B
-         DO jb = 1, nb
-            DO kb = 1, nb
-               b_matrix(kb, jb) = 0.0_dp
-               DO ig = 1, ng
-                  ! it is assumed that summing over all G vector gives a real, because
-                  !  y(-G,kb) = (y(G,kb))*
-                  b_matrix(kb, jb) = b_matrix(kb, jb) + REAL(res_matrix(ig, kb)*res_matrix(ig, jb), dp)
-               END DO
-            END DO
-         END DO
-
-         CALL para_env%sum(b_matrix)
-         DO jb = 1, nb
-            b_matrix(jb, jb) = b_matrix(jb, jb) + reg_par
-         END DO
-         ! invert B
-         CALL invert_matrix(b_matrix, binv_matrix, inv_err)
-
-         ! A = Binv Ynorm^t
-         a_matrix = z_zero
-         DO kb = 1, nb
-            res_matrix_global = z_zero
-            DO ig = 1, ng
-               ig_global = mixing_store%ig_global_index(ig)
-               res_matrix_global(ig_global) = res_matrix(ig, kb)
-            END DO
-            CALL para_env%sum(res_matrix_global)
-
-            DO jb = 1, nb
-               DO ig = 1, ng
-                  ig_global = mixing_store%ig_global_index(ig)
-                  a_matrix(jb, ig_global) = a_matrix(jb, ig_global) + &
-                                            binv_matrix(jb, kb)*res_matrix_global(ig_global)
-               END DO
-            END DO
-         END DO
-         CALL para_env%sum(a_matrix)
-
-         ! compute the two components of gn that will be used to update rho
-         gn => mixing_store%res_buffer(ib, ispin)%cc
-         pgn_norm = 0.0_dp
-
-         IF (use_zgemm) THEN
-
-            CALL zgemm("N", "N", ng, ng_global, nb, cmone, step_matrix(1, 1), ng, &
-                       a_matrix(1, 1), nb, czero, sa(1, 1), ng)
-            CALL zgemm("N", "N", ng, ng_global, nb, cmone, res_matrix(1, 1), ng, &
-                       a_matrix(1, 1), nb, czero, ya(1, 1), ng)
-            DO ig = 1, ng
-               ig_global = mixing_store%ig_global_index(ig)
-               ya(ig, ig_global) = ya(ig, ig_global) + z_one
-            END DO
-
-            CALL zgemv("N", ng, ng_global, cone, sa(1, 1), &
-                       ng, gn_global(1), 1, czero, pgn(1), 1)
-            CALL zgemv("N", ng, ng_global, cone, ya(1, 1), &
-                       ng, gn_global(1), 1, czero, ugn(1), 1)
-
-            DO ig = 1, ng
-               pgn_norm = pgn_norm + REAL(pgn(ig), dp)*REAL(pgn(ig), dp) + &
-                          AIMAG(pgn(ig))*AIMAG(pgn(ig))
-            END DO
-            CALL para_env%sum(pgn_norm)
-         ELSE IF (use_zgemm_rev) THEN
-
-            CALL zgemv("N", nb, ng_global, cone, a_matrix(1, 1), &
-                       nb, gn_global(1), 1, czero, tmp_vec(1), 1)
-
-            CALL zgemv("N", ng, nb, cmone, step_matrix(1, 1), ng, &
-                       tmp_vec(1), 1, czero, pgn(1), 1)
-
-            CALL zgemv("N", ng, nb, cmone, res_matrix(1, 1), ng, &
-                       tmp_vec(1), 1, czero, ugn(1), 1)
-
-            DO ig = 1, ng
-               pgn_norm = pgn_norm + REAL(pgn(ig), dp)*REAL(pgn(ig), dp) + &
-                          AIMAG(pgn(ig))*AIMAG(pgn(ig))
-               ugn(ig) = ugn(ig) + gn(ig)
-            END DO
-            CALL para_env%sum(pgn_norm)
-
-         ELSE
-            DO ig = 1, ng
-               pgn(ig) = z_zero
-               ugn(ig) = z_zero
-               ig_global = mixing_store%ig_global_index(ig)
-               DO iig = 1, ng_global
-                  saa = z_zero
-                  yaa = z_zero
-
-                  IF (ig_global == iig) yaa = z_one
-
-                  DO jb = 1, nb
-                     saa = saa - step_matrix(ig, jb)*a_matrix(jb, iig)
-                     yaa = yaa - res_matrix(ig, jb)*a_matrix(jb, iig)
-                  END DO
-                  pgn(ig) = pgn(ig) + saa*gn_global(iig)
-                  ugn(ig) = ugn(ig) + yaa*gn_global(iig)
-               END DO
-            END DO
-            DO ig = 1, ng
-               pgn_norm = pgn_norm + REAL(pgn(ig), dp)*REAL(pgn(ig), dp) + &
-                          AIMAG(pgn(ig))*AIMAG(pgn(ig))
-            END DO
-            CALL para_env%sum(pgn_norm)
-         END IF
-
-         gn_norm = mixing_store%norm_res_buffer(ib, ispin)
-         gn_norm_old = mixing_store%norm_res_buffer(ib_prev, ispin)
-         IF (ib_prev /= 0) THEN
-            sigma_tilde = sigma_old*MAX(0.5_dp, MIN(2.0_dp, gn_norm_old/gn_norm))
-         ELSE
-            sigma_tilde = 0.5_dp
-         END IF
-         sigma_tilde = 0.1_dp
-         ! Step size for the unpredicted component
-         step_size = MIN(sigma_tilde, r_step*pgn_norm/gn_norm, sigma_max)
-         sigma_old = step_size
-
-         ! update the density
-         DO ig = 1, ng
-            prec = kerker_eff(ig)
-            density(ispin)%cc(ig) = mixing_store%rhoin_buffer(ib, ispin)%cc(ig) &
-                                    - prec*step_size*ugn(ig) + prec*pgn(ig) ! - 0.1_dp * prec* gn(ig)
-            mixing_store%rhoin_buffer(ib_next, ispin)%cc(ig) = density(ispin)%cc(ig)
-         END DO
-
-      END DO ! ispin
-
-      ! Deallocate  temporary arrays
-      DEALLOCATE (step_matrix, res_matrix)
-      DEALLOCATE (norm_res)
-      DEALLOCATE (norm_res_up)
-      DEALLOCATE (norm_res_low)
-      DEALLOCATE (a_matrix, b_matrix, binv_matrix)
-      DEALLOCATE (ugn, pgn)
-      IF (use_zgemm) THEN
-         DEALLOCATE (sa, ya)
-      END IF
-      IF (use_zgemm_rev) THEN
-         DEALLOCATE (tmp_vec)
-      END IF
-      DEALLOCATE (gn_global, res_matrix_global)
+         mixing_store%rhoin_buffer(ib_next, ispin)%cc = density(ispin)%cc
+         mixing_store%rhoin(ispin)%cc = density(ispin)%cc
+      END DO
 
       CALL timestop(handle)
 

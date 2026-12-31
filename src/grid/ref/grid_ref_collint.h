@@ -332,14 +332,13 @@ ortho_cxyz_to_grid(const int lp, const double zetp, const double dh[3][3],
  * \brief Collocates coefficients C_i onto the grid for general case.
  * \author Ole Schuett
  ******************************************************************************/
-static inline void
-general_ci_to_grid(const int lp, const int jg, const int kg, const int ismin,
-                   const int ismax, const int npts_local[3],
-                   const int index_min[3], const int index_max[3],
-                   const int map_i[], const double gp[3], const int k,
-                   const int j, const double exp_ij[], const double exp_jk[],
-                   const double exp_ki[], GRID_CONST_WHEN_COLLOCATE double *ci,
-                   GRID_CONST_WHEN_INTEGRATE double *grid) {
+static inline void general_ci_to_grid(
+    const int lp, const int jg, const int kg, const int ismin, const int ismax,
+    const int npts_local[3], const int index_min[3], const int index_max[3],
+    const int map_i[], const double gp[3], const int k, const int j,
+    const int num_squarings, const double exp_ij[], const double exp_jk[],
+    const double exp_ki[], GRID_CONST_WHEN_COLLOCATE double *ci,
+    GRID_CONST_WHEN_INTEGRATE double *grid) {
 
   const int base = kg * npts_local[1] * npts_local[0] + jg * npts_local[0];
 
@@ -366,7 +365,11 @@ general_ci_to_grid(const int lp, const int jg, const int kg, const int ismin,
     //
     // exp(-r**2)  =  exp(-a(a+2b)) * exp(-b*(b+2c)) * exp(-c*(c+2a))
     //
-    const double gaussian = exp_ij[idx_ij] * exp_jk[idx_jk] * exp_ki[idx_ki];
+    // The tables hold exp(-zetp*r**2 / 2**num_squarings).
+    double gaussian = exp_ij[idx_ij] * exp_jk[idx_jk] * exp_ki[idx_ki];
+    for (int n = 0; n < num_squarings; n++) {
+      gaussian *= gaussian;
+    }
 
     const int grid_index = base + ig; // [kg, jg, ig]
     double dip = gaussian;
@@ -419,8 +422,9 @@ static inline void general_cij_to_grid(
     const int lp, const int k, const int kg, const int npts_local[3],
     const int index_min[3], const int index_max[3], const int map_i[],
     const int map_j[], const double dh[3][3], const double gp[3],
-    const double radius, const double exp_ij[], const double exp_jk[],
-    const double exp_ki[], GRID_CONST_WHEN_COLLOCATE double *cij,
+    const double radius, const int num_squarings, const double exp_ij[],
+    const double exp_jk[], const double exp_ki[],
+    GRID_CONST_WHEN_COLLOCATE double *cij,
     GRID_CONST_WHEN_INTEGRATE double *grid) {
 
   for (int j = index_min[1]; j <= index_max[1]; j++) {
@@ -457,7 +461,7 @@ static inline void general_cij_to_grid(
       b += 2.0 * v * dh[0][i];
       c += v * v;
     }
-    const double d = b * b - 4.0 * a * (c - grid_sphere_r2max(radius));
+    const double d = b * b - 4.0 * a * (c - radius * radius);
     if (0.0 < d) {
       const double sqrt_d = sqrt(d);
       const double inv_2a = 1.0 / (2.0 * a);
@@ -471,13 +475,13 @@ static inline void general_cij_to_grid(
       // collocate
       general_cij_to_ci(lp, dj, cij, ci);
       general_ci_to_grid(lp, jg, kg, ismin, ismax, npts_local, index_min,
-                         index_max, map_i, gp, k, j, exp_ij, exp_jk, exp_ki, ci,
-                         grid);
+                         index_max, map_i, gp, k, j, num_squarings, exp_ij,
+                         exp_jk, exp_ki, ci, grid);
 #else
       // integrate
       general_ci_to_grid(lp, jg, kg, ismin, ismax, npts_local, index_min,
-                         index_max, map_i, gp, k, j, exp_ij, exp_jk, exp_ki, ci,
-                         grid);
+                         index_max, map_i, gp, k, j, num_squarings, exp_ij,
+                         exp_jk, exp_ki, ci, grid);
       general_cij_to_ci(lp, dj, cij, ci);
 #endif
     }
@@ -655,13 +659,16 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
   general_precompute_mapping(index_min[2], index_max[2], shift_local[2],
                              npts_global[2], bounds_k, map_k);
 
-  // Precompute exponentials
+  // Precompute exponentials for exp(-zetp*r**2 / 2**num_squarings).
+  const int num_squarings =
+      exp_table_num_squarings(index_min, index_max, zetp, dh, gp);
+  const double zetp_tab = zetp / (1 << num_squarings);
   double exp_ij[range_i * range_j];
-  general_fill_exp_table(0, 1, index_min, index_max, zetp, dh, gp, exp_ij);
+  general_fill_exp_table(0, 1, index_min, index_max, zetp_tab, dh, gp, exp_ij);
   double exp_jk[range_j * range_k];
-  general_fill_exp_table(1, 2, index_min, index_max, zetp, dh, gp, exp_jk);
+  general_fill_exp_table(1, 2, index_min, index_max, zetp_tab, dh, gp, exp_jk);
   double exp_ki[range_k * range_i];
-  general_fill_exp_table(2, 0, index_min, index_max, zetp, dh, gp, exp_ki);
+  general_fill_exp_table(2, 0, index_min, index_max, zetp_tab, dh, gp, exp_ki);
 
   // go over the grid, but cycle if the point is not within the radius
   const int cij_size = (lp + 1) * (lp + 1);
@@ -680,13 +687,13 @@ general_cijk_to_grid(const int border_mask, const int lp, const double zetp,
     // collocate
     general_cijk_to_cij(lp, dk, cijk, cij);
     general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
-                        map_j, dh, gp, radius, exp_ij, exp_jk, exp_ki, cij,
-                        grid);
+                        map_j, dh, gp, radius, num_squarings, exp_ij, exp_jk,
+                        exp_ki, cij, grid);
 #else
     // integrate
     general_cij_to_grid(lp, k, kg, npts_local, index_min, index_max, map_i,
-                        map_j, dh, gp, radius, exp_ij, exp_jk, exp_ki, cij,
-                        grid);
+                        map_j, dh, gp, radius, num_squarings, exp_ij, exp_jk,
+                        exp_ki, cij, grid);
     general_cijk_to_cij(lp, dk, cijk, cij);
 #endif
   }
@@ -815,12 +822,9 @@ cxyz_to_grid(const bool orthorhombic, const int border_mask, const int lp,
                        shift_local, radius, cxyz, grid);
   } else {
     k = (GRID_DO_COLLOCATE) ? GRID_COLLOCATE_GENERAL : GRID_INTEGRATE_GENERAL;
-    // Points within the cutoff radius of the center (grid_sphere_cache.h).
-    const double cutoff =
-        grid_sphere_cutoff(radius, grid_sphere_spacing(&dh[0][0]));
     general_cxyz_to_grid(border_mask, lp, zetp, dh, dh_inv, rp, npts_global,
-                         npts_local, shift_local, border_width, cutoff, cxyz,
-                         grid);
+                         npts_local, shift_local, border_width,
+                         grid_sphere_cutoff(radius, dh), cxyz, grid);
   }
   grid_library_counter_add(lp, GRID_BACKEND_REF, k, 1);
 }

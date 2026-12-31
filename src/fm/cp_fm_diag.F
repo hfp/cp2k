@@ -32,7 +32,8 @@ MODULE cp_fm_diag
                          initialize_elpa_library, &
                          set_elpa_kernel, set_elpa_options
    USE cp_cfm_elpa, ONLY: set_elpa_c_kernel
-   USE cp_fm_cusolver_api, ONLY: cp_fm_diag_cusolver, &
+   USE cp_fm_cusolver_api, ONLY: cp_fm_cusolver_uses_dense, &
+                                 cp_fm_diag_cusolver, &
                                  cp_fm_general_cusolver
 #if defined(__DLAF)
    USE cp_fm_dlaf_api, ONLY: cp_fm_diag_dlaf, cp_fm_diag_gen_dlaf
@@ -97,7 +98,7 @@ MODULE cp_fm_diag
    ! Minimum matrix order for the use of the ELPA eigensolver.
    ! The ScaLAPACK eigensolver is used as fallback for all smaller cases.
    INTEGER, SAVE, PUBLIC    :: elpa_neigvec_min = 0
-   ! Minimum matrix size for the use of the cuSOLVERMp eigensolver.
+   ! Minimum matrix size for the use of the cuSOLVER eigensolver.
    ! Smaller matrices use the ScaLAPACK fallback to avoid GPU launch overheads.
    INTEGER, SAVE, PUBLIC :: cusolver_n_min = 0
    ! Minimum matrix order for the use of the DLAF eigensolver.
@@ -180,8 +181,7 @@ CONTAINS
       IF (PRESENT(cached_overlap)) cached = cached_overlap
 
       IF (diag_type == FM_DIAG_TYPE_CUSOLVER) THEN
-         IF (direct_generalized_diagonalization .OR. (.NOT. cached .AND. nranks <= 2) .OR. &
-             (cached .AND. nranks == 1 .AND. n >= 1248)) THEN
+         IF (direct_generalized_diagonalization .OR. .NOT. cached .OR. n >= 1248) THEN
             IF (cusolver_selected(a, work, b)) THEN
                backend = FM_DIAG_TYPE_CUSOLVER
                RETURN
@@ -272,7 +272,7 @@ CONTAINS
    LOGICAL FUNCTION cusolver_selected(layout, vectors, overlap) RESULT(selected)
       TYPE(cp_fm_struct_type), INTENT(IN)                :: layout
       TYPE(cp_fm_struct_type), OPTIONAL, INTENT(IN)      :: vectors, overlap
-#if defined(__CUSOLVERMP)
+#if defined(__CUSOLVER) || defined(__CUSOLVERMP)
       INTERFACE
          FUNCTION devices_ok(comm) BIND(C, name="cp_fm_cusolver_devices_ok")
             USE ISO_C_BINDING, ONLY: C_INT
@@ -283,8 +283,12 @@ CONTAINS
 #endif
 
       selected = .FALSE.
-#if defined(__CUSOLVERMP)
+#if defined(__CUSOLVER) || defined(__CUSOLVERMP)
       IF (diag_type /= FM_DIAG_TYPE_CUSOLVER .OR. layout%nrow_global < cusolver_min_order(layout%para_env%num_pe)) RETURN
+#if !defined(__CUSOLVERMP)
+      IF (layout%para_env%num_pe /= 1) RETURN
+      IF (.NOT. cp_fm_cusolver_uses_dense(layout)) RETURN
+#endif
       IF (layout%nrow_global /= layout%ncol_global .OR. layout%nrow_block /= layout%ncol_block) RETURN
       IF (ANY(layout%first_p_pos /= 0)) RETURN
       IF (MINVAL(layout%context%num_pe) > 1) THEN
@@ -361,7 +365,7 @@ CONTAINS
          fallback_applied = .TRUE.
 #endif
       ELSE IF (diag_lib == "cuSOLVER") THEN
-#if defined(__CUSOLVERMP)
+#if defined(__CUSOLVER) || defined(__CUSOLVERMP)
          diag_type = FM_DIAG_TYPE_CUSOLVER
 #else
          diag_type = FM_DIAG_TYPE_SCALAPACK
@@ -430,26 +434,42 @@ CONTAINS
 !> \param eigenvectors ...
 !> \param eigenvalues ...
 !> \param info ...
+!> \param scalapack_fallback keep the ScaLAPACK solve unless cuSOLVERMp can reserve its workspace
 !> \par     info If present returns error code and prevents program stops.
 !>               Works currently only for cp_fm_syevd with ScaLAPACK.
 !>               Other solvers will end the program regardless of PRESENT(info).
 !> \par History
 !>      - Do not use ELPA for small matrices and use instead ScaLAPACK as fallback (10.05.2021, MK)
 ! **************************************************************************************************
-   SUBROUTINE choose_eigv_solver(matrix, eigenvectors, eigenvalues, info)
+   SUBROUTINE choose_eigv_solver(matrix, eigenvectors, eigenvalues, info, scalapack_fallback)
 
       TYPE(cp_fm_type), INTENT(IN)                       :: matrix, eigenvectors
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: eigenvalues
       INTEGER, INTENT(OUT), OPTIONAL                     :: info
+      LOGICAL, INTENT(IN), OPTIONAL                      :: scalapack_fallback
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'choose_eigv_solver'
+
+      LOGICAL                                            :: fallback
 
       ! Sample peak memory
       CALL m_memory()
 
       IF (PRESENT(info)) info = 0 ! Default for solvers that do not return an info.
 
-      IF (diag_type == FM_DIAG_TYPE_SCALAPACK) THEN
+      fallback = .FALSE.
+      IF (PRESENT(scalapack_fallback)) fallback = scalapack_fallback
+      IF (fallback) THEN
+         IF (cusolver_selected(matrix%matrix_struct, eigenvectors%matrix_struct)) THEN
+            IF (.NOT. cp_fm_cusolver_uses_dense(matrix%matrix_struct)) THEN
+               CALL cp_fm_diag_cusolver(matrix, eigenvectors, eigenvalues, fallback)
+            END IF
+         END IF
+         IF (fallback) THEN
+            CALL cp_fm_syevd(matrix, eigenvectors, eigenvalues, info)
+            RETURN
+         END IF
+      ELSE IF (diag_type == FM_DIAG_TYPE_SCALAPACK) THEN
          CALL cp_fm_syevd(matrix, eigenvectors, eigenvalues, info)
 
       ELSE IF (diag_type == FM_DIAG_TYPE_ELPA) THEN

@@ -81,13 +81,15 @@ MODULE cell_types
              cell_p_type
 
    ! Public subroutines
-   PUBLIC :: cell_clone, &
+   PUBLIC :: atom_grid_image_bounds, &
+             cell_clone, &
              cell_copy, &
              cell_transform_input_cartesian, &
              cell_transform_input_reciprocal, &
              cell_release, &
              cell_retain, &
              get_cell, &
+             image_bounds_from_matrices, &
              minimum_image_weights, &
              parse_cell_line
 
@@ -421,12 +423,14 @@ CONTAINS
 !> \param cell Simulation cell used to wrap the positions and translate the images.
 !> \param index_to_cell Candidate lattice translations, indexed (direction, image).
 !> \param weights Normalized image weights; non-nearest images receive zero.
+!> \param use_stable_pbc Select the half-cell convention of the associated Bloch phases.
 ! **************************************************************************************************
-   SUBROUTINE minimum_image_weights(ra, rb, cell, index_to_cell, weights)
+   SUBROUTINE minimum_image_weights(ra, rb, cell, index_to_cell, weights, use_stable_pbc)
       REAL(KIND=dp), DIMENSION(3), INTENT(IN)            :: ra, rb
       TYPE(cell_type), INTENT(IN), POINTER               :: cell
       INTEGER, DIMENSION(:, :), INTENT(IN)               :: index_to_cell
       REAL(KIND=dp), DIMENSION(:), INTENT(OUT)           :: weights
+      LOGICAL, INTENT(IN)                                :: use_stable_pbc
 
       INTEGER                                            :: i_image
       REAL(KIND=dp), DIMENSION(3)                        :: ra_pbc, rab, rb_pbc
@@ -436,8 +440,13 @@ CONTAINS
       CPASSERT(SIZE(index_to_cell, 2) > 0)
       CPASSERT(SIZE(weights) == SIZE(index_to_cell, 2))
 
-      ra_pbc = pbc(ra, cell)
-      rb_pbc = pbc(rb, cell)
+      IF (use_stable_pbc) THEN
+         ra_pbc = pbc_stable(ra, cell)
+         rb_pbc = pbc_stable(rb, cell)
+      ELSE
+         ra_pbc = pbc(ra, cell)
+         rb_pbc = pbc(rb, cell)
+      END IF
       DO i_image = 1, SIZE(index_to_cell, 2)
          rab = ra_pbc - (rb_pbc + MATMUL(cell%hmat, REAL(index_to_cell(:, i_image), KIND=dp)))
          distances(i_image) = NORM2(rab)
@@ -545,31 +554,144 @@ CONTAINS
       TYPE(cell_type), POINTER                           :: cell
       REAL(KIND=dp), DIMENSION(3)                        :: rab_pbc
 
-      INTEGER                                            :: icell, jcell, kcell
-      INTEGER, DIMENSION(3)                              :: periodic
-      REAL(KIND=dp)                                      :: rab2, rab2_pbc
-      REAL(KIND=dp), DIMENSION(3)                        :: r, ra_pbc, rab, rb_image, rb_pbc, s2r
+      REAL(KIND=dp), PARAMETER                           :: bound_tol = 1.0E-12_dp
 
-      CALL get_cell(cell=cell, periodic=periodic)
+      INTEGER                                            :: axis_p, axis_q, axis_r, icell, jcell, &
+                                                            n_perd, nq_max, nq_min, nr_max, nr_min
+      INTEGER, DIMENSION(3)                              :: perd_axes
+      REAL(KIND=dp)                                      :: c_q, inv_hp2, inv_hq_perp2, r_min, &
+                                                            r_par2, r_par_p, rab2, rab2_pbc, &
+                                                            shift, span_q, span_r
+      REAL(KIND=dp), DIMENSION(3)                        :: g_norm, hp, hq, hq_perp, hr, r0, ra_pbc, &
+                                                            rab, rb_pbc, s0, v, vq
 
-      ra_pbc(:) = pbc(ra(:), cell)
-      rb_pbc(:) = pbc(rb(:), cell)
+      CPASSERT(ASSOCIATED(cell))
 
-      rab2_pbc = HUGE(1.0_dp)
+      IF (ALL(cell%perd == 0)) THEN
+         ra_pbc(:) = pbc(ra(:), cell)
+         rb_pbc(:) = pbc(rb(:), cell)
+         rab_pbc(:) = rb_pbc(:) - ra_pbc(:)
+         RETURN
+      END IF
 
-      DO icell = -periodic(1), periodic(1)
-         DO jcell = -periodic(2), periodic(2)
-            DO kcell = -periodic(3), periodic(3)
-               r = REAL([icell, jcell, kcell], dp)
-               CALL scaled_to_real(s2r, r, cell)
-               rb_image(:) = rb_pbc(:) + s2r
-               rab(:) = rb_image(:) - ra_pbc(:)
-               rab2 = rab(1)*rab(1) + rab(2)*rab(2) + rab(3)*rab(3)
-               IF (rab2 < rab2_pbc) THEN
-                  rab2_pbc = rab2
-                  rab_pbc(:) = rab(:)
-               END IF
-            END DO
+      IF (cell%orthorhombic) THEN
+         ra_pbc(:) = pbc(ra(:), cell)
+         rb_pbc(:) = pbc(rb(:), cell)
+         DO icell = 1, 3
+            IF (cell%perd(icell) == 0) THEN
+               rab_pbc(icell) = rb_pbc(icell) - ra_pbc(icell)
+            ELSE
+               rab2_pbc = HUGE(1.0_dp)
+               DO jcell = -1, 1
+                  rab(1) = (rb_pbc(icell) + REAL(jcell, dp)*cell%hmat(icell, icell)) - ra_pbc(icell)
+                  rab2 = rab(1)*rab(1)
+                  IF (rab2 < rab2_pbc) THEN
+                     rab2_pbc = rab2
+                     rab_pbc(icell) = rab(1)
+                  END IF
+               END DO
+            END IF
+         END DO
+         RETURN
+      END IF
+
+      r0(:) = rb(:) - ra(:)
+      CALL real_to_scaled(s0, r0, cell)
+      DO icell = 1, 3
+         IF (cell%perd(icell) /= 0) THEN
+            shift = ANINT(s0(icell))
+            r0(:) = r0(:) - shift*cell%hmat(:, icell)
+         END IF
+      END DO
+      CALL real_to_scaled(s0, r0, cell)
+
+      n_perd = 0
+      g_norm(:) = 0.0_dp
+      DO icell = 1, 3
+         IF (cell%perd(icell) /= 0) THEN
+            n_perd = n_perd + 1
+            perd_axes(n_perd) = icell
+            g_norm(icell) = NORM2(cell%h_inv(icell, :))
+         END IF
+      END DO
+
+      SELECT CASE (n_perd)
+      CASE (1)
+         axis_p = perd_axes(1)
+      CASE (2)
+         axis_p = perd_axes(1)
+         axis_q = perd_axes(2)
+         IF (DOT_PRODUCT(cell%hmat(:, axis_q), cell%hmat(:, axis_q)) < &
+             DOT_PRODUCT(cell%hmat(:, axis_p), cell%hmat(:, axis_p))) THEN
+            axis_p = perd_axes(2)
+            axis_q = perd_axes(1)
+         END IF
+      CASE (3)
+         axis_p = 1
+         IF (g_norm(2) > g_norm(axis_p)) axis_p = 2
+         IF (g_norm(3) > g_norm(axis_p)) axis_p = 3
+         SELECT CASE (axis_p)
+         CASE (1)
+            axis_q = 2
+            axis_r = 3
+         CASE (2)
+            axis_q = 1
+            axis_r = 3
+         CASE (3)
+            axis_q = 1
+            axis_r = 2
+         END SELECT
+      END SELECT
+
+      hp(:) = cell%hmat(:, axis_p)
+      inv_hp2 = 1.0_dp/DOT_PRODUCT(hp, hp)
+      rab_pbc(:) = r0(:) - ANINT(DOT_PRODUCT(r0, hp)*inv_hp2)*hp(:)
+      rab2_pbc = DOT_PRODUCT(rab_pbc, rab_pbc)
+      IF (n_perd == 1) RETURN
+
+      IF (n_perd == 2) THEN
+         hq(:) = cell%hmat(:, axis_q)
+         hq_perp(:) = hq(:) - (DOT_PRODUCT(hq, hp)*inv_hp2)*hp(:)
+         inv_hq_perp2 = 1.0_dp/DOT_PRODUCT(hq_perp, hq_perp)
+         c_q = DOT_PRODUCT(r0, hq_perp)*inv_hq_perp2
+         r_par_p = DOT_PRODUCT(rab_pbc, hp)
+         r_par2 = r_par_p*r_par_p*inv_hp2 + c_q*c_q/inv_hq_perp2
+         span_q = SQRT(r_par2*inv_hq_perp2)*(1.0_dp + bound_tol) + bound_tol
+         nq_min = CEILING(-c_q - span_q)
+         nq_max = FLOOR(-c_q + span_q)
+         DO jcell = nq_min, nq_max
+            IF (jcell == 0) CYCLE
+            v(:) = r0(:) + REAL(jcell, dp)*hq(:)
+            rab(:) = v(:) - ANINT(DOT_PRODUCT(v, hp)*inv_hp2)*hp(:)
+            rab2 = DOT_PRODUCT(rab, rab)
+            IF (rab2 < rab2_pbc) THEN
+               rab2_pbc = rab2
+               rab_pbc(:) = rab(:)
+            END IF
+         END DO
+         RETURN
+      END IF
+
+      r_min = SQRT(rab2_pbc)
+      span_q = g_norm(axis_q)*r_min*(1.0_dp + bound_tol) + bound_tol
+      span_r = g_norm(axis_r)*r_min*(1.0_dp + bound_tol) + bound_tol
+      nq_min = CEILING(-s0(axis_q) - span_q)
+      nq_max = FLOOR(-s0(axis_q) + span_q)
+      nr_min = CEILING(-s0(axis_r) - span_r)
+      nr_max = FLOOR(-s0(axis_r) + span_r)
+      hq(:) = cell%hmat(:, axis_q)
+      hr(:) = cell%hmat(:, axis_r)
+      DO icell = nq_min, nq_max
+         vq(:) = r0(:) + REAL(icell, dp)*hq(:)
+         DO jcell = nr_min, nr_max
+            IF (icell == 0 .AND. jcell == 0) CYCLE
+            v(:) = vq(:) + REAL(jcell, dp)*hr(:)
+            rab(:) = v(:) - ANINT(DOT_PRODUCT(v, hp)*inv_hp2)*hp(:)
+            rab2 = DOT_PRODUCT(rab, rab)
+            IF (rab2 < rab2_pbc) THEN
+               rab2_pbc = rab2
+               rab_pbc(:) = rab(:)
+            END IF
          END DO
       END DO
 
@@ -741,5 +863,70 @@ CONTAINS
 
    END SUBROUTINE pbc_cp2k_plumed_getset_cell
 #endif
+
+! **************************************************************************************************
+!> \brief Conservatively bound periodic images that can intersect a Cartesian support sphere.
+!> \param cell current cell and periodicity
+!> \param fractional target-minus-source displacement in lattice coordinates
+!> \param cutoff current, density-dependent Cartesian support radius
+!> \param image_shell original enclosing image shell
+!> \param lower inclusive lower image indices
+!> \param upper inclusive upper image indices (may be smaller than lower)
+! **************************************************************************************************
+   PURE SUBROUTINE atom_grid_image_bounds(cell, fractional, cutoff, image_shell, lower, upper)
+      TYPE(cell_type), INTENT(IN), POINTER               :: cell
+      REAL(dp), INTENT(IN)                               :: fractional(3), cutoff
+      INTEGER, INTENT(IN)                                :: image_shell(3)
+      INTEGER, INTENT(OUT)                               :: lower(3), upper(3)
+
+      CALL image_bounds_from_matrices(cell%hmat, cell%h_inv, cell%perd, fractional, cutoff, &
+                                      image_shell, lower, upper)
+   END SUBROUTINE atom_grid_image_bounds
+
+! **************************************************************************************************
+!> \brief Matrix form of atom_grid_image_bounds for callers that do not hold a cell_type.
+!> \param hmat cell matrix
+!> \param h_inv inverse cell matrix
+!> \param perd periodic directions (0 or 1)
+!> \param fractional target-minus-source displacement in lattice coordinates
+!> \param cutoff Cartesian support radius
+!> \param image_shell optional enclosing image shell; omit to skip clipping
+!> \param lower inclusive lower image indices
+!> \param upper inclusive upper image indices
+!> \param condition_bound optional precomputed cell condition bound
+! **************************************************************************************************
+   PURE SUBROUTINE image_bounds_from_matrices(hmat, h_inv, perd, fractional, cutoff, image_shell, &
+                                              lower, upper, condition_bound)
+      REAL(dp), INTENT(IN)                               :: hmat(3, 3), h_inv(3, 3)
+      INTEGER, INTENT(IN)                                :: perd(3)
+      REAL(dp), INTENT(IN)                               :: fractional(3), cutoff
+      INTEGER, INTENT(IN), OPTIONAL                      :: image_shell(3)
+      INTEGER, INTENT(OUT)                               :: lower(3), upper(3)
+      REAL(dp), INTENT(IN), OPTIONAL                     :: condition_bound
+
+      INTEGER                                            :: center, idir
+      REAL(dp)                                           :: bound, padding, radius
+
+      IF (PRESENT(condition_bound)) THEN
+         bound = condition_bound
+      ELSE
+         bound = MAX(1.0_dp, SUM(ABS(hmat))*SUM(ABS(h_inv)))
+      END IF
+      lower = 0
+      upper = 0
+      DO idir = 1, 3
+         IF (perd(idir) == 0) CYCLE
+         radius = cutoff*NORM2(h_inv(idir, :))
+         padding = 128.0_dp*EPSILON(1.0_dp)*bound* &
+                   MAX(1.0_dp, MAXVAL(ABS(fractional)), radius)
+         lower(idir) = CEILING(fractional(idir) - radius - padding)
+         upper(idir) = FLOOR(fractional(idir) + radius + padding)
+         IF (PRESENT(image_shell)) THEN
+            center = NINT(fractional(idir))
+            lower(idir) = MAX(center - image_shell(idir), lower(idir))
+            upper(idir) = MIN(center + image_shell(idir), upper(idir))
+         END IF
+      END DO
+   END SUBROUTINE image_bounds_from_matrices
 
 END MODULE cell_types

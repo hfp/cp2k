@@ -11,6 +11,7 @@ COPY ./tools/docker/scripts/install_misc.sh .
 COPY ./tools/pao-ml/requirements.txt pao-ml-requirements.txt
 RUN ./install_misc.sh
 ENV PATH="/opt/venv/bin:$PATH"
+RUN test -x /usr/bin/gnutee && ln -s /usr/bin/gnutee /usr/local/bin/tee
 
 # Install sources.
 ARG GIT_COMMIT_SHA
@@ -27,8 +28,8 @@ RUN bash -c "if [ -n "${GIT_COMMIT_SHA}" ] ; then echo "git:\${GIT_COMMIT_SHA::7
 COPY ./tools/docker/scripts/test_misc.sh .
 RUN ./test_misc.sh 2>&1 | tee report.log
 
-# Output the report if the image is old and was therefore pulled from the build cache.
-CMD cat $(find ./report.log -mmin +10) | sed '/^Summary:/ s/$/ (cached)/'
+# A command is needed to create a container (e.g. for docker create).
+CMD ["bash"]
 ENTRYPOINT []
 
 #EOF

@@ -15,10 +15,10 @@ MODULE qs_matrix_w
    USE cp_cfm_types,                    ONLY: cp_cfm_create,&
                                               cp_cfm_get_info,&
                                               cp_cfm_release,&
-                                              cp_cfm_to_fm,&
                                               cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_p_type,&
+                                              dbcsr_scale,&
                                               dbcsr_set
    USE cp_fm_pool_types,                ONLY: cp_fm_pool_type,&
                                               fm_pool_get_el_struct
@@ -53,7 +53,8 @@ MODULE qs_matrix_w
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
-   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active
+   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active,&
+                                              qs_upf_inverse_scf_weighted_images
    USE scf_control_types,               ONLY: scf_control_type
 #include "./base/base_uses.f90"
 
@@ -106,6 +107,7 @@ CONTAINS
 
          IF (do_kpoints) THEN
             BLOCK
+               LOGICAL :: project_hamiltonian
                TYPE(cp_fm_type), DIMENSION(2)                   :: fmwork
                TYPE(cp_fm_struct_type), POINTER                   :: ao_ao_fmstruct
                TYPE(cp_fm_type), POINTER                          :: mo_coeff
@@ -133,8 +135,13 @@ CONTAINS
                END DO
                CALL cp_fm_struct_release(ao_ao_fmstruct)
 
-               ! energy weighted density matrices in k-space
-               IF (scf_control%use_ot) THEN
+               ! A DIIS Hamiltonian can give a stationary density but shifted eigenvalues.
+               ! Use the physical Hamiltonian in the occupied space for the overlap derivative.
+               project_hamiltonian = scf_control%use_ot
+               IF (ASSOCIATED(kpoints%scf_diis_buffer)) THEN
+                  project_hamiltonian = project_hamiltonian .OR. kpoints%scf_diis_buffer%extrapolated
+               END IF
+               IF (project_hamiltonian) THEN
                   IF (ALLOCATED(kpoints%hubbard_v)) CALL plus_u(qs_env, matrix_h=matrix_ks_kp)
                   CALL kpoint_ot_energy_weighted_matrices(kpoints, matrix_ks_kp, fmwork(1))
                ELSE
@@ -147,9 +154,13 @@ CONTAINS
                      CALL plus_u(qs_env, matrix_w=matrix_w_kp)
                   END IF
                END IF
-               ! energy weighted density matrices in real space
-               CALL kpoint_density_transform(kpoints, matrix_w_kp, .TRUE., &
-                                             matrix_s_kp(1, 1)%matrix, sab_nl, fmwork)
+               ! Energy-weighted density matrices in real space.
+               IF (qs_upf_inverse_scf_active(qs_env%ks_env)) THEN
+                  CALL qs_upf_inverse_scf_weighted_images(qs_env%ks_env, matrix_w_kp)
+               ELSE
+                  CALL kpoint_density_transform(kpoints, matrix_w_kp, .TRUE., &
+                                                matrix_s_kp(1, 1)%matrix, sab_nl, fmwork)
+               END IF
 
                DO is = 1, SIZE(fmwork)
                   CALL cp_fm_release(fmwork(is))
@@ -196,6 +207,12 @@ CONTAINS
                   IF (scf_control%use_ot) THEN
                      CALL calculate_w_matrix_ot(mo_set, mo_derivs(ispin)%matrix, &
                                                 matrix_w(ispin)%matrix, matrix_s(1)%matrix, symmetrize)
+                  ELSE IF (qs_upf_inverse_scf_active(qs_env%ks_env) .AND. mo_set%homo == mo_set%nao .AND. &
+                           ALL(mo_set%occupation_numbers == mo_set%maxocc)) THEN
+                     ! With a fully occupied basis the density can converge before the DIIS eigenvalues.
+                     ! Form W = P H P / f from the physical Hamiltonian and the common occupation f.
+                     CALL calculate_w_matrix(mo_set, matrix_ks(ispin)%matrix, rho_ao(ispin)%matrix, matrix_w(ispin)%matrix)
+                     CALL dbcsr_scale(matrix_w(ispin)%matrix, 1.0_dp/mo_set%maxocc)
                   ELSE
                      CALL calculate_w_matrix(mo_set, matrix_w(ispin)%matrix)
                   END IF
@@ -229,7 +246,7 @@ CONTAINS
       INTEGER                                            :: handle, ikpgr, ispin, kplocal, kpmax, &
                                                             nao, nmo, nspin
       REAL(KIND=dp), DIMENSION(:), POINTER               :: occupation
-      TYPE(cp_cfm_type)                                  :: h_k, hc, wmat
+      TYPE(cp_cfm_type)                                  :: h_k, hc
       TYPE(cp_fm_pool_type), POINTER                     :: ao_ao_fm_pool
       TYPE(cp_fm_struct_type), POINTER                   :: h_k_struct
       TYPE(kpoint_env_type), POINTER                     :: kp
@@ -258,7 +275,7 @@ CONTAINS
                                      cmat=h_k, &
                                      matrix_row=ispin, slot=kpoint_slot_ks)
             IF (ikpgr <= kplocal) THEN
-               kp => kpoint%kp_env(ikpgr)%kpoint_env
+               kp => kpoint%kp_env(ikpgr)
                CALL get_mo_set(kp%mos(ispin), nmo=nmo, &
                                occupation_numbers=occupation)
                CALL cp_cfm_get_info(kp%mos(ispin)%cmo_coeff, nrow_global=nao)
@@ -274,13 +291,8 @@ CONTAINS
                                           kp%mos(ispin)%cmo_coeff, hc)
                END IF
 
-               CALL cp_cfm_create(wmat, kp%wmat(1, ispin)%matrix_struct)
                CALL kpoint_ot_energy_weighted_density( &
-                  kp%mos(ispin)%cmo_coeff, hc, occupation, wmat)
-               ! wmat remains split-FM storage; keep that conversion at its boundary.
-               CALL cp_cfm_to_fm(wmat, kp%wmat(1, ispin), kp%wmat(2, ispin))
-
-               CALL cp_cfm_release(wmat)
+                  kp%mos(ispin)%cmo_coeff, hc, occupation, kp%cwmat(ispin))
                CALL cp_cfm_release(hc)
             END IF
          END DO

@@ -117,6 +117,7 @@ option(CP2K_USE_MPI "Enable MPI support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_LIBXS
        "Enable LIBXS support; required if OpenCL backend enabled"
        ${CP2K_USE_EVERYTHING})
+option(CP2K_USE_PROKYON "Enable Prokyon support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_SPGLIB "Enable Spglib support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_TREXIO "Enable TREXIO support" ${CP2K_USE_EVERYTHING})
 option(CP2K_USE_VORI "Enable Libvori support" ${CP2K_USE_EVERYTHING})
@@ -183,6 +184,11 @@ cmake_dependent_option(
   "CP2K_USE_ACCEL MATCHES \"HIP|CUDA\"" OFF)
 
 cmake_dependent_option(
+  CP2K_ENABLE_ECP_GPU
+  "Enable GPU acceleration of semilocal ECPs and UPF projectors." ON
+  "CP2K_USE_ACCEL MATCHES \"HIP|CUDA\"" OFF)
+
+cmake_dependent_option(
   CP2K_ENABLE_NNP_GPU "Enable the GPU backend of the NNP force evaluation." ON
   "CP2K_USE_ACCEL MATCHES \"HIP|CUDA\"" OFF)
 
@@ -194,8 +200,8 @@ cmake_dependent_option(CP2K_ENABLE_ELPA_OPENMP_SUPPORT
                        "Enable ELPA OpenMP support" ON "CP2K_USE_ELPA" OFF)
 
 cmake_dependent_option(
-  CP2K_USE_CUSOLVER_MP "Enable cuSOLVERMp. Only active when CUDA is ON" OFF
-  "CP2K_USE_ACCEL MATCHES \"CUDA\"" OFF)
+  CP2K_USE_CUSOLVER_MP "Enable distributed eigensolves with cuSOLVERMp" OFF
+  "CP2K_USE_ACCEL MATCHES \"CUDA\" AND CP2K_USE_MPI" OFF)
 
 cmake_dependent_option(CP2K_USE_NVHPC "Enable Nvidia NVHPC kit" OFF
                        "CP2K_USE_ACCEL MATCHES \"CUDA\"" OFF)
@@ -204,6 +210,13 @@ cmake_dependent_option(
   CP2K_USE_SPLA_GEMM_OFFLOADING
   "Enable SpLA dgemm offloading (only valid with GPU support on)" ON
   "CP2K_USE_ACCEL MATCHES \"HIP|CUDA\" AND CP2K_USE_SPLA" OFF)
+
+cmake_dependent_option(
+  CP2K_ENABLE_EWALD_GPU
+  "Enable the GPU Ewald accumulator through SpLA and the shared offload API."
+  ON
+  "CP2K_USE_ACCEL MATCHES \"HIP|CUDA\" AND CP2K_USE_SPLA_GEMM_OFFLOADING"
+  OFF)
 
 cmake_dependent_option(
   CP2K_USE_CRAY_PM_ACCEL_ENERGY
@@ -900,6 +913,10 @@ if(CP2K_USE_ACE)
                       INTERFACE_LINK_LIBRARIES)
 endif()
 
+if(CP2K_USE_PROKYON)
+  find_package(prokyon CONFIG REQUIRED COMPONENTS Fortran)
+endif()
+
 if(CP2K_USE_TBLITE)
   find_package(tblite CONFIG REQUIRED)
   if(tblite_VERSION VERSION_LESS "0.8.0")
@@ -1080,7 +1097,9 @@ if(CP2K_USE_ACCEL MATCHES "CUDA|HIP|OPENCL")
     "      - DBM: ${CP2K_ENABLE_DBM_GPU}\n"
     "      - FFT: ${CP2K_ENABLE_FFT_GPU}\n"
     "      - LIBXC: ${CP2K_ENABLE_LIBXC_GPU}\n"
-    "      - NNP: ${CP2K_ENABLE_NNP_GPU}\n")
+    "      - ECP: ${CP2K_ENABLE_ECP_GPU}\n"
+    "      - NNP: ${CP2K_ENABLE_NNP_GPU}\n"
+    "      - Ewald: ${CP2K_ENABLE_EWALD_GPU}\n")
 endif()
 
 if(CP2K_USE_CUSOLVER_MP)
@@ -1191,6 +1210,11 @@ if(CP2K_USE_ACE)
   )
 endif()
 
+if(CP2K_USE_PROKYON)
+  message("  - Prokyon\n" "    - Version: ${prokyon_VERSION}\n"
+          "    - CMake package: ${prokyon_DIR}\n")
+endif()
+
 if(CP2K_USE_LIBSMEAGOL)
   message("  - LibSMEAGOL\n"
           "    - Include directories: ${CP2K_LIBSMEAGOL_INCLUDE_DIRS}\n"
@@ -1285,6 +1309,10 @@ endif()
 
 if(NOT CP2K_USE_ACE)
   message("  - ACE (libpace)")
+endif()
+
+if(NOT CP2K_USE_PROKYON)
+  message("  - Prokyon")
 endif()
 
 if(NOT CP2K_USE_TBLITE)
@@ -1415,6 +1443,11 @@ install(
   DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/cp2k"
   FILES_MATCHING
   PATTERN "*.cmake")
+
+if(CP2K_INSTALL_UNITTESTS)
+  install(FILES "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/unit_tests_${__cp2k_ext}.txt"
+          DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
 
 # Create symlink: popt -> psmp, sopt -> ssmp
 foreach(__ext_pair "psmp:popt" "ssmp:sopt")

@@ -22,8 +22,7 @@ MODULE qs_update_s_mstruct
                                               kg_tnadd_embed,&
                                               kg_tnadd_embed_ri
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
-                                              section_vals_type,&
-                                              section_vals_val_get
+                                              section_vals_type
    USE kinds,                           ONLY: default_string_length,&
                                               dp
    USE pw_methods,                      ONLY: pw_transfer
@@ -35,6 +34,8 @@ MODULE qs_update_s_mstruct
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type,&
                                               set_qs_env
+   USE qs_kind_types,                   ONLY: has_augmented_upf,&
+                                              qs_kind_type
    USE qs_ks_types,                     ONLY: get_ks_env,&
                                               qs_ks_did_change,&
                                               qs_ks_env_type,&
@@ -43,10 +44,9 @@ MODULE qs_update_s_mstruct
    USE qs_rho_types,                    ONLY: qs_rho_create,&
                                               qs_rho_type
    USE qs_scf_types,                    ONLY: scf_env_did_change
-   USE skala_gpw_functional,            ONLY: native_skala_gapw_composite_direct_ao,&
-                                              native_skala_gapw_composite_reference,&
-                                              skala_gapw_representation
-   USE skala_model_selection,           ONLY: get_skala_native_section
+   USE qs_upf_inverse_core,             ONLY: qs_upf_nc_core_prepare
+   USE skala_model_selection,           ONLY: skala_model_for_section,&
+                                              skala_model_info_type
    USE task_list_methods,               ONLY: generate_qs_task_list
    USE task_list_types,                 ONLY: allocate_task_list,&
                                               deallocate_task_list,&
@@ -145,6 +145,8 @@ CONTAINS
          CALL pw_transfer(rho_nlcc, rho_nlcc_g)
       END IF
 
+      CALL qs_upf_nc_core_prepare(qs_env%ks_env)
+
       ! compute the xcint_weights
       IF (dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc) THEN
          IF (dft_control%qs_control%gapw_control%accurate_xcint) THEN
@@ -197,27 +199,25 @@ CONTAINS
       INTEGER                                            :: handle, isub
       LOGICAL :: composite_direct_ao, composite_reference, native_grid_diagnostics, &
          paw_one_center, skip_load_balance_distributed, soft_valid
+      REAL(dp)                                           :: soft_tail_tolerance
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(qs_kind_type), POINTER                        :: qs_kind_set(:)
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
-      TYPE(section_vals_type), POINTER                   :: gauxc_section, input, xc_section
+      TYPE(section_vals_type), POINTER                   :: input, xc_section
+      TYPE(skala_model_info_type)                        :: model_info
       TYPE(task_list_type), POINTER                      :: task_list
 
       CALL timeset(routineN, handle)
-      NULLIFY (ks_env, dft_control, gauxc_section, input, xc_section)
-      CALL get_qs_env(qs_env, ks_env=ks_env, dft_control=dft_control, input=input)
+      NULLIFY (ks_env, dft_control, input, xc_section)
+      CALL get_qs_env(qs_env, ks_env=ks_env, dft_control=dft_control, input=input, qs_kind_set=qs_kind_set)
 
       soft_valid = (dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc)
       xc_section => section_vals_get_subs_vals(input, "DFT%XC")
-      composite_reference = native_skala_gapw_composite_reference(xc_section)
-      composite_direct_ao = composite_reference .AND. &
-                            native_skala_gapw_composite_direct_ao(xc_section)
-      paw_one_center = skala_gapw_representation(xc_section) == skala_gapw_paw_one_center
-      native_grid_diagnostics = .FALSE.
-      gauxc_section => get_skala_native_section(xc_section)
-      IF (ASSOCIATED(gauxc_section)) THEN
-         CALL section_vals_val_get(gauxc_section, "DIAGNOSTICS", &
-                                   l_val=native_grid_diagnostics)
-      END IF
+      model_info = skala_model_for_section(xc_section, qs_env%skala)
+      composite_reference = model_info%gapw_composite_reference
+      composite_direct_ao = composite_reference .AND. model_info%gapw_composite_direct_ao
+      paw_one_center = model_info%gapw_representation == skala_gapw_paw_one_center
+      native_grid_diagnostics = model_info%diagnostics
       skip_load_balance_distributed = dft_control%qs_control%skip_load_balance_distributed
       IF (.NOT. (dft_control%qs_control%semi_empirical &
                  .OR. dft_control%qs_control%xtb &
@@ -236,6 +236,13 @@ CONTAINS
          END IF
          ! generate the soft task list
          IF (dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc) THEN
+            soft_tail_tolerance = dft_control%qs_control%eps_rho_rspace
+            IF (dft_control%qs_control%gapw .AND. has_augmented_upf(qs_kind_set)) THEN
+               ! This source also defines the USPP/PAW charge metric. Support switches
+               ! enter its energy-weighted geometry derivative, so retain primitive
+               ! tails to roundoff rather than the ordinary density-screening level.
+               soft_tail_tolerance = MIN(soft_tail_tolerance, EPSILON(1.0_dp))
+            END IF
             CALL get_ks_env(ks_env, task_list_soft=task_list)
             IF (.NOT. ASSOCIATED(task_list)) THEN
                CALL allocate_task_list(task_list)
@@ -243,7 +250,8 @@ CONTAINS
             END IF
             CALL generate_qs_task_list(ks_env, task_list, basis_type="ORB_SOFT", &
                                        reorder_rs_grid_ranks=.TRUE., &
-                                       skip_load_balance_distributed=skip_load_balance_distributed)
+                                       skip_load_balance_distributed=skip_load_balance_distributed, &
+                                       eps_rho_rspace=soft_tail_tolerance)
          END IF
       END IF
 

@@ -33,6 +33,7 @@ MODULE accint_weights_forces
                                               pw_env_type
    USE pw_grids,                        ONLY: pw_grid_compare
    USE pw_methods,                      ONLY: pw_axpy,&
+                                              pw_copy,&
                                               pw_multiply_with,&
                                               pw_scale,&
                                               pw_transfer,&
@@ -50,16 +51,15 @@ MODULE accint_weights_forces
    USE qs_rho_atom_types,               ONLY: rho_atom_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active
    USE realspace_grid_types,            ONLY: realspace_grid_type,&
                                               rs_grid_zero,&
                                               transfer_pw2rs,&
                                               transfer_rs2pw
-   USE skala_gpw_functional,            ONLY: native_skala_gapw_atom_composite_requested,&
-                                              native_skala_gapw_composite_reference,&
-                                              native_skala_uses_atom_composite_grid,&
-                                              skala_gapw_representation,&
-                                              skala_gpw_weight_derivative
-   USE skala_model_selection,           ONLY: xc_section_uses_native_skala_grid
+   USE skala_gpw_functional,            ONLY: skala_gpw_weight_derivative
+   USE skala_model_selection,           ONLY: skala_model_for_section,&
+                                              skala_model_info_type,&
+                                              xc_section_uses_native_skala_grid
    USE virial_types,                    ONLY: virial_type
    USE xc,                              ONLY: xc_exc_pw_create,&
                                               xc_vxc_pw_create
@@ -87,15 +87,20 @@ CONTAINS
 !> \param order ...
 !> \param xc_section ...
 !> \param triplet ...
-!> \param force_scale ...
+!> \param force_scale spin factors for the auxiliary exchange energy density
+!> \param model_info ...
+!> \param integrand Unweighted XC energy density for an auxiliary UPF component.
 ! **************************************************************************************************
-   SUBROUTINE accint_weight_force(qs_env, rho, rho1, order, xc_section, triplet, force_scale)
+   SUBROUTINE accint_weight_force(qs_env, rho, rho1, order, xc_section, triplet, force_scale, &
+                                  model_info, integrand)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(qs_rho_type), POINTER                         :: rho, rho1
       INTEGER, INTENT(IN)                                :: order
       TYPE(section_vals_type), POINTER                   :: xc_section
       LOGICAL, INTENT(IN), OPTIONAL                      :: triplet
-      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: force_scale
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN), OPTIONAL  :: force_scale
+      TYPE(skala_model_info_type), INTENT(IN), OPTIONAL  :: model_info
+      TYPE(pw_r3d_rs_type), INTENT(IN), OPTIONAL         :: integrand
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'accint_weight_force'
 
@@ -105,7 +110,6 @@ CONTAINS
       LOGICAL                                            :: composite_reference, lr_triplet, &
                                                             native_grid_diagnostics, &
                                                             native_skala_grid, uf_grid, use_virial
-      REAL(KIND=dp)                                      :: my_force_scale
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: calpha, cvalue
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: aforce
       REAL(KIND=dp), DIMENSION(3)                        :: tforce
@@ -119,24 +123,30 @@ CONTAINS
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
+      TYPE(skala_model_info_type)                        :: info
       TYPE(virial_type), POINTER                         :: virial
 
       CALL timeset(routineN, handle)
 
       CALL get_qs_env(qs_env, dft_control=dft_control, qs_kind_set=qs_kind_set)
+      IF (PRESENT(model_info)) THEN
+         info = model_info
+      ELSE
+         info = skala_model_for_section(xc_section, qs_env%skala)
+      END IF
 
       ! Composite references replace the PW XC quadrature and its Gaussian weight derivative.
       ! The public selector applies only when a pseudopotential kind actually uses PAW one-center
       ! data; it must not change all-electron GAPW integration.
-      composite_reference = native_skala_gapw_composite_reference(xc_section) .OR. &
-                            native_skala_gapw_atom_composite_requested(xc_section)
+      composite_reference = info%gapw_composite_reference .OR. &
+                            info%gapw_atom_composite_reference
       IF (.NOT. composite_reference) THEN
-         composite_reference = skala_gapw_representation(xc_section) == &
+         composite_reference = info%gapw_representation == &
             skala_gapw_paw_one_center .AND. &
             gauxc_gapw_has_paw_pseudopotentials(qs_kind_set)
       END IF
       IF (.NOT. composite_reference .AND. xc_section_uses_native_skala_grid(xc_section)) THEN
-         composite_reference = native_skala_uses_atom_composite_grid(xc_section)
+         composite_reference = info%uses_atom_composite_grid
       END IF
       IF (composite_reference) THEN
          CALL timestop(handle)
@@ -168,10 +178,12 @@ CONTAINS
 
          lr_triplet = .FALSE.
          IF (PRESENT(triplet)) lr_triplet = triplet
-         my_force_scale = 1.0_dp
-         IF (PRESENT(force_scale)) my_force_scale = force_scale
-
-         CALL xc_density(qs_env, rho, rho1, order, xc_section, lr_triplet, e_rspace)
+         IF (PRESENT(integrand)) THEN
+            CPASSERT(order == 0 .AND. .NOT. uf_grid)
+            e_rspace%array = integrand%array
+         ELSE
+            CALL xc_density(qs_env, rho, rho1, order, xc_section, lr_triplet, e_rspace, force_scale)
+         END IF
 
          IF (uf_grid) THEN
             CALL auxbas_pw_pool%create_pw(e_force_rspace)
@@ -180,7 +192,7 @@ CONTAINS
                CALL xc_pw_pool%create_pw(e_g_xc)
                CALL auxbas_pw_pool%create_pw(e_g_aux)
                CALL pw_transfer(e_rspace, e_g_xc)
-               CALL pw_transfer(e_g_xc, e_g_aux)
+               CALL pw_copy(e_g_xc, e_g_aux)
                CALL pw_transfer(e_g_aux, e_force_rspace)
                CALL auxbas_pw_pool%give_back_pw(e_g_aux)
                CALL xc_pw_pool%give_back_pw(e_g_xc)
@@ -215,16 +227,16 @@ CONTAINS
                IF (native_grid_diagnostics) THEN
                   IF (ounit > 0) THEN
                      WRITE (UNIT=ounit, FMT="(T2,A,1X,I0,3(1X,ES20.12))") &
-                        "SKALA_GPW| Accurate-XCINT atom force", atom_a, my_force_scale*aforce(:, atom_a)
+                        "SKALA_GPW| Accurate-XCINT atom force", atom_a, aforce(:, atom_a)
                   END IF
                END IF
                force(ikind)%rho_elec(1:3, iatom) = &
-                  force(ikind)%rho_elec(1:3, iatom) + my_force_scale*aforce(1:3, atom_a)
+                  force(ikind)%rho_elec(1:3, iatom) + aforce(1:3, atom_a)
             END DO
          END DO
          IF (use_virial) THEN
-            virial%pv_exc = virial%pv_exc + my_force_scale*avirial
-            virial%pv_virial = virial%pv_virial + my_force_scale*avirial
+            virial%pv_exc = virial%pv_exc + avirial
+            virial%pv_virial = virial%pv_virial + avirial
          END IF
 
          IF (debug_this_module) THEN
@@ -233,11 +245,11 @@ CONTAINS
             IF (ounit > 0) THEN
                WRITE (UNIT=ounit, FMT="(/,T2,A)") "ACCINT| Debug Accurate-XCINT atom force [a.u.]"
                DO i = 1, 3
-                  tforce(i) = my_force_scale*SUM(aforce(i, :))
+                  tforce(i) = SUM(aforce(i, :))
                END DO
                DO iatom = 1, natom
                   WRITE (UNIT=ounit, FMT="(T2,A,1X,I0,T24,3(1X,F18.12))") &
-                     "ACCINT| ", iatom, my_force_scale*aforce(1:3, iatom)
+                     "ACCINT| ", iatom, aforce(1:3, iatom)
                END DO
                WRITE (UNIT=ounit, FMT="(T2,A,T24,3(1X,F18.12))") &
                   "ACCINT| Total force ", tforce(1:3)
@@ -248,7 +260,7 @@ CONTAINS
                   WRITE (UNIT=ounit, FMT="(/,T2,A)") "ACCINT| Debug Accurate-XCINT virial"
                   DO i = 1, 3
                      WRITE (UNIT=ounit, FMT="(T2,A,T24,3(1X,F18.8))") &
-                        "ACCINT| [a.u.] ", my_force_scale*avirial(i, 1:3)
+                        "ACCINT| [a.u.] ", avirial(i, 1:3)
                   END DO
                END IF
             END IF
@@ -287,7 +299,7 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cores
       INTEGER, DIMENSION(:), POINTER                     :: atom_list
       LOGICAL                                            :: use_virial
-      REAL(KIND=dp)                                      :: alpha, eps_rho_rspace, radius
+      REAL(KIND=dp)                                      :: alpha, cutoff, eps_rho_rspace, radius
       REAL(KIND=dp), DIMENSION(3)                        :: force_a, force_b, ra
       REAL(KIND=dp), DIMENSION(3, 3)                     :: my_virial_a, my_virial_b
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: hab, pab
@@ -333,6 +345,8 @@ CONTAINS
       avirial = 0.0_dp
       aforce = 0.0_dp
 
+      ! Use the same support as weight_function_pwgrid for the UPF quadrature.
+      cutoff = MERGE(0.0_dp, 1.0_dp, qs_upf_inverse_scf_active(qs_env%ks_env))
       eps_rho_rspace = dft_control%qs_control%eps_rho_rspace
 
       DO ikind = 1, SIZE(atomic_kind_set)
@@ -379,7 +393,7 @@ CONTAINS
                                               ra=ra, rb=ra, rp=ra, &
                                               zetp=alpha, eps=eps_rho_rspace, &
                                               pab=pab, o1=0, o2=0, &
-                                              prefactor=1.0_dp, cutoff=1.0_dp)
+                                              prefactor=1.0_dp, cutoff=cutoff)
 
             CALL integrate_pgf_product(on, alpha, 0, &
                                        0, 0.0_dp, 0, ra, [0.0_dp, 0.0_dp, 0.0_dp], &
@@ -517,7 +531,7 @@ CONTAINS
 
       CALL transfer_rs2pw(rs_rho, rhoc_r)
 
-      CALL pw_transfer(rhoc_r, rho_core)
+      CALL pw_copy(rhoc_r, rho_core)
 
       CALL auxbas_pw_pool%give_back_pw(rhoc_r)
 
@@ -595,9 +609,10 @@ CONTAINS
 !> \param xc_section ...
 !> \param triplet ...
 !> \param exc Output energy density on working grid (!)
+!> \param force_scale spin factors for the auxiliary exchange energy density
 !> \author JGH
 ! **************************************************************************************************
-   SUBROUTINE xc_density(qs_env, rho_struct, rho1_struct, order, xc_section, triplet, exc)
+   SUBROUTINE xc_density(qs_env, rho_struct, rho1_struct, order, xc_section, triplet, exc, force_scale)
 
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(qs_rho_type), POINTER                         :: rho_struct, rho1_struct
@@ -605,13 +620,14 @@ CONTAINS
       TYPE(section_vals_type), POINTER                   :: xc_section
       LOGICAL, INTENT(IN)                                :: triplet
       TYPE(pw_r3d_rs_type)                               :: exc
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN), OPTIONAL  :: force_scale
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'xc_density'
 
       INTEGER                                            :: handle, ispin, myfun, nspins
       LOGICAL                                            :: native_skala_grid, rho1_g_valid, &
-                                                            rho_g_valid, tau1_valid, tau_valid, &
-                                                            uf_grid
+                                                            rho_g_valid, scale_exchange, &
+                                                            tau1_valid, tau_valid, uf_grid
       REAL(KIND=dp)                                      :: excint, factor
       REAL(KIND=dp), DIMENSION(3, 3)                     :: vdum
       TYPE(cell_type), POINTER                           :: cell
@@ -709,11 +725,19 @@ CONTAINS
          NULLIFY (vxc_rho, vxc_tau)
          SELECT CASE (order)
          CASE (0)
+            scale_exchange = .FALSE.
+            IF (PRESENT(force_scale)) scale_exchange = ANY(force_scale /= 1.0_dp)
             IF (native_skala_grid) THEN
+               IF (scale_exchange) THEN
+                  CPABORT("SKALA_NATIVE does not support ADMM exchange scaling")
+               END IF
                CALL skala_gpw_weight_derivative(exc, rho_r, rho_g, tau_r, xc_section, weights, &
                                                 xc_pw_pool, particle_set, cell, skala_state=qs_env%skala)
+            ELSE IF (scale_exchange .AND. nspins == 2) THEN
+               CALL spin_scaled_exchange_energy_density(rho_r_xc, rho_g_xc, xc_section, weights, xc_pw_pool, force_scale, exc)
             ELSE
                CALL xc_exc_pw_create(rho_r_xc, rho_g_xc, tau_r_xc, xc_section, weights, xc_pw_pool, exc)
+               IF (scale_exchange) CALL pw_scale(exc, force_scale(1))
             END IF
          CASE (1)
             IF (native_skala_grid) THEN
@@ -790,6 +814,54 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE xc_density
+
+! **************************************************************************************************
+!> \brief Combine the two pure exchange densities before the linear grid-weight derivative.
+!> \param rho_r real-space spin densities including any partial core
+!> \param rho_g reciprocal-space spin densities
+!> \param xc_section auxiliary exchange section
+!> \param weights integration weights
+!> \param pw_pool XC grid pool
+!> \param force_scale exchange factors for the two spin channels
+!> \param exc weighted exchange energy density
+! **************************************************************************************************
+   SUBROUTINE spin_scaled_exchange_energy_density(rho_r, rho_g, xc_section, weights, pw_pool, force_scale, exc)
+      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
+      TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: rho_g
+      TYPE(section_vals_type), POINTER                   :: xc_section
+      TYPE(pw_r3d_rs_type), POINTER                      :: weights
+      TYPE(pw_pool_type), POINTER                        :: pw_pool
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN)            :: force_scale
+      TYPE(pw_r3d_rs_type), INTENT(INOUT)                :: exc
+
+      INTEGER                                            :: ispin
+      TYPE(pw_c1d_gs_type)                               :: zero_g
+      TYPE(pw_c1d_gs_type), DIMENSION(:), POINTER        :: spin_g
+      TYPE(pw_r3d_rs_type)                               :: spin_exc, zero_r
+      TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: no_tau, spin_r
+
+      CALL pw_zero(exc)
+      NULLIFY (no_tau)
+      ALLOCATE (spin_r(2), spin_g(2))
+      CALL pw_pool%create_pw(zero_r)
+      CALL pw_pool%create_pw(zero_g)
+      CALL pw_pool%create_pw(spin_exc)
+      CALL pw_zero(zero_r)
+      CALL pw_zero(zero_g)
+      DO ispin = 1, 2
+         spin_r(ispin) = rho_r(ispin)
+         spin_g(ispin) = rho_g(ispin)
+         spin_r(3 - ispin) = zero_r
+         spin_g(3 - ispin) = zero_g
+         CALL xc_exc_pw_create(spin_r, spin_g, no_tau, xc_section, weights, pw_pool, spin_exc)
+         CALL pw_axpy(spin_exc, exc, force_scale(ispin))
+      END DO
+      CALL pw_pool%give_back_pw(spin_exc)
+      CALL pw_pool%give_back_pw(zero_g)
+      CALL pw_pool%give_back_pw(zero_r)
+      DEALLOCATE (spin_r, spin_g)
+   END SUBROUTINE spin_scaled_exchange_energy_density
+
 ! **************************************************************************************************
 !> \brief transfers a g-space density to a given PW pool and creates its r-space representation
 !> \param pw_pool ...
@@ -813,7 +885,7 @@ CONTAINS
       DO ispin = 1, nspins
          CALL pw_pool%create_pw(rho_g_out(ispin))
          CALL pw_pool%create_pw(rho_r_out(ispin))
-         CALL pw_transfer(rho_g_in(ispin), rho_g_out(ispin))
+         CALL pw_copy(rho_g_in(ispin), rho_g_out(ispin))
          CALL pw_transfer(rho_g_out(ispin), rho_r_out(ispin))
       END DO
 
@@ -848,7 +920,7 @@ CONTAINS
             CALL target_pw_pool%create_pw(rho_g_out(ispin))
             CALL target_pw_pool%create_pw(rho_r_out(ispin))
             CALL pw_transfer(rho_r_in(ispin), rho_g_in)
-            CALL pw_transfer(rho_g_in, rho_g_out(ispin))
+            CALL pw_copy(rho_g_in, rho_g_out(ispin))
             CALL pw_transfer(rho_g_out(ispin), rho_r_out(ispin))
             CALL source_pw_pool%give_back_pw(rho_g_in)
          END DO
@@ -859,7 +931,7 @@ CONTAINS
             CALL target_pw_pool%create_pw(rho_g_aux)
             CALL target_pw_pool%create_pw(rho_r_out(ispin))
             CALL pw_transfer(rho_r_in(ispin), rho_g_in)
-            CALL pw_transfer(rho_g_in, rho_g_aux)
+            CALL pw_copy(rho_g_in, rho_g_aux)
             CALL pw_transfer(rho_g_aux, rho_r_out(ispin))
             CALL source_pw_pool%give_back_pw(rho_g_in)
             CALL source_pw_pool%give_back_pw(rho_g_aux)

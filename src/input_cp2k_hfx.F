@@ -24,12 +24,17 @@ MODULE input_cp2k_hfx
         do_potential_mix_cl, do_potential_mix_cl_trunc, do_potential_mix_lg, do_potential_short, &
         do_potential_truncated, ehrenfest, gaussian, hfx_library_is_both, hfx_library_is_libGint, &
         hfx_library_is_libint, hfx_ri_do_2c_cholesky, hfx_ri_do_2c_diag, hfx_ri_do_2c_iter
+   USE input_cp2k_ri_rs,                ONLY: add_eps_filter_keyword,&
+                                              add_restart_file_name_keyword,&
+                                              add_ri_keywords,&
+                                              create_ri_rs_section
    USE input_keyword_types,             ONLY: keyword_create,&
                                               keyword_release,&
                                               keyword_type
    USE input_section_types,             ONLY: section_add_keyword,&
                                               section_add_subsection,&
                                               section_create,&
+                                              section_get_subsection,&
                                               section_release,&
                                               section_type
    USE input_val_types,                 ONLY: real_t
@@ -144,6 +149,10 @@ CONTAINS
       CALL section_release(subsection)
 
       CALL create_hf_ri_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
+      CALL create_hf_ri_rs_section(subsection)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
@@ -304,7 +313,15 @@ CONTAINS
                           "in a periodic cell, choose a radius compatible with the cell dimensions. If omitted for "// &
                           "a short-range potential, the default screening range is solved from "// &
                           "$\frac{\mathrm{erfc}(\omega \cdot r)}{r} = \epsilon_{\mathrm{schwarz}}$ "// &
-                          "by Newton-Raphson method, with $\epsilon_{\mathrm{schwarz}}$ set by SCREENING/EPS_SCHWARZ", &
+                          "by Newton-Raphson method, with $\epsilon_{\mathrm{schwarz}}$ set by "// &
+                          "SCREENING/EPS_SCHWARZ. With RI_RS and k-points (POTENTIAL_TYPE COULOMB, "// &
+                          "SHORTRANGE or MIX_CL), CUTOFF_RADIUS is the distance beyond the overlap of "// &
+                          "the basis functions up to which atom pairs enter the exchange "// &
+                          "matrix $K_{\mu\nu}(\mathbf{R})$. Its default is half the shortest "// &
+                          "periodic edge of the supercell of the k mesh ($N_i$ k-points along the "// &
+                          "cell vector $\mathbf{a}_i$ give the edge $N_i |\mathbf{a}_i|$), "// &
+                          "taken from the cell at the start of the run and kept during a "// &
+                          "cell optimization.", &
                           usage="CUTOFF_RADIUS 10.0", type_of_var=real_t, & ! default_r_val=10.0_dp,&
                           unit_str="angstrom")
       CALL section_add_keyword(section, keyword)
@@ -357,7 +374,7 @@ CONTAINS
          name="EPS_SCHWARZ_FORCES", &
          description="Schwarz threshold used for force-related electronic repulsion integrals. "// &
          "This is approximately the force accuracy and should normally be similar to EPS_SCF. "// &
-         "Default value is 100*EPS_SCHWARZ.", &
+         "Defaults to EPS_SCHWARZ for four-center exchange with k-points and to 100*EPS_SCHWARZ otherwise.", &
          usage="EPS_SCHWARZ_FORCES 1.0E-5", &
          default_r_val=1.0E-6_dp)
       CALL section_add_keyword(section, keyword)
@@ -844,6 +861,55 @@ CONTAINS
       CALL section_release(subsection)
 
    END SUBROUTINE create_hf_ri_section
+
+! **************************************************************************************************
+!> \brief Creates the section of the Hartree-Fock exchange with the real-space resolution of the
+!>        identity (RI-RS): the RI-RS grid, the AUTO_RI basis and the RI metric
+!> \param section DFT%XC%HF%RI_RS input section
+! **************************************************************************************************
+   SUBROUTINE create_hf_ri_rs_section(section)
+      TYPE(section_type), POINTER                        :: section
+
+      TYPE(keyword_type), POINTER                        :: keyword
+      TYPE(section_type), POINTER                        :: auto_ri_section
+
+      CALL create_ri_rs_section(section)
+      CALL add_eps_filter_keyword(section)
+      CALL add_ri_keywords(section)
+      CALL add_restart_file_name_keyword(section, "HF_RI_RS")
+
+      ! Only HFX rebuilds the AUTO_RI basis during the SCF.
+      auto_ri_section => section_get_subsection(section, "AUTO_RI")
+      NULLIFY (keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="REBUILD_INTERVAL", &
+                          description="Number N of SCF steps after which the AUTO_RI basis "// &
+                          "is built again from the current density matrix; the default 0 "// &
+                          "builds it once, from the density matrix of the SCF guess. One uses "// &
+                          "N > 0 when the SCF guess is far from the converged density, so "// &
+                          "that the RI basis fits orbitals close to the converged ones. A "// &
+                          "rebuild computes again the RI-RS fit coefficients $Z_{\ell P}$ and "// &
+                          "the Coulomb interaction of the grid points, with DFT%KPOINTS on the "// &
+                          "same RI-RS grid; without DFT%KPOINTS it repeats the whole set-up of "// &
+                          "the geometry. Rebuilds happen only in the SCF of the first geometry "// &
+                          "and stop once the SCF error is below REBUILD_EPS_SCF_FACTOR times "// &
+                          "EPS_SCF; later geometries and runs that read RESTART_FILE_NAME use "// &
+                          "the last basis. Often simpler: start from a converged PBE "// &
+                          "calculation (SCF_GUESS RESTART), whose orbitals are close to the "// &
+                          "hybrid ones, and keep N = 0.", &
+                          usage="REBUILD_INTERVAL 10", default_i_val=0)
+      CALL section_add_keyword(auto_ri_section, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, name="REBUILD_EPS_SCF_FACTOR", &
+                          description="Factor f: REBUILD_INTERVAL builds "// &
+                          "the AUTO_RI basis again only while the SCF error is above f times "// &
+                          "EPS_SCF. One uses it so that the SCF can converge: every rebuild "// &
+                          "changes the RI basis and with it the exchange energy by a small "// &
+                          "step, so the SCF converges only once the basis is fixed.", &
+                          usage="REBUILD_EPS_SCF_FACTOR 1000", default_r_val=1000.0_dp)
+      CALL section_add_keyword(auto_ri_section, keyword)
+      CALL keyword_release(keyword)
+
+   END SUBROUTINE create_hf_ri_rs_section
 
    ! ACE Keyword section
 

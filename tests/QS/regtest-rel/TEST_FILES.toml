@@ -1,10 +1,40 @@
 # runs are executed in the same order as in this file
 # the second field tells which test should be run in order to compare with the last available output
 # see regtest/TEST_FILES
-"h2o-1.inp"  = [{matcher = "E_total", tol = 1e-12, ref = -75.93975426600062}]
-"h2o-2.inp"  = [{matcher = "E_total", tol = 1E-12, ref = -75.93978938227511}]
-"h2o-3.inp"  = [{matcher = "E_total", tol = 7e-11, ref = -75.9440935408155}]
-"h2o-4.inp"  = [{matcher = "E_total", tol = 6e-11, ref = -75.95928408951787}]
-"h2o-5.inp"  = [{matcher = "E_total", tol = 1E-10, ref = -75.51398965333568}]
-"Hg_rel.inp" = [{matcher = "E_total", tol = 1e-10, ref = -19596.665356255707593}]
+"h2o-1.inp"             = [{matcher = "E_total", tol = 1e-12, ref = -75.893312939009220}]
+"h2o-2.inp"             = [{matcher = "E_total", tol = 1E-12, ref = -75.893342742006439}]
+"h2o-3.inp"             = [{matcher = "E_total", tol = 7e-11, ref = -75.944093473530785}]
+"h2o-4.inp"             = [{matcher = "E_total", tol = 6e-11, ref = -75.95928407476514}]
+"h2o-5.inp"             = [{matcher = "E_total", tol = 1E-10, ref = -75.467525251798264}]
+"Hg_rel.inp"            = [{matcher = "E_total", tol = 1e-10, ref = -19596.665356255707593}]
+"h2o-x2c.inp"           = [{matcher = "E_total", tol = 1e-10, ref = -75.89415001163322}]
+"Ar-x2c-kp.inp"         = [{matcher = "E_total", tol = 1e-10, ref = -1054.920525546715908}]
+"Ar-x2c-gamma.inp"      = [{matcher = "E_total", tol = 1e-10, ref = -1054.906937758310279}]
+"HBr-x2c-forces.inp"    = [{matcher = "DEBUG_force_sum", tol = 1e-5, ref = 0.0}]
+"HBr-x2c-kp-stress.inp" = [
+  {matcher = "E_total", tol = 1e-10, ref = -2598.79173255983051},
+  {matcher = "M031", tol = 1e-7, ref = -8621.67001207}
+]
+# k-points of X2C: those of the SCF reduced by the point group of the crystal, for the stress tensor
+# without the reduction; own mesh for a coarse mesh (HBr-x2c-kp-stress) or a shifted mesh without -k
+# for every k
+"HBr-x2c-kp-sym.inp"    = [
+  {matcher = "E_total", tol = 1e-10, ref = -2599.02363570835041},
+  {matcher = "M031", tol = 1e-7, ref = -23754.1130091}
+]
+"HBr-x2c-kp-shift.inp"  = [{matcher = "E_total", tol = 1e-10, ref = -2599.007979802644059}]
+# DFT%SOC with RELATIVISTIC%METHOD X2C: spin-orbit matrices of the X2C Hamiltonian,
+# HBr molecule and Ar crystal with k points
+"HBr-x2c-soc.inp"       = [
+  {matcher = "SOC_spin_orbit_coupling_energy", tol = 1e-6, ref = -0.00393190261934},
+  {matcher = "SOC_highest_occupied_spinor_energy_eV", tol = 1e-5, ref = -8.861624}
+]
+"HBr-x2c-soc-kp.inp"    = [{matcher = "SOC_spin_orbit_coupling_energy", tol = 1e-6, ref = -0.00393190244017}]
+"Ar2-x2c-soc-kp.inp"    = [{matcher = "SOC_spin_orbit_coupling_energy", tol = 1e-6, ref = -0.00023587208288}]
+# X2C gives no spurious levels at Gamma in fcc Ar with an all-electron basis whose contracted functions
+# are built from nearly linearly dependent primitive Gaussians
+"Ar-x2c-kp-bands.inp"   = [
+  {matcher = "MO_energy_eV_band_10_first_kpoint", tol = 1e-6, ref = 1.2716487163},
+  {matcher = "MO_energy_eV_band_14_first_kpoint", tol = 1e-6, ref = 25.2778307050}
+]
 #EOF

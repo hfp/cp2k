@@ -17,13 +17,13 @@ MODULE xas_tdp_correction
                                               Shigeta2001,&
                                               cite_reference
    USE cp_array_utils,                  ONLY: cp_1d_i_cp_type,&
-                                              cp_1d_r_p_type
+                                              cp_1d_r_cp_type
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
-   USE cp_cfm_types,                    ONLY: cp_cfm_create,&
+   USE cp_cfm_types,                    ONLY: cp_cfm_add_fm_block,&
+                                              cp_cfm_create,&
                                               cp_cfm_get_submatrix,&
                                               cp_cfm_release,&
-                                              cp_cfm_type,&
-                                              cp_fm_to_cfm
+                                              cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_copy, dbcsr_create, dbcsr_distribution_get, dbcsr_distribution_new, &
@@ -32,13 +32,13 @@ MODULE xas_tdp_correction
    USE cp_dbcsr_operations,             ONLY: copy_fm_to_dbcsr,&
                                               cp_dbcsr_sm_fm_multiply,&
                                               dbcsr_deallocate_matrix_set
+   USE cp_fm_basic_linalg,              ONLY: cp_fm_contract_AB_diag
    USE cp_fm_diag,                      ONLY: choose_eigv_solver
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_p_type,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
    USE cp_fm_types,                     ONLY: cp_fm_create,&
-                                              cp_fm_get_diag,&
                                               cp_fm_get_submatrix,&
                                               cp_fm_release,&
                                               cp_fm_to_fm,&
@@ -60,6 +60,8 @@ MODULE xas_tdp_correction
                                               section_vals_type
    USE kinds,                           ONLY: dp
    USE machine,                         ONLY: m_flush
+   USE mathconstants,                   ONLY: gaussi,&
+                                              z_one
    USE mathlib,                         ONLY: diag_complex
    USE message_passing,                 ONLY: mp_para_env_type
    USE parallel_gemm_api,               ONLY: parallel_gemm
@@ -115,7 +117,7 @@ CONTAINS
       REAL(dp)                                           :: og_hfx_frac
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: contract_coeffs_backup
       TYPE(admm_type), POINTER                           :: admm_env
-      TYPE(cp_1d_r_p_type), ALLOCATABLE, DIMENSION(:)    :: homo_evals, lumo_evals
+      TYPE(cp_1d_r_cp_type), ALLOCATABLE, DIMENSION(:)   :: homo_evals, lumo_evals
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_struct_p_type), ALLOCATABLE, &
          DIMENSION(:)                                    :: all_struct, homo_struct, lumo_struct
@@ -295,26 +297,21 @@ CONTAINS
       ALLOCATE (contract_coeffs_backup(nsgf_blk(exat), nspins*ndo_mo))
 
       DO ispin = 1, nspins
-         CALL cp_fm_struct_create(hoho_struct, para_env=para_env, context=blacs_env, &
-                                  ncol_global=nhomo(ispin), nrow_global=nhomo(ispin))
-         CALL cp_fm_struct_create(lulu_struct, para_env=para_env, context=blacs_env, &
-                                  ncol_global=nlumo(ispin), nrow_global=nlumo(ispin))
-
-         CALL cp_fm_create(hoho_work, hoho_struct)
-         CALL cp_fm_create(lulu_work, lulu_struct)
          CALL cp_fm_create(homo_work, homo_struct(ispin)%struct)
          CALL cp_fm_create(lumo_work, lumo_struct(ispin)%struct)
+         ALLOCATE (homo_evals(ispin)%array(nhomo(ispin)), lumo_evals(ispin)%array(nlumo(ispin)))
+         CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, homo_coeffs(ispin), &
+                                      homo_work, ncol=nhomo(ispin))
+         CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, lumo_coeffs(ispin), &
+                                      lumo_work, ncol=nlumo(ispin))
 
          IF (pseudo_canonical) THEN
-            !That is where we rotate the MOs to make them pseudo canonical
-            !The eigenvalues we get from the diagonalization
-
-            !The Fock matrix in the HOMO subspace
+            ! The orbital rotation requires the full Fock matrix in each subspace.
+            CALL cp_fm_struct_create(hoho_struct, para_env=para_env, context=blacs_env, &
+                                     ncol_global=nhomo(ispin), nrow_global=nhomo(ispin))
+            CALL cp_fm_create(hoho_work, hoho_struct)
             CALL cp_fm_create(hoho_fock, hoho_struct)
-            NULLIFY (homo_evals(ispin)%array)
-            ALLOCATE (homo_evals(ispin)%array(nhomo(ispin)))
-            CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, homo_coeffs(ispin), &
-                                         homo_work, ncol=nhomo(ispin))
+            CALL cp_fm_struct_release(hoho_struct)
             CALL parallel_gemm('T', 'N', nhomo(ispin), nhomo(ispin), nao, 1.0_dp, homo_coeffs(ispin), &
                                homo_work, 0.0_dp, hoho_fock)
 
@@ -323,6 +320,8 @@ CONTAINS
             CALL parallel_gemm('N', 'N', nao, nhomo(ispin), nhomo(ispin), 1.0_dp, homo_coeffs(ispin), &
                                hoho_work, 0.0_dp, homo_work)
             CALL cp_fm_to_fm(homo_work, homo_coeffs(ispin))
+            CALL cp_fm_release(hoho_work)
+            CALL cp_fm_release(hoho_fock)
 
             !overwrite the donor_state's contract coeffs with those
             contract_coeffs_backup(:, (ispin - 1)*ndo_mo + 1:ispin*ndo_mo) = &
@@ -334,11 +333,11 @@ CONTAINS
                                      n_rows=nsgf_blk(exat), n_cols=ndo_mo)
 
             !do the same for the pseudo-LUMOs
+            CALL cp_fm_struct_create(lulu_struct, para_env=para_env, context=blacs_env, &
+                                     ncol_global=nlumo(ispin), nrow_global=nlumo(ispin))
+            CALL cp_fm_create(lulu_work, lulu_struct)
             CALL cp_fm_create(lulu_fock, lulu_struct)
-            NULLIFY (lumo_evals(ispin)%array)
-            ALLOCATE (lumo_evals(ispin)%array(nlumo(ispin)))
-            CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, lumo_coeffs(ispin), &
-                                         lumo_work, ncol=nlumo(ispin))
+            CALL cp_fm_struct_release(lulu_struct)
             CALL parallel_gemm('T', 'N', nlumo(ispin), nlumo(ispin), nao, 1.0_dp, lumo_coeffs(ispin), &
                                lumo_work, 0.0_dp, lulu_fock)
 
@@ -347,34 +346,14 @@ CONTAINS
             CALL parallel_gemm('N', 'N', nao, nlumo(ispin), nlumo(ispin), 1.0_dp, lumo_coeffs(ispin), &
                                lulu_work, 0.0_dp, lumo_work)
             CALL cp_fm_to_fm(lumo_work, lumo_coeffs(ispin))
-
+            CALL cp_fm_release(lulu_work)
             CALL cp_fm_release(lulu_fock)
-            CALL cp_fm_release(hoho_fock)
-
-         ELSE !using the generalized Fock matrix diagonal elements
-
-            !Compute their Fock matrix diagonal
-            ALLOCATE (homo_evals(ispin)%array(nhomo(ispin)))
-            CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, homo_coeffs(ispin), &
-                                         homo_work, ncol=nhomo(ispin))
-            CALL parallel_gemm('T', 'N', nhomo(ispin), nhomo(ispin), nao, 1.0_dp, homo_coeffs(ispin), &
-                               homo_work, 0.0_dp, hoho_work)
-            CALL cp_fm_get_diag(hoho_work, homo_evals(ispin)%array)
-
-            ALLOCATE (lumo_evals(ispin)%array(nlumo(ispin)))
-            CALL cp_dbcsr_sm_fm_multiply(fock_matrix(ispin)%matrix, lumo_coeffs(ispin), &
-                                         lumo_work, ncol=nlumo(ispin))
-            CALL parallel_gemm('T', 'N', nlumo(ispin), nlumo(ispin), nao, 1.0_dp, lumo_coeffs(ispin), &
-                               lumo_work, 0.0_dp, lulu_work)
-            CALL cp_fm_get_diag(lulu_work, lumo_evals(ispin)%array)
-
+         ELSE
+            CALL cp_fm_contract_AB_diag(homo_coeffs(ispin), homo_work, homo_evals(ispin)%array)
+            CALL cp_fm_contract_AB_diag(lumo_coeffs(ispin), lumo_work, lumo_evals(ispin)%array)
          END IF
          CALL cp_fm_release(homo_work)
-         CALL cp_fm_release(hoho_work)
-         CALL cp_fm_struct_release(hoho_struct)
          CALL cp_fm_release(lumo_work)
-         CALL cp_fm_release(lulu_work)
-         CALL cp_fm_struct_release(lulu_struct)
 
          !Put back homo and lumo coeffs together, to fit tensor structure
          CALL cp_fm_struct_create(all_struct(ispin)%struct, para_env=para_env, context=blacs_env, &
@@ -681,7 +660,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: first_domo(2)
       TYPE(dbt_type), DIMENSION(:), INTENT(INOUT)        :: ja_X, oI_Y
       TYPE(dbt_type), DIMENSION(:, :), INTENT(INOUT)     :: mo_template
-      TYPE(cp_1d_r_p_type), DIMENSION(:), INTENT(IN)     :: homo_evals, lumo_evals
+      TYPE(cp_1d_r_cp_type), DIMENSION(:), INTENT(IN)    :: homo_evals, lumo_evals
       TYPE(donor_state_type), POINTER                    :: donor_state
       TYPE(xas_tdp_control_type), POINTER                :: xas_tdp_control
       TYPE(qs_environment_type), POINTER                 :: qs_env
@@ -1065,14 +1044,11 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'contract_AOs_to_MOs'
 
-      INTEGER                                            :: bo(2), handle, i, ispin, jspin, &
-                                                            nblk_aos, nblk_mos(2), nblk_occ(2), &
-                                                            nblk_pqX(3), nblk_ri, nblk_virt(2), &
-                                                            nspins
+      INTEGER :: bo(2), handle, i, ispin, jspin, nblk_aos, nblk_mos(2), nblk_occ(2), nblk_pqX(3), &
+         nblk_ri, nblk_virt(2), npcols, nprows, nspins
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: ao_blk_size, ao_col_dist, ao_row_dist, &
                                                             mo_dist_3, ri_blk_size, ri_dist_3
       INTEGER, DIMENSION(3)                              :: pdims
-      INTEGER, DIMENSION(:, :), POINTER                  :: mat_pgrid
       TYPE(cp_1d_i_cp_type), ALLOCATABLE, DIMENSION(:)   :: mo_blk_size, mo_col_dist, mo_row_dist
       TYPE(dbcsr_distribution_type)                      :: mat_dist
       TYPE(dbcsr_distribution_type), POINTER             :: std_mat_dist
@@ -1082,7 +1058,7 @@ CONTAINS
       TYPE(dbt_type)                                     :: jq_X, pq_X, t_mo_coeffs
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
-      NULLIFY (ao_blk_size, ao_col_dist, ao_row_dist, mo_dist_3, ri_blk_size, ri_dist_3, mat_pgrid, &
+      NULLIFY (ao_blk_size, ao_col_dist, ao_row_dist, mo_dist_3, ri_blk_size, ri_dist_3, &
                para_env, std_mat_dist)
 
       CALL timeset(routineN, handle)
@@ -1127,16 +1103,16 @@ CONTAINS
 
          !Convert the fm mo_coeffs into a dbcsr matrix and then a tensor
          CALL get_qs_env(qs_env, dbcsr_dist=std_mat_dist)
-         CALL dbcsr_distribution_get(std_mat_dist, pgrid=mat_pgrid)
+         CALL dbcsr_distribution_get(std_mat_dist, nprows=nprows, npcols=npcols)
          ALLOCATE (ao_blk_size(nblk_aos), ri_blk_size(nblk_ri))
          CALL dbt_get_info(pq_X, blk_size_1=ao_blk_size, blk_size_3=ri_blk_size)
 
          !we opt for a cyclic dist for the MOs (since they should be rather dense anyways)
          ALLOCATE (ao_row_dist(nblk_aos), mo_col_dist(ispin)%array(nblk_mos(ispin)))
-         CALL dbt_default_distvec(nblk_aos, SIZE(mat_pgrid, 1), ao_blk_size, ao_row_dist)
-         CALL dbt_default_distvec(nblk_mos(ispin), SIZE(mat_pgrid, 2), mo_blk_size(ispin)%array, &
+         CALL dbt_default_distvec(nblk_aos, nprows, ao_blk_size, ao_row_dist)
+         CALL dbt_default_distvec(nblk_mos(ispin), npcols, mo_blk_size(ispin)%array, &
                                   mo_col_dist(ispin)%array)
-         CALL dbcsr_distribution_new(mat_dist, group=para_env%get_handle(), pgrid=mat_pgrid, &
+         CALL dbcsr_distribution_new(mat_dist, template=std_mat_dist, &
                                      row_dist=ao_row_dist, col_dist=mo_col_dist(ispin)%array)
 
          CALL dbcsr_create(dbcsr_mo_coeffs, name="MO coeffs", matrix_type="N", dist=mat_dist, &
@@ -1275,9 +1251,8 @@ CONTAINS
 
       INTEGER                                            :: bo(2), handle, i, ido_mo, ind(2), natom, &
                                                             nblk_aos, nblk_mos, nblk_ri, ndo_mo, &
-                                                            pdims_2d(2), proc_id
+                                                            npcols, nprows, pdims_2d(2), proc_id
       INTEGER, DIMENSION(:), POINTER                     :: ao_row_dist, mo_row_dist, ri_col_dist
-      INTEGER, DIMENSION(:, :), POINTER                  :: mat_pgrid
       LOGICAL                                            :: found
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: pblock
       TYPE(dbcsr_distribution_type), POINTER             :: std_mat_dist
@@ -1303,7 +1278,7 @@ CONTAINS
       CALL ri_all_blocks_mm(pI_Y, xas_tdp_env%ri_inv_ex)
 
       !get standaed 2d matrix proc grid
-      CALL dbcsr_distribution_get(std_mat_dist, pgrid=mat_pgrid)
+      CALL dbcsr_distribution_get(std_mat_dist, nprows=nprows, npcols=npcols)
 
       !Loop over donor MOs of this spin
       DO ido_mo = (ispin - 1)*ndo_mo + 1, ispin*ndo_mo
@@ -1319,7 +1294,7 @@ CONTAINS
          DEALLOCATE (ri_col_dist)
 
          !preapre (oI_Y) tensor and (pI|Y) tensor in proper dist and blk sizes
-         pdims_2d(1) = SIZE(mat_pgrid, 1); pdims_2d(2) = SIZE(mat_pgrid, 2)
+         pdims_2d(1) = nprows; pdims_2d(2) = npcols
          CALL dbt_pgrid_create(para_env, pdims_2d, t_pgrid)
 
          ALLOCATE (ri_col_dist(nblk_ri), ao_row_dist(nblk_aos), mo_row_dist(nblk_mos))
@@ -1753,8 +1728,7 @@ CONTAINS
       TYPE(cp_fm_struct_type), POINTER                   :: ao_domo_struct, domo_domo_struct, &
                                                             doso_doso_struct
       TYPE(cp_fm_type)                                   :: alpha_gs_coeffs, ao_domo_work, &
-                                                            beta_gs_coeffs, domo_domo_work, &
-                                                            img_fm, real_fm
+                                                            beta_gs_coeffs, domo_domo_work
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks
       TYPE(dbcsr_type), POINTER                          :: orb_soc_x, orb_soc_y, orb_soc_z
       TYPE(mp_para_env_type), POINTER                    :: para_env
@@ -1792,8 +1766,7 @@ CONTAINS
       CALL cp_fm_create(beta_gs_coeffs, ao_domo_struct)
       CALL cp_fm_create(ao_domo_work, ao_domo_struct)
       CALL cp_fm_create(domo_domo_work, domo_domo_struct)
-      CALL cp_fm_create(real_fm, doso_doso_struct)
-      CALL cp_fm_create(img_fm, doso_doso_struct)
+      CALL cp_cfm_create(hami_cfm, doso_doso_struct, set_zero=.TRUE.)
 
       ! Put the gs_coeffs in the correct format.
       IF (xas_tdp_control%do_uks) THEN
@@ -1814,63 +1787,51 @@ CONTAINS
       CALL cp_dbcsr_sm_fm_multiply(matrix_ks(1)%matrix, alpha_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, alpha_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=real_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=1, t_firstcol=1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, 1, 1, z_one)
 
       !beta-beta block in lower right quadrant
       beta_spin = 1; IF (xas_tdp_control%do_uks .OR. xas_tdp_control%do_roks) beta_spin = 2
       CALL cp_dbcsr_sm_fm_multiply(matrix_ks(beta_spin)%matrix, beta_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, beta_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=real_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=ndo_mo + 1, t_firstcol=ndo_mo + 1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, ndo_mo + 1, ndo_mo + 1, z_one)
 
       ! Compute the SOC matrix elements and add them to the real or imaginary part of the matrix
       ! alpha-alpha block, only Hz not zero, purely imaginary, addition
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_z, alpha_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, alpha_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=img_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=1, t_firstcol=1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, 1, 1, gaussi)
 
       ! beta-beta block, only Hz not zero, purely imaginary, substraciton
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_z, beta_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, -1.0_dp, beta_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=img_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=ndo_mo + 1, t_firstcol=ndo_mo + 1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, ndo_mo + 1, ndo_mo + 1, gaussi)
 
       ! alpha-beta block, two non-zero terms in Hx and Hy
       ! Hx term, purely imaginary, addition
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_x, beta_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, alpha_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=img_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=1, t_firstcol=ndo_mo + 1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, 1, ndo_mo + 1, gaussi)
       ! Hy term, purely real, addition
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_y, beta_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, alpha_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=real_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=1, t_firstcol=ndo_mo + 1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, 1, ndo_mo + 1, z_one)
 
       ! beta-alpha block, two non-zero terms in Hx and Hy
       ! Hx term, purely imaginary, addition
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_x, alpha_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, 1.0_dp, beta_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=img_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=ndo_mo + 1, t_firstcol=1)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, ndo_mo + 1, 1, gaussi)
       ! Hy term, purely real, substraction
       CALL cp_dbcsr_sm_fm_multiply(orb_soc_y, alpha_gs_coeffs, ao_domo_work, ncol=ndo_mo)
       CALL parallel_gemm('T', 'N', ndo_mo, ndo_mo, nao, -1.0_dp, beta_gs_coeffs, ao_domo_work, 0.0_dp, &
                          domo_domo_work)
-      CALL cp_fm_to_fm_submat(msource=domo_domo_work, mtarget=real_fm, nrow=ndo_mo, ncol=ndo_mo, &
-                              s_firstrow=1, s_firstcol=1, t_firstrow=ndo_mo + 1, t_firstcol=1)
-
-      ! Cast everything in complex fm format
-      CALL cp_cfm_create(hami_cfm, doso_doso_struct)
-      CALL cp_fm_to_cfm(real_fm, img_fm, hami_cfm)
+      CALL cp_cfm_add_fm_block(domo_domo_work, hami_cfm, ndo_mo + 1, 1, z_one)
 
       ! And diagonalize. Since tiny matrix (6x6), diagonalize locally
       ALLOCATE (evals(ndo_so), evecs(ndo_so, ndo_so), hami(ndo_so, ndo_so))
@@ -1906,8 +1867,6 @@ CONTAINS
       CALL cp_fm_release(beta_gs_coeffs)
       CALL cp_fm_release(ao_domo_work)
       CALL cp_fm_release(domo_domo_work)
-      CALL cp_fm_release(real_fm)
-      CALL cp_fm_release(img_fm)
 
       CALL cp_cfm_release(hami_cfm)
 

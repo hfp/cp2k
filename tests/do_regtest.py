@@ -137,21 +137,25 @@ async def main() -> None:
         print(f"Error: Work base dir must not be relative to cp2k/tests dir.")
         sys.exit(1)
     print("Copying test files ...", end="")
-    shutil.copytree(cfg.cp2k_root / "tests", cfg.work_base_dir)
+    shutil.copytree(cfg.cp2k_root / "tests", cfg.work_base_dir, symlinks=True)
     print(" done")
 
     batches: List[Batch] = []
 
-    # Read UNIT_TESTS.
+    # Perform unittests when CMake option CP2K_INSTALL_UNITTESTS is ON (CMake will generate the
+    # unit_tests_{version}.txt listing the name of the binaries) and skip_unittests is not set.
+    unit_tests_fn = cfg.binary_dir / f"unit_tests_{cfg.version}.txt"
     if not cfg.skip_unittests:
-        unit_tests_fn = cfg.cp2k_root / "tests" / "UNIT_TESTS"
-        for line in unit_tests_fn.read_text(encoding="utf8").split("\n"):
-            line = line.split("#", 1)[0].strip()
-            if line:
-                batch = Batch(f"UNIT/{line}", cfg)
-                batch.workdir.mkdir(parents=True)
-                batch.unittests.append(Unittest(line.split()[0], batch.workdir))
-                batches.append(batch)
+        if unit_tests_fn.is_file():
+            for line in unit_tests_fn.read_text(encoding="utf8").split("\n"):
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    batch = Batch(f"UNIT/{line}", cfg)
+                    batch.workdir.mkdir(parents=True)
+                    batch.unittests.append(Unittest(line.split()[0], batch.workdir))
+                    batches.append(batch)
+        else:
+            print(f"Warning: Could not find {unit_tests_fn}, skipping unittests.")
 
     # Read TEST_DIRS.
     if not cfg.skip_regtests:
@@ -526,7 +530,8 @@ class Cp2kShell:
         self._child: Optional[Process] = None
 
     async def stop(self, force: bool = False) -> None:
-        assert self._child
+        if self._child is None:
+            return
         if self._child.returncode is None:
             if force:
                 try:
@@ -535,19 +540,20 @@ class Cp2kShell:
                     pass
             else:
                 # Let CP2K finalize MPI and release launcher resources.
-                try:
-                    await self.sendline("EXIT")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                await self.sendline("EXIT")
         await self._child.communicate()  # Read output to prevent a zombie process.
         self._child = None
 
-    async def start(self) -> None:
-        assert self._child is None
+    async def start(self, output: Optional[TextIO] = None) -> None:
+        if self._child is not None:
+            return
         self._child = await self.cfg.launch_exe("cp2k", "--shell", cwd=self.workdir)
-        await self.ready()
+        await self.ready(output)
         await self.sendline("HARSH")  # With harsh mode any error leads to an abort.
-        await self.ready()
+        await self.ready(output)
+        if output:
+            output.seek(0)
+            output.truncate()
 
     async def sendline(self, line: str) -> None:
         if self.cfg.debug:
@@ -555,10 +561,10 @@ class Cp2kShell:
         assert len(line) < 1024  # input buffer size
         assert self._child and self._child.stdin
         data = (line + "\n").encode("utf8")
-        self._child.stdin.write(data)
         try:
+            self._child.stdin.write(data)
             await asyncio.wait_for(self._child.stdin.drain(), timeout=self.cfg.timeout)
-        except ConnectionResetError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
 
     async def readline(self) -> str:
@@ -576,7 +582,7 @@ class Cp2kShell:
             if line == "":
                 assert self._child
                 await self._child.wait()  # child crashed - get return code
-                return
+                raise EOFError("CP2K shell exited prematurely.")
             elif line == "* READY\n":
                 return  # task finished nominally
             elif output:
@@ -619,7 +625,13 @@ async def run_unittests(batch: Batch, cfg: Config) -> List[TestResult]:
     results: List[TestResult] = []
     for test in batch.unittests:
         start_time = time.perf_counter()
-        child = await cfg.launch_exe(test.name, str(cfg.cp2k_root), cwd=batch.workdir)
+        # Only grid_unittest requires the CP2K root directory as argument
+        if test.name == "grid_unittest":
+            child = await cfg.launch_exe(
+                test.name, str(cfg.cp2k_root), cwd=batch.workdir
+            )
+        else:
+            child = await cfg.launch_exe(test.name, cwd=batch.workdir)
         output, returncode, timed_out = await wait_for_child_process(child, cfg.timeout)
         duration = time.perf_counter() - start_time
         test.out_path.write_bytes(output)
@@ -649,25 +661,27 @@ async def run_regtests(batch: Batch, cfg: Config) -> List[TestResult]:
 # ======================================================================================
 async def run_regtests_keepalive(batch: Batch, cfg: Config) -> List[TestResult]:
     shell = Cp2kShell(cfg, batch.workdir)
-    await shell.start()
 
     results: List[TestResult] = []
     for test in batch.regtests:
         start_time = time.perf_counter()
         start_dirsize = dirsize(batch.workdir)
-        await shell.sendline(f"RUN {test.inp_fn} __STD_OUT__")
+        timed_out = False
+        returncode = 0
         with open(test.out_path, "wt", encoding="utf8", errors="replace") as fh:
             try:
+                await asyncio.wait_for(shell.start(fh), timeout=cfg.timeout)
+                start_time = time.perf_counter()
+                await shell.sendline(f"RUN {test.inp_fn} __STD_OUT__")
                 await asyncio.wait_for(shell.ready(fh), timeout=cfg.timeout)
-                timed_out = False
-                returncode = shell.returncode()
             except asyncio.TimeoutError:
                 timed_out = True
                 returncode = -9
+            except EOFError:
+                returncode = shell.returncode() or 1
 
         if returncode != 0:
             await shell.stop(force=timed_out)
-            await shell.start()
         duration = time.perf_counter() - start_time
         output_size = dirsize(batch.workdir) - start_dirsize
         results += eval_regtest(

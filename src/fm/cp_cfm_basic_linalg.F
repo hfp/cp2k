@@ -40,6 +40,7 @@ MODULE cp_cfm_basic_linalg
              cp_cfm_column_scale, &
              cp_cfm_gemm, &
              cp_cfm_get_diag, &
+             cp_cfm_hermitian_part, &
              cp_cfm_lu_decompose, &
              cp_cfm_lu_invert, &
              cp_cfm_norm, &
@@ -49,6 +50,7 @@ MODULE cp_cfm_basic_linalg
              cp_cfm_schur_product, &
              cp_cfm_schur_product_cc, &
              cp_cfm_solve, &
+             cp_cfm_contract_AB_diag, &
              cp_cfm_trace, &
              cp_cfm_transpose, &
              cp_cfm_triangular_invert, &
@@ -899,6 +901,40 @@ CONTAINS
    END SUBROUTINE cp_cfm_lu_invert
 
 ! **************************************************************************************************
+!> \brief Contract matching distributed columns to obtain the real part of diag(A^H B).
+!> \param A left matrix
+!> \param B right matrix with the same dimensions as A
+!> \param diag replicated result for SIZE(diag) consecutive columns
+!> \param first_col first global column to contract (default 1)
+!> \note Each rank pairs entries by local index. A and B must use the same BLACS process grid,
+!>       block sizes and source process.
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_contract_AB_diag(A, B, diag, first_col)
+      TYPE(cp_cfm_type), INTENT(IN)                      :: A, B
+      REAL(KIND=dp), CONTIGUOUS, INTENT(OUT)             :: diag(:)
+      INTEGER, INTENT(IN), OPTIONAL                      :: first_col
+
+      INTEGER                                            :: first, i, j, ncol_local, nrow_local
+      INTEGER, POINTER                                   :: col_indices(:)
+
+      first = 1
+      IF (PRESENT(first_col)) first = first_col
+      CPASSERT(first >= 1)
+      CPASSERT(SIZE(diag) <= A%matrix_struct%ncol_global - first + 1)
+      CPASSERT(cp_fm_struct_equivalent(A%matrix_struct, B%matrix_struct))
+      IF (SIZE(diag) == 0) RETURN
+
+      CALL cp_cfm_get_info(A, nrow_local=nrow_local, ncol_local=ncol_local, col_indices=col_indices)
+      diag = 0.0_dp
+      DO j = 1, ncol_local
+         i = col_indices(j) - first + 1
+         IF (i < 1 .OR. i > SIZE(diag)) CYCLE
+         diag(i) = REAL(DOT_PRODUCT(A%local_data(:nrow_local, j), B%local_data(:nrow_local, j)), dp)
+      END DO
+      CALL A%matrix_struct%para_env%sum(diag)
+   END SUBROUTINE cp_cfm_contract_AB_diag
+
+! **************************************************************************************************
 !> \brief By default, returns the trace of matrix_a^T matrix_b, i.e
 !>      sum_{i,j}(matrix_a(i,j)*matrix_b(i,j)) .
 !> \param matrix_a a complex matrix
@@ -909,8 +945,8 @@ CONTAINS
 !> \par History
 !>    * 09.2017 created [Sergey Chulkov]
 !> \author Sergey Chulkov
-!> \note
-!>      Based on the subroutine cp_fm_trace(). Note the transposition of matrix_a!
+!> \note As in cp_fm_trace, each rank pairs entries by local index. Both matrices must use
+!>       the same BLACS process grid, block sizes and source process.
 ! **************************************************************************************************
    SUBROUTINE cp_cfm_trace(matrix_a, matrix_b, trace, conjugate_a, local)
       TYPE(cp_cfm_type), INTENT(IN)                      :: matrix_a, matrix_b
@@ -1410,6 +1446,29 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE cp_cfm_uplo_to_full
+
+! **************************************************************************************************
+!> \brief Replaces a complex matrix by its Hermitian part, matrix = (matrix + matrix^H)/2.
+!> \param matrix square matrix, overwritten by its Hermitian part
+!> \param workspace matrix of the same structure, overwritten by matrix^H
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_hermitian_part(matrix, workspace)
+
+      TYPE(cp_cfm_type), INTENT(IN)                      :: matrix, workspace
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_cfm_hermitian_part'
+
+      INTEGER                                            :: handle
+
+      CALL timeset(routineN, handle)
+
+      CALL cp_cfm_transpose(matrix, 'C', workspace)
+      CALL cp_cfm_scale_and_add(CMPLX(0.5_dp, 0.0_dp, KIND=dp), matrix, &
+                                CMPLX(0.5_dp, 0.0_dp, KIND=dp), workspace)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE cp_cfm_hermitian_part
 
 ! **************************************************************************************************
 !> \brief find the norm of each column norm_{j}= sqrt( \sum_{i} A_{ij}*conjg(A_{ij}) )

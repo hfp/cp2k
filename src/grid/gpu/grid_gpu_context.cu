@@ -24,6 +24,7 @@ extern "C" {
 #include "../common/grid_basis_set.h"
 #include "../common/grid_constants.h"
 #include "../common/grid_library.h"
+#include "../common/grid_sphere_cache.h"
 }
 
 #include "grid_gpu_context.h"
@@ -359,7 +360,7 @@ extern "C" void grid_gpu_create_task_list(
     } else {
       // Points within the cutoff radius of the center (grid_sphere_cache.h).
       tasks_host[i].radius = grid_sphere_cutoff(tasks_host[i].radius,
-                                                grid_sphere_spacing(grid.dh()));
+                                                (const double (*)[3])grid.dh());
       tasks_host[i].discrete_radius =
           grid_gpu_backend::compute_cube_properties<double, double3, false>(
               tasks_host[i].radius, grid.dh(), grid.dh_inv(),

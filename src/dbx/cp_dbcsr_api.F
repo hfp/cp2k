@@ -11,14 +11,14 @@ MODULE cp_dbcsr_api
         dbcsr_complete_redistribute_prv => dbcsr_complete_redistribute, &
         dbcsr_convert_offsets_to_sizes, dbcsr_convert_sizes_to_offsets, &
         dbcsr_copy_prv => dbcsr_copy, dbcsr_create_prv => dbcsr_create, &
-        dbcsr_desymmetrize_prv => dbcsr_desymmetrize, dbcsr_distribute_prv => dbcsr_distribute, &
-        dbcsr_distribution_get_num_images, dbcsr_distribution_get_prv => dbcsr_distribution_get, &
+        dbcsr_desymmetrize_prv => dbcsr_desymmetrize, dbcsr_distribution_get_num_images, &
+        dbcsr_distribution_get_prv => dbcsr_distribution_get, &
         dbcsr_distribution_hold_prv => dbcsr_distribution_hold, &
         dbcsr_distribution_new_prv => dbcsr_distribution_new, &
         dbcsr_distribution_release_prv => dbcsr_distribution_release, &
-        dbcsr_distribution_type_prv => dbcsr_distribution_type, dbcsr_dot_prv => dbcsr_dot, &
-        dbcsr_filter_prv => dbcsr_filter, dbcsr_finalize_lib, &
-        dbcsr_finalize_prv => dbcsr_finalize, dbcsr_get_block_p_prv => dbcsr_get_block_p, &
+        dbcsr_distribution_type_prv => dbcsr_distribution_type, dbcsr_filter_prv => dbcsr_filter, &
+        dbcsr_finalize_lib, dbcsr_finalize_prv => dbcsr_finalize, &
+        dbcsr_get_block_p_prv => dbcsr_get_block_p, &
         dbcsr_get_data_size_prv => dbcsr_get_data_size, dbcsr_get_default_config, &
         dbcsr_get_info_prv => dbcsr_get_info, dbcsr_get_matrix_type_prv => dbcsr_get_matrix_type, &
         dbcsr_get_num_blocks_prv => dbcsr_get_num_blocks, &
@@ -33,17 +33,18 @@ MODULE cp_dbcsr_api
         dbcsr_mp_grid_setup_prv => dbcsr_mp_grid_setup, dbcsr_multiply_prv => dbcsr_multiply, &
         dbcsr_no_transpose, dbcsr_print_config, dbcsr_print_statistics, &
         dbcsr_put_block_prv => dbcsr_put_block, dbcsr_release_prv => dbcsr_release, &
-        dbcsr_replicate_all_prv => dbcsr_replicate_all, &
         dbcsr_reserve_blocks_prv => dbcsr_reserve_blocks, dbcsr_reset_randmat_seed, &
         dbcsr_run_tests, dbcsr_scale_prv => dbcsr_scale, dbcsr_set_config, &
-        dbcsr_set_prv => dbcsr_set, dbcsr_sum_replicated_prv => dbcsr_sum_replicated, &
-        dbcsr_test_mm, dbcsr_transpose, dbcsr_transposed_prv => dbcsr_transposed, &
-        dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, dbcsr_type_prv => dbcsr_type, &
-        dbcsr_type_real_8, dbcsr_type_symmetric, dbcsr_valid_index_prv => dbcsr_valid_index, &
+        dbcsr_set_prv => dbcsr_set, dbcsr_test_mm, dbcsr_transpose, &
+        dbcsr_transposed_prv => dbcsr_transposed, dbcsr_type_antisymmetric, &
+        dbcsr_type_no_symmetry, dbcsr_type_prv => dbcsr_type, dbcsr_type_real_8, &
+        dbcsr_type_symmetric, dbcsr_valid_index_prv => dbcsr_valid_index, &
         dbcsr_verify_matrix_prv => dbcsr_verify_matrix, dbcsr_work_create_prv => dbcsr_work_create
    USE dbm_api,                         ONLY: &
-        dbm_add, dbm_clear, dbm_copy, dbm_create, dbm_distribution_new, dbm_distribution_obj, &
-        dbm_iterator, dbm_redistribute, dbm_scale, dbm_type, dbm_zero
+        dbm_add, dbm_clear, dbm_copy, dbm_create, dbm_create_from_template, dbm_distribution_get, &
+        dbm_distribution_hold, dbm_distribution_new, dbm_distribution_obj, &
+        dbm_distribution_release, dbm_get_name, dbm_is_created, dbm_iterator, dbm_redistribute, &
+        dbm_scale, dbm_set, dbm_transpose, dbm_type
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE message_passing,                 ONLY: mp_comm_type
@@ -125,18 +126,12 @@ MODULE cp_dbcsr_api
    PUBLIC :: dbcsr_verify_matrix
    PUBLIC :: dbcsr_finalize
 
-   ! replication
-   PUBLIC :: dbcsr_replicate_all
-   PUBLIC :: dbcsr_sum_replicated
-   PUBLIC :: dbcsr_distribute
-
    ! misc
    PUBLIC :: dbcsr_distribution_get_num_images
    PUBLIC :: dbcsr_convert_offsets_to_sizes
    PUBLIC :: dbcsr_convert_sizes_to_offsets
    PUBLIC :: dbcsr_run_tests
    PUBLIC :: dbcsr_test_mm
-   PUBLIC :: dbcsr_dot_threadsafe
 
    TYPE dbcsr_p_type
       TYPE(dbcsr_type), POINTER :: matrix => Null()
@@ -227,8 +222,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_add_prv(matrix_a%dbcsr, matrix_b%dbcsr, alpha_scalar, beta_scalar)
       ELSE
-         IF (alpha_scalar /= 1.0_dp .OR. beta_scalar /= 1.0_dp) CPABORT("Not yet implemented for DBM.")
-         CALL dbm_add(matrix_a%dbm, matrix_b%dbm)
+         CALL dbm_add(matrix_a%dbm, matrix_b%dbm, alpha=alpha_scalar, beta=beta_scalar)
       END IF
    END SUBROUTINE dbcsr_add
 
@@ -268,22 +262,26 @@ CONTAINS
 !> \param matrix_a ...
 !> \param name ...
 !> \param keep_sparsity ...
-!> \param keep_imaginary ...
 ! **************************************************************************************************
-   SUBROUTINE dbcsr_copy(matrix_b, matrix_a, name, keep_sparsity, keep_imaginary)
+   SUBROUTINE dbcsr_copy(matrix_b, matrix_a, name, keep_sparsity)
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_b
       TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a
       CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: name
-      LOGICAL, INTENT(IN), OPTIONAL                      :: keep_sparsity, keep_imaginary
+      LOGICAL, INTENT(IN), OPTIONAL                      :: keep_sparsity
 
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_copy_prv(matrix_b%dbcsr, matrix_a%dbcsr, name=name, &
-                             keep_sparsity=keep_sparsity, keep_imaginary=keep_imaginary)
+                             keep_sparsity=keep_sparsity)
       ELSE
-         IF (PRESENT(name) .OR. PRESENT(keep_sparsity) .OR. PRESENT(keep_imaginary)) THEN
-            CPABORT("Not yet implemented for DBM.")
+         IF (.NOT. dbm_is_created(matrix_b%dbm)) THEN
+            IF (PRESENT(name)) THEN
+               CALL dbm_create_from_template(matrix_b%dbm, name=name, template=matrix_a%dbm)
+            ELSE
+               CALL dbm_create_from_template(matrix_b%dbm, name=dbm_get_name(matrix_a%dbm), &
+                                             template=matrix_a%dbm)
+            END IF
          END IF
-         CALL dbm_copy(matrix_b%dbm, matrix_a%dbm)
+         CALL dbm_copy(matrix_b%dbm, matrix_a%dbm, name=name, keep_sparsity=keep_sparsity)
       END IF
    END SUBROUTINE dbcsr_copy
 
@@ -296,29 +294,31 @@ CONTAINS
 !> \param row_blk_size ...
 !> \param col_blk_size ...
 !> \param reuse_arrays ...
-!> \param mutable_work ...
 ! **************************************************************************************************
    SUBROUTINE dbcsr_create_new(matrix, name, dist, matrix_type, row_blk_size, col_blk_size, &
-                               reuse_arrays, mutable_work)
+                               reuse_arrays)
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
       CHARACTER(LEN=*), INTENT(IN)                       :: name
       TYPE(dbcsr_distribution_type), INTENT(IN)          :: dist
       CHARACTER, INTENT(IN)                              :: matrix_type
       INTEGER, CONTIGUOUS, DIMENSION(:), INTENT(INOUT), &
          POINTER                                         :: row_blk_size, col_blk_size
-      LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays, mutable_work
+      LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays
 
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_create_prv(matrix=matrix%dbcsr, name=name, dist=dist%dbcsr, &
                                matrix_type=matrix_type, row_blk_size=row_blk_size, &
                                col_blk_size=col_blk_size, nze=0, data_type=dbcsr_type_real_8, &
-                               reuse_arrays=reuse_arrays, mutable_work=mutable_work)
+                               reuse_arrays=reuse_arrays)
       ELSE
-         IF (matrix_type /= dbcsr_type_no_symmetry .OR. PRESENT(reuse_arrays) .OR. PRESENT(mutable_work)) THEN
+         IF (matrix_type /= dbcsr_type_no_symmetry) THEN
             CPABORT("Not yet implemented for DBM.")
          END IF
          CALL dbm_create(matrix=matrix%dbm, name=name, dist=dist%dbm, &
                          row_block_sizes=row_blk_size, col_block_sizes=col_blk_size)
+         IF (PRESENT(reuse_arrays)) THEN
+            IF (reuse_arrays) DEALLOCATE (row_blk_size, col_blk_size)
+         END IF
       END IF
    END SUBROUTINE dbcsr_create_new
 
@@ -332,10 +332,9 @@ CONTAINS
 !> \param row_blk_size ...
 !> \param col_blk_size ...
 !> \param reuse_arrays ...
-!> \param mutable_work ...
 ! **************************************************************************************************
    SUBROUTINE dbcsr_create_template(matrix, name, template, dist, matrix_type, &
-                                    row_blk_size, col_blk_size, reuse_arrays, mutable_work)
+                                    row_blk_size, col_blk_size, reuse_arrays)
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
       CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: name
       TYPE(dbcsr_type), INTENT(IN)                       :: template
@@ -344,21 +343,19 @@ CONTAINS
       CHARACTER, INTENT(IN), OPTIONAL                    :: matrix_type
       INTEGER, CONTIGUOUS, DIMENSION(:), INTENT(INOUT), &
          OPTIONAL, POINTER                               :: row_blk_size, col_blk_size
-      LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays, mutable_work
+      LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays
 
       IF (USE_DBCSR_BACKEND) THEN
          IF (PRESENT(dist)) THEN
             CALL dbcsr_create_prv(matrix=matrix%dbcsr, name=name, template=template%dbcsr, &
                                   dist=dist%dbcsr, matrix_type=matrix_type, &
                                   row_blk_size=row_blk_size, col_blk_size=col_blk_size, &
-                                  nze=0, data_type=dbcsr_type_real_8, reuse_arrays=reuse_arrays, &
-                                  mutable_work=mutable_work)
+                                  nze=0, data_type=dbcsr_type_real_8, reuse_arrays=reuse_arrays)
          ELSE
             CALL dbcsr_create_prv(matrix=matrix%dbcsr, name=name, template=template%dbcsr, &
                                   matrix_type=matrix_type, &
                                   row_blk_size=row_blk_size, col_blk_size=col_blk_size, &
-                                  nze=0, data_type=dbcsr_type_real_8, reuse_arrays=reuse_arrays, &
-                                  mutable_work=mutable_work)
+                                  nze=0, data_type=dbcsr_type_real_8, reuse_arrays=reuse_arrays)
          END IF
       ELSE
          CPABORT("Not yet implemented for DBM.")
@@ -383,26 +380,11 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief ...
-!> \param matrix ...
-! **************************************************************************************************
-   SUBROUTINE dbcsr_distribute(matrix)
-      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
-
-      IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_distribute_prv(matrix%dbcsr)
-      ELSE
-         CPABORT("Not yet implemented for DBM.")
-      END IF
-   END SUBROUTINE dbcsr_distribute
-
-! **************************************************************************************************
-!> \brief ...
 !> \param dist ...
 !> \param row_dist ...
 !> \param col_dist ...
 !> \param nrows ...
 !> \param ncols ...
-!> \param has_threads ...
 !> \param group ...
 !> \param mynode ...
 !> \param numnodes ...
@@ -410,30 +392,34 @@ CONTAINS
 !> \param npcols ...
 !> \param myprow ...
 !> \param mypcol ...
-!> \param pgrid ...
 !> \param subgroups_defined ...
 !> \param prow_group ...
 !> \param pcol_group ...
 ! **************************************************************************************************
-   SUBROUTINE dbcsr_distribution_get(dist, row_dist, col_dist, nrows, ncols, has_threads, &
+   SUBROUTINE dbcsr_distribution_get(dist, row_dist, col_dist, nrows, ncols, &
                                      group, mynode, numnodes, nprows, npcols, myprow, mypcol, &
-                                     pgrid, subgroups_defined, prow_group, pcol_group)
+                                     subgroups_defined, prow_group, pcol_group)
       TYPE(dbcsr_distribution_type), INTENT(IN)          :: dist
       INTEGER, DIMENSION(:), OPTIONAL, POINTER           :: row_dist, col_dist
-      INTEGER, INTENT(OUT), OPTIONAL                     :: nrows, ncols
-      LOGICAL, INTENT(OUT), OPTIONAL                     :: has_threads
-      INTEGER, INTENT(OUT), OPTIONAL                     :: group, mynode, numnodes, nprows, npcols, &
-                                                            myprow, mypcol
-      INTEGER, DIMENSION(:, :), OPTIONAL, POINTER        :: pgrid
+      INTEGER, INTENT(OUT), OPTIONAL                     :: nrows, ncols, group, mynode, numnodes, &
+                                                            nprows, npcols, myprow, mypcol
       LOGICAL, INTENT(OUT), OPTIONAL                     :: subgroups_defined
       INTEGER, INTENT(OUT), OPTIONAL                     :: prow_group, pcol_group
 
       IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_distribution_get_prv(dist%dbcsr, row_dist, col_dist, nrows, ncols, has_threads, &
-                                         group, mynode, numnodes, nprows, npcols, myprow, mypcol, &
-                                         pgrid, subgroups_defined, prow_group, pcol_group)
+         CALL dbcsr_distribution_get_prv(dist%dbcsr, row_dist=row_dist, col_dist=col_dist, &
+                                         nrows=nrows, ncols=ncols, group=group, mynode=mynode, &
+                                         numnodes=numnodes, nprows=nprows, npcols=npcols, &
+                                         myprow=myprow, mypcol=mypcol, &
+                                         subgroups_defined=subgroups_defined, &
+                                         prow_group=prow_group, pcol_group=pcol_group)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_distribution_get(dist%dbm, row_dist=row_dist, col_dist=col_dist, &
+                                   nrows=nrows, ncols=ncols, group=group, mynode=mynode, &
+                                   numnodes=numnodes, nprows=nprows, npcols=npcols, &
+                                   myprow=myprow, mypcol=mypcol, &
+                                   prow_group=prow_group, pcol_group=pcol_group)
+         IF (PRESENT(subgroups_defined)) subgroups_defined = .TRUE.
       END IF
    END SUBROUTINE dbcsr_distribution_get
 
@@ -447,7 +433,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_distribution_hold_prv(dist%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_distribution_hold(dist%dbm)
       END IF
    END SUBROUTINE dbcsr_distribution_hold
 
@@ -456,38 +442,46 @@ CONTAINS
 !> \param dist ...
 !> \param template ...
 !> \param group ...
-!> \param pgrid ...
 !> \param row_dist ...
 !> \param col_dist ...
 !> \param reuse_arrays ...
 ! **************************************************************************************************
-   SUBROUTINE dbcsr_distribution_new(dist, template, group, pgrid, row_dist, col_dist, reuse_arrays)
+   SUBROUTINE dbcsr_distribution_new(dist, template, group, row_dist, col_dist, reuse_arrays)
       TYPE(dbcsr_distribution_type), INTENT(OUT)         :: dist
       TYPE(dbcsr_distribution_type), INTENT(IN), &
          OPTIONAL                                        :: template
       INTEGER, INTENT(IN), OPTIONAL                      :: group
-      INTEGER, DIMENSION(:, :), OPTIONAL, POINTER        :: pgrid
       INTEGER, CONTIGUOUS, DIMENSION(:), INTENT(INOUT), &
          POINTER                                         :: row_dist, col_dist
       LOGICAL, INTENT(IN), OPTIONAL                      :: reuse_arrays
 
+      INTEGER                                            :: my_group
       TYPE(mp_comm_type)                                 :: mp_comm
 
       IF (USE_DBCSR_BACKEND) THEN
          IF (PRESENT(template)) THEN
-            CALL dbcsr_distribution_new_prv(dist%dbcsr, template%dbcsr, group, pgrid, &
-                                            row_dist, col_dist, reuse_arrays)
+            CALL dbcsr_distribution_new_prv(dist%dbcsr, template%dbcsr, group=group, &
+                                            row_dist=row_dist, col_dist=col_dist, &
+                                            reuse_arrays=reuse_arrays)
          ELSE
-            CALL dbcsr_distribution_new_prv(dist%dbcsr, group=group, pgrid=pgrid, &
+            CALL dbcsr_distribution_new_prv(dist%dbcsr, group=group, &
                                             row_dist=row_dist, col_dist=col_dist, &
                                             reuse_arrays=reuse_arrays)
          END IF
       ELSE
-         IF (.NOT. PRESENT(group)) THEN
-            CPABORT("Not yet implemented for DBM.")
+         IF (PRESENT(template)) THEN
+            CALL dbm_distribution_get(template%dbm, group=my_group)
+            IF (PRESENT(group)) my_group = group
+            CALL mp_comm%set_handle(my_group)
+         ELSE
+            CPASSERT(PRESENT(group))
+            CALL mp_comm%set_handle(group)
          END IF
-         CALL mp_comm%set_handle(group)
-         CALL dbm_distribution_new(dist%dbm, mp_comm, row_dist_block=row_dist, col_dist_block=col_dist)
+         CALL dbm_distribution_new(dist%dbm, mp_comm, row_dist_block=row_dist, &
+                                   col_dist_block=col_dist)
+         IF (PRESENT(reuse_arrays)) THEN
+            IF (reuse_arrays) DEALLOCATE (row_dist, col_dist)
+         END IF
       END IF
    END SUBROUTINE dbcsr_distribution_new
 
@@ -501,7 +495,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_distribution_release_prv(dist%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_distribution_release(dist%dbm)
       END IF
    END SUBROUTINE dbcsr_distribution_release
 
@@ -794,7 +788,6 @@ CONTAINS
 !> \param row ...
 !> \param column ...
 !> \param block ...
-!> \param block_number_argument_has_been_removed ...
 !> \param row_size ...
 !> \param col_size ...
 !> \param row_offset ...
@@ -802,21 +795,17 @@ CONTAINS
 !> \param transposed ...
 ! **************************************************************************************************
    SUBROUTINE dbcsr_iterator_next_block(iterator, row, column, block, &
-                                        block_number_argument_has_been_removed, &
                                         row_size, col_size, &
                                         row_offset, col_offset, transposed)
       TYPE(dbcsr_iterator_type), INTENT(INOUT)           :: iterator
       INTEGER, INTENT(OUT), OPTIONAL                     :: row, column
       REAL(KIND=dp), DIMENSION(:, :), OPTIONAL, POINTER  :: block
-      LOGICAL, OPTIONAL :: block_number_argument_has_been_removed
       INTEGER, INTENT(OUT), OPTIONAL                     :: row_size, col_size, row_offset, &
                                                             col_offset
       LOGICAL, INTENT(OUT), OPTIONAL                     :: transposed
 
       INTEGER                                            :: my_column, my_row
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: my_block
-
-      CPASSERT(.NOT. PRESENT(block_number_argument_has_been_removed))
 
       IF (USE_DBCSR_BACKEND) THEN
          IF (PRESENT(transposed)) THEN
@@ -841,17 +830,13 @@ CONTAINS
 !> \brief ...
 !> \param iterator ...
 !> \param matrix ...
-!> \param dynamic ...
-!> \param dynamic_byrows ...
 ! **************************************************************************************************
-   SUBROUTINE dbcsr_iterator_start(iterator, matrix, dynamic, dynamic_byrows)
+   SUBROUTINE dbcsr_iterator_start(iterator, matrix)
       TYPE(dbcsr_iterator_type), INTENT(OUT)             :: iterator
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
-      LOGICAL, INTENT(IN), OPTIONAL                      :: dynamic, dynamic_byrows
 
       IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_iterator_start_prv(iterator%dbcsr, matrix%dbcsr, &
-                                       dynamic=dynamic, dynamic_byrows=dynamic_byrows)
+         CALL dbcsr_iterator_start_prv(iterator%dbcsr, matrix%dbcsr)
       ELSE
          CPABORT("Not yet implemented for DBM.")
       END IF
@@ -862,18 +847,13 @@ CONTAINS
 !>        When invoking this routine, the caller promises not to modify the returned blocks.
 !> \param iterator ...
 !> \param matrix ...
-!> \param dynamic ...
-!> \param dynamic_byrows ...
 ! **************************************************************************************************
-   SUBROUTINE dbcsr_iterator_readonly_start(iterator, matrix, dynamic, dynamic_byrows)
+   SUBROUTINE dbcsr_iterator_readonly_start(iterator, matrix)
       TYPE(dbcsr_iterator_type), INTENT(OUT)             :: iterator
       TYPE(dbcsr_type), INTENT(IN)                       :: matrix
-      LOGICAL, INTENT(IN), OPTIONAL                      :: dynamic, dynamic_byrows
 
       IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_iterator_start_prv(iterator%dbcsr, matrix%dbcsr, &
-                                       dynamic=dynamic, dynamic_byrows=dynamic_byrows, &
-                                       read_only=.TRUE.)
+         CALL dbcsr_iterator_start_prv(iterator%dbcsr, matrix%dbcsr, read_only=.TRUE.)
       ELSE
          CPABORT("Not yet implemented for DBM.")
       END IF
@@ -903,7 +883,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_mp_grid_setup_prv(dist%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         ! Does not apply to DBM.
       END IF
    END SUBROUTINE dbcsr_mp_grid_setup
 
@@ -916,35 +896,25 @@ CONTAINS
 !> \param matrix_b ...
 !> \param beta ...
 !> \param matrix_c ...
-!> \param first_row ...
-!> \param last_row ...
-!> \param first_column ...
-!> \param last_column ...
-!> \param first_k ...
-!> \param last_k ...
 !> \param retain_sparsity ...
 !> \param filter_eps ...
 !> \param flop ...
 ! **************************************************************************************************
    SUBROUTINE dbcsr_multiply(transa, transb, alpha, matrix_a, matrix_b, beta, &
-                             matrix_c, first_row, last_row, &
-                             first_column, last_column, first_k, last_k, &
-                             retain_sparsity, filter_eps, flop)
+                             matrix_c, retain_sparsity, filter_eps, flop)
       CHARACTER(LEN=1), INTENT(IN)                       :: transa, transb
       REAL(KIND=dp), INTENT(IN)                          :: alpha
       TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a, matrix_b
       REAL(KIND=dp), INTENT(IN)                          :: beta
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_c
-      INTEGER, INTENT(IN), OPTIONAL                      :: first_row, last_row, first_column, &
-                                                            last_column, first_k, last_k
       LOGICAL, INTENT(IN), OPTIONAL                      :: retain_sparsity
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: filter_eps
       INTEGER(int_8), INTENT(OUT), OPTIONAL              :: flop
 
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_multiply_prv(transa, transb, alpha, matrix_a%dbcsr, matrix_b%dbcsr, beta, &
-                                 matrix_c%dbcsr, first_row, last_row, first_column, last_column, &
-                                 first_k, last_k, retain_sparsity, filter_eps=filter_eps, flop=flop)
+                                 matrix_c%dbcsr, retain_sparsity=retain_sparsity, &
+                                 filter_eps=filter_eps, flop=flop)
       ELSE
          CPABORT("Not yet implemented for DBM.")
       END IF
@@ -964,7 +934,14 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: block
       LOGICAL, INTENT(IN), OPTIONAL                      :: summation
 
+      INTEGER                                            :: mynode, processor
+      TYPE(dbcsr_distribution_type_prv)                  :: dist
+
       IF (USE_DBCSR_BACKEND) THEN
+         CALL dbcsr_get_info_prv(matrix%dbcsr, distribution=dist)
+         CALL dbcsr_distribution_get_prv(dist, mynode=mynode)
+         CALL dbcsr_get_stored_coordinates_prv(matrix%dbcsr, row, col, processor)
+         CPASSERT(processor == mynode)
          CALL dbcsr_put_block_prv(matrix%dbcsr, row, col, block, summation=summation)
       ELSE
          CPABORT("Not yet implemented for DBM.")
@@ -988,20 +965,6 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief ...
 !> \param matrix ...
-! **************************************************************************************************
-   SUBROUTINE dbcsr_replicate_all(matrix)
-      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
-
-      IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_replicate_all_prv(matrix%dbcsr)
-      ELSE
-         CPABORT("Not yet implemented for DBM.")
-      END IF
-   END SUBROUTINE dbcsr_replicate_all
-
-! **************************************************************************************************
-!> \brief ...
-!> \param matrix ...
 !> \param rows ...
 !> \param cols ...
 ! **************************************************************************************************
@@ -1009,7 +972,17 @@ CONTAINS
       TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
       INTEGER, DIMENSION(:), INTENT(IN)                  :: rows, cols
 
+      INTEGER                                            :: i, mynode, processor
+      TYPE(dbcsr_distribution_type_prv)                  :: dist
+
       IF (USE_DBCSR_BACKEND) THEN
+         CPASSERT(SIZE(rows) == SIZE(cols))
+         CALL dbcsr_get_info_prv(matrix%dbcsr, distribution=dist)
+         CALL dbcsr_distribution_get_prv(dist, mynode=mynode)
+         DO i = 1, SIZE(rows)
+            CALL dbcsr_get_stored_coordinates_prv(matrix%dbcsr, rows(i), cols(i), processor)
+            CPASSERT(processor == mynode)
+         END DO
          CALL dbcsr_reserve_blocks_prv(matrix%dbcsr, rows, cols)
       ELSE
          CPABORT("Not yet implemented for DBM.")
@@ -1044,27 +1017,9 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_set_prv(matrix%dbcsr, alpha)
       ELSE
-         IF (alpha == 0.0_dp) THEN
-            CALL dbm_zero(matrix%dbm)
-         ELSE
-            CPABORT("Not yet implemented for DBM.")
-         END IF
+         CALL dbm_set(matrix%dbm, alpha)
       END IF
    END SUBROUTINE dbcsr_set
-
-! **************************************************************************************************
-!> \brief ...
-!> \param matrix ...
-! **************************************************************************************************
-   SUBROUTINE dbcsr_sum_replicated(matrix)
-      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
-
-      IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_sum_replicated_prv(matrix%dbcsr)
-      ELSE
-         CPABORT("Not yet implemented for DBM.")
-      END IF
-   END SUBROUTINE dbcsr_sum_replicated
 
 ! **************************************************************************************************
 !> \brief ...
@@ -1078,7 +1033,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          CALL dbcsr_transposed_prv(transposed%dbcsr, normal%dbcsr)
       ELSE
-         CPABORT("Not yet implemented for DBM.")
+         CALL dbm_transpose(transposed%dbm, normal%dbm)
       END IF
    END SUBROUTINE dbcsr_transposed
 
@@ -1094,7 +1049,7 @@ CONTAINS
       IF (USE_DBCSR_BACKEND) THEN
          valid_index = dbcsr_valid_index_prv(matrix%dbcsr)
       ELSE
-         valid_index = .TRUE. ! Does not apply to DBM.
+         valid_index = dbm_is_created(matrix%dbm)
       END IF
    END FUNCTION dbcsr_valid_index
 
@@ -1135,22 +1090,5 @@ CONTAINS
          ! Does not apply to DBM.
       END IF
    END SUBROUTINE dbcsr_work_create
-
-! **************************************************************************************************
-!> \brief ...
-!> \param matrix_a ...
-!> \param matrix_b ...
-!> \param RESULT ...
-! **************************************************************************************************
-   SUBROUTINE dbcsr_dot_threadsafe(matrix_a, matrix_b, RESULT)
-      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_a, matrix_b
-      REAL(KIND=dp), INTENT(INOUT)                       :: result
-
-      IF (USE_DBCSR_BACKEND) THEN
-         CALL dbcsr_dot_prv(matrix_a%dbcsr, matrix_b%dbcsr, RESULT)
-      ELSE
-         CPABORT("Not yet implemented for DBM.")
-      END IF
-   END SUBROUTINE dbcsr_dot_threadsafe
 
 END MODULE cp_dbcsr_api

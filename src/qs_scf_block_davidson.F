@@ -18,8 +18,8 @@
 MODULE qs_scf_block_davidson
 
    USE cp_cfm_basic_linalg,             ONLY: cp_cfm_column_scale,&
+                                              cp_cfm_contract_AB_diag,&
                                               cp_cfm_gemm,&
-                                              cp_cfm_get_diag,&
                                               cp_cfm_scale_and_add,&
                                               cp_cfm_triangular_multiply,&
                                               cp_cfm_vectorsnorm
@@ -45,6 +45,7 @@ MODULE qs_scf_block_davidson
                                               cp_dbcsr_m_by_n_from_template,&
                                               cp_dbcsr_sm_fm_multiply
    USE cp_fm_basic_linalg,              ONLY: cp_fm_column_scale,&
+                                              cp_fm_contract_AB_diag,&
                                               cp_fm_scale_and_add,&
                                               cp_fm_symm,&
                                               cp_fm_transpose,&
@@ -58,7 +59,6 @@ MODULE qs_scf_block_davidson
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
    USE cp_fm_types,                     ONLY: cp_fm_create,&
-                                              cp_fm_get_diag,&
                                               cp_fm_release,&
                                               cp_fm_set_all,&
                                               cp_fm_to_fm,&
@@ -152,21 +152,12 @@ CONTAINS
       DO iter = 1, max_iter
 
          ! compute Ritz values
-         ritz_coeff = 0.0_dp
          CALL cp_fm_create(m_hc, mo_coeff%matrix_struct, name="hc")
          CALL cp_dbcsr_sm_fm_multiply(matrix_h, mo_coeff, m_hc, nmo)
          CALL cp_fm_create(m_sc, mo_coeff%matrix_struct, name="sc")
          CALL cp_dbcsr_sm_fm_multiply(matrix_s, mo_coeff, m_sc, nmo)
 
-         CALL cp_fm_struct_create(fm_struct_tmp, nrow_global=nmo, ncol_global=nmo, &
-                                  context=mo_coeff%matrix_struct%context, &
-                                  para_env=mo_coeff%matrix_struct%para_env)
-         CALL cp_fm_create(m_tmp, fm_struct_tmp, name="matrix_tmp")
-         CALL cp_fm_struct_release(fm_struct_tmp)
-
-         CALL parallel_gemm('T', 'N', nmo, nmo, nao, 1.0_dp, mo_coeff, m_hc, 0.0_dp, m_tmp)
-         CALL cp_fm_get_diag(m_tmp, ritz_coeff)
-         CALL cp_fm_release(m_tmp)
+         CALL cp_fm_contract_AB_diag(mo_coeff, m_hc, ritz_coeff)
 
          ! Check for converged eigenvectors
          c_z => bdav_env%matrix_z
@@ -513,7 +504,7 @@ CONTAINS
                                                             occ_tol = 1.0E-3_dp
 
       COMPLEX(KIND=dp)                                   :: lambda_c
-      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: cdiag, scaling
+      COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:)        :: scaling
       COMPLEX(KIND=dp), ALLOCATABLE, DIMENSION(:, :)     :: colbuf, submat_buffer
       INTEGER :: handle, homo, i_first, i_last, imo, info, iter, j, jj, max_iter, n, nao, ncol_z, &
          nmat, nmat2, nmo, nmo_converged, nmo_not_converged, nset, nset_conv, nset_not_conv
@@ -566,29 +557,18 @@ CONTAINS
       ALLOCATE (inotconv(nmo))
       ALLOCATE (ritz_coeff(nmo))
       ALLOCATE (vnorm(nmo))
-      ALLOCATE (cdiag(nmo))
 
       converged = .FALSE.
       exhausted = .FALSE.
       DO iter = 1, max_iter
 
          ! compute Ritz values
-         ritz_coeff = 0.0_dp
          CALL cp_cfm_create(m_hc, cmo%matrix_struct, name="hc")
          CALL cp_cfm_gemm('N', 'N', nao, nmo, nao, z_one, matrix_h, cmo, z_zero, m_hc)
          CALL cp_cfm_create(m_sc, cmo%matrix_struct, name="sc")
          CALL cp_cfm_gemm('N', 'N', nao, nmo, nao, z_one, matrix_s, cmo, z_zero, m_sc)
 
-         CALL cp_fm_struct_create(fm_struct_tmp, nrow_global=nmo, ncol_global=nmo, &
-                                  context=cmo%matrix_struct%context, &
-                                  para_env=cmo%matrix_struct%para_env)
-         CALL cp_cfm_create(m_tmp, fm_struct_tmp, name="matrix_tmp")
-         CALL cp_fm_struct_release(fm_struct_tmp)
-
-         CALL cp_cfm_gemm('C', 'N', nmo, nmo, nao, z_one, cmo, m_hc, z_zero, m_tmp)
-         CALL cp_cfm_get_diag(m_tmp, cdiag)
-         ritz_coeff(1:nmo) = REAL(cdiag(1:nmo), KIND=dp)
-         CALL cp_cfm_release(m_tmp)
+         CALL cp_cfm_contract_AB_diag(cmo, m_hc, ritz_coeff)
 
          ! Check for converged eigenvectors: residual C_z = S*C*diag(ritz) - H*C
          CALL cp_cfm_create(c_z, cmo%matrix_struct, name="z")
@@ -1065,7 +1045,6 @@ CONTAINS
       DEALLOCATE (inotconv)
       DEALLOCATE (ritz_coeff)
       DEALLOCATE (vnorm)
-      DEALLOCATE (cdiag)
       IF (ALLOCATED(scaling)) DEALLOCATE (scaling)
 
       CALL timestop(handle)
@@ -1091,7 +1070,7 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'generate_extended_space_sparse'
 
-      INTEGER :: col_offset, handle, homo, i_first, i_last, imo, iteration, j, jj, k, max_iter, n, &
+      INTEGER :: col_offset, handle, homo, i_first, i_last, imo, iteration, j, jj, max_iter, n, &
          nao, nmat, nmat2, nmo, nmo_converged, nmo_not_converged, nset, nset_conv, nset_not_conv
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: iconv, inotconv
       INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: iconv_set, inotconv_set
@@ -1152,9 +1131,9 @@ CONTAINS
                            name="matrix_sc", &
                            matrix_type=dbcsr_type_no_symmetry)
 
-         CALL dbcsr_get_info(mo_coeff_b, nfullrows_total=n, nfullcols_total=k, group=group)
-         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_h, mo_coeff_b, 0.0_dp, matrix_hc, last_column=k)
-         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_coeff_b, 0.0_dp, matrix_sc, last_column=k)
+         CALL dbcsr_get_info(mo_coeff_b, group=group)
+         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_h, mo_coeff_b, 0.0_dp, matrix_hc)
+         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_coeff_b, 0.0_dp, matrix_sc)
 
          ! compute Ritz values
          ritz_coeff = 0.0_dp
@@ -1165,7 +1144,7 @@ CONTAINS
          CALL cp_dbcsr_m_by_n_from_template(matrix_mm, template=matrix_s, m=nmo, n=nmo, &
                                             sym=dbcsr_type_no_symmetry)
 
-         CALL dbcsr_multiply('t', 'n', 1.0_dp, mo_coeff_b, matrix_hc, 0.0_dp, matrix_mm, last_column=k)
+         CALL dbcsr_multiply('t', 'n', 1.0_dp, mo_coeff_b, matrix_hc, 0.0_dp, matrix_mm)
          CALL dbcsr_get_diag(matrix_mm, ritz_coeff)
          CALL mo_coeff%matrix_struct%para_env%sum(ritz_coeff)
 
@@ -1311,8 +1290,8 @@ CONTAINS
 
             CALL copy_fm_to_dbcsr(mo_conv_fm, mo_conv) !fm->dbcsr
 
-            CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_conv, 0.0_dp, smo_conv, last_column=nmo_converged)
-            CALL dbcsr_multiply('n', 't', 1.0_dp, smo_conv, smo_conv, 0.0_dp, c_out, last_column=nao)
+            CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_conv, 0.0_dp, smo_conv)
+            CALL dbcsr_multiply('n', 't', 1.0_dp, smo_conv, smo_conv, 0.0_dp, c_out)
             ! project c_out out of H
             lambda = 100.0_dp*ABS(eigenvalues(homo))
             CALL dbcsr_add(c_out, matrix_h, lambda, 1.0_dp)
@@ -1361,10 +1340,8 @@ CONTAINS
 
             CALL copy_fm_to_dbcsr(mo_notconv_fm, mo_notconv) !fm->dbcsr
 
-            CALL dbcsr_multiply('n', 'n', 1.0_dp, c_out, mo_notconv, 0.0_dp, matrix_hc, &
-                                last_column=nmo_not_converged)
-            CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_notconv, 0.0_dp, matrix_sc, &
-                                last_column=nmo_not_converged)
+            CALL dbcsr_multiply('n', 'n', 1.0_dp, c_out, mo_notconv, 0.0_dp, matrix_hc)
+            CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, mo_notconv, 0.0_dp, matrix_sc)
 
             CALL dbcsr_copy(matrix_z, matrix_sc)
             CALL dbcsr_scale_by_vector(matrix_z, eig_not_conv, side='right')
@@ -1377,8 +1354,7 @@ CONTAINS
             CALL cp_dbcsr_m_by_n_from_template(matrix_mm, template=matrix_s, m=nmo_not_converged, n=nmo_not_converged, &
                                                sym=dbcsr_type_no_symmetry)
 
-            CALL dbcsr_multiply('t', 'n', 1.0_dp, mo_notconv, matrix_hc, 0.0_dp, matrix_mm, &
-                                last_column=nmo_not_converged)
+            CALL dbcsr_multiply('t', 'n', 1.0_dp, mo_notconv, matrix_hc, 0.0_dp, matrix_mm)
 
          ELSE
             mo_notconv => mo_coeff_b
@@ -1431,7 +1407,7 @@ CONTAINS
          CALL cp_fm_to_fm_submat(matrix_mm_fm, h_block, nmat, nmat, 1, 1, 1, 1)
 
          ! compute the bottom left  ZSC (top right is transpose)
-         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_sc, 0.0_dp, matrix_mm, last_column=nmat)
+         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_sc, 0.0_dp, matrix_mm)
          !  set the bottom left part of S[C,Z] block matrix  ZSC
          !copy sparse to full
          CALL copy_dbcsr_to_fm(matrix_mm, matrix_mm_fm)
@@ -1440,7 +1416,7 @@ CONTAINS
          CALL cp_fm_to_fm_submat(matrix_mmt_fm, s_block, nmat, nmat, 1, 1, 1, 1 + nmat)
 
          ! compute the bottom left  ZHC (top right is transpose)
-         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_hc, 0.0_dp, matrix_mm, last_column=nmat)
+         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_hc, 0.0_dp, matrix_mm)
          ! set the bottom left part of S[C,Z] block matrix  ZHC
          CALL copy_dbcsr_to_fm(matrix_mm, matrix_mm_fm)
          CALL cp_fm_to_fm_submat(matrix_mm_fm, h_block, nmat, nmat, 1, 1, 1 + nmat, 1)
@@ -1450,18 +1426,17 @@ CONTAINS
          CALL cp_fm_release(matrix_mmt_fm)
 
          ! (reuse matrix_sc and matrix_hc to computr HZ and SZ)
-         CALL dbcsr_get_info(matrix_pz, nfullrows_total=n, nfullcols_total=k)
-         CALL dbcsr_multiply('n', 'n', 1.0_dp, c_out, matrix_pz, 0.0_dp, matrix_hc, last_column=k)
-         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, matrix_pz, 0.0_dp, matrix_sc, last_column=k)
+         CALL dbcsr_multiply('n', 'n', 1.0_dp, c_out, matrix_pz, 0.0_dp, matrix_hc)
+         CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_s, matrix_pz, 0.0_dp, matrix_sc)
 
          ! compute the bottom right  ZSZ
-         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_sc, 0.0_dp, matrix_mm, last_column=k)
+         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_sc, 0.0_dp, matrix_mm)
          ! set the bottom right part of S[C,Z] block matrix  ZSZ
          CALL copy_dbcsr_to_fm(matrix_mm, matrix_mm_fm)
          CALL cp_fm_to_fm_submat(matrix_mm_fm, s_block, nmat, nmat, 1, 1, 1 + nmat, 1 + nmat)
 
          ! compute the bottom right  ZHZ
-         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_hc, 0.0_dp, matrix_mm, last_column=k)
+         CALL dbcsr_multiply('t', 'n', 1.0_dp, matrix_pz, matrix_hc, 0.0_dp, matrix_mm)
          ! set the bottom right part of H[C,Z] block matrix  ZHZ
          CALL copy_dbcsr_to_fm(matrix_mm, matrix_mm_fm)
          CALL cp_fm_to_fm_submat(matrix_mm_fm, h_block, nmat, nmat, 1, 1, 1 + nmat, 1 + nmat)

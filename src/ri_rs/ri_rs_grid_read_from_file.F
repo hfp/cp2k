@@ -1,0 +1,183 @@
+!--------------------------------------------------------------------------------------------------!
+!   CP2K: A general program to perform molecular dynamics simulations                              !
+!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!                                                                                                  !
+!   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
+!--------------------------------------------------------------------------------------------------!
+
+! **************************************************************************************************
+!> \brief Read pretabulated atom-relative RI-RS grids from data files.
+!> \par History
+!>      09.2026 created
+! **************************************************************************************************
+MODULE ri_rs_grid_read_from_file
+   USE cp_files,                        ONLY: close_file,&
+                                              open_file
+   USE kinds,                           ONLY: default_path_length,&
+                                              default_string_length,&
+                                              dp
+   USE particle_types,                  ONLY: particle_type
+   USE ri_rs_types,                     ONLY: ri_rs_atomic_grid_type,&
+                                              ri_rs_env
+#include "../base/base_uses.f90"
+
+   IMPLICIT NONE
+   PRIVATE
+
+   PUBLIC :: read_ri_rs_grid_from_file
+
+   CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'ri_rs_grid_read_from_file'
+
+CONTAINS
+
+! **************************************************************************************************
+!> \brief Read pretabulated atom-relative RI-RS grids from the CP2K data files.
+!> \param ri_rs ...
+! **************************************************************************************************
+   SUBROUTINE read_ri_rs_grid_from_file(ri_rs)
+      TYPE(ri_rs_env), INTENT(INOUT), TARGET             :: ri_rs
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'read_ri_rs_grid_from_file'
+
+      CHARACTER(LEN=default_path_length)                 :: filepath
+      CHARACTER(LEN=default_string_length)               :: element_symbol
+      INTEGER                                            :: handle, iatom, ikind, natom, nkind
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(ri_rs_atomic_grid_type), ALLOCATABLE          :: kind_grids(:)
+
+      CALL timeset(routineN, handle)
+
+      CPASSERT(ASSOCIATED(ri_rs%atomic_kind_set))
+      nkind = SIZE(ri_rs%atomic_kind_set)
+      particle_set => ri_rs%particle_set
+      CPASSERT(ASSOCIATED(particle_set))
+      natom = ri_rs%n_atom
+      ALLOCATE (kind_grids(nkind))
+
+      DO ikind = 1, nkind
+         element_symbol = TRIM(ri_rs%atomic_kind_set(ikind)%element_symbol)
+         CALL get_ri_rs_grid_filepath(element_symbol, ri_rs%grid_select, filepath)
+         CALL read_ri_rs_grid_file(TRIM(filepath), kind_grids(ikind)%raw_points)
+         kind_grids(ikind)%npts = SIZE(kind_grids(ikind)%raw_points, 2)
+      END DO
+
+      IF (ALLOCATED(ri_rs%atomic_grids)) DEALLOCATE (ri_rs%atomic_grids)
+      ALLOCATE (ri_rs%atomic_grids(natom))
+      DO iatom = 1, natom
+         ikind = particle_set(iatom)%atomic_kind%kind_number
+         ri_rs%atomic_grids(iatom) = kind_grids(ikind)
+      END DO
+      DEALLOCATE (kind_grids)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE read_ri_rs_grid_from_file
+
+! **************************************************************************************************
+!> \brief Construct the path of a pretabulated RI-RS grid file.
+!> \param element_symbol ...
+!> \param grid_select ...
+!> \param filepath ...
+! **************************************************************************************************
+   SUBROUTINE get_ri_rs_grid_filepath(element_symbol, grid_select, filepath)
+      CHARACTER(LEN=*), INTENT(IN)                       :: element_symbol
+      INTEGER, INTENT(IN)                                :: grid_select
+      CHARACTER(LEN=*), INTENT(OUT)                      :: filepath
+
+      CHARACTER(LEN=default_string_length)               :: suffix
+
+      SELECT CASE (grid_select)
+      CASE (1)
+         suffix = "_def2-tzvp-rs.ion"
+      CASE (2)
+         suffix = "_cc-pvtz-rs.ion"
+      CASE (3)
+         suffix = "_rirs.ion"
+      CASE DEFAULT
+         CPABORT("Unknown grid_select (1=def2-TZVPP, 2=cc-pVTZ, 3=user-provided).")
+      END SELECT
+      filepath = "ri_rs_grid/"//TRIM(element_symbol)//TRIM(suffix)
+   END SUBROUTINE get_ri_rs_grid_filepath
+
+! **************************************************************************************************
+!> \brief Read Cartesian grid points from the existing CP2K RI-RS .ion format.
+!> \param filename Complete input filename; no suffix or element-name construction is performed.
+!> \param points Grid points in Bohr, indexed (α,l).
+! **************************************************************************************************
+   SUBROUTINE read_ri_rs_grid_file(filename, points)
+      CHARACTER(LEN=*), INTENT(IN)                       :: filename
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(OUT)                                     :: points
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'read_ri_rs_grid_file'
+
+      CHARACTER(LEN=default_path_length)                 :: line
+      INTEGER                                            :: handle, ierr, ipoint, iunit, npoints
+      LOGICAL                                            :: found_points
+
+      CALL timeset(routineN, handle)
+      CALL open_file(file_name=TRIM(filename), unit_number=iunit, &
+                     file_action='READ', file_status='OLD')
+
+      CALL read_ri_rs_grid_header(iunit, filename, npoints)
+
+      REWIND (iunit)
+      found_points = .FALSE.
+      DO
+         READ (iunit, '(A)', IOSTAT=ierr) line
+         IF (ierr /= 0) EXIT
+         IF (INDEX(line, '<grid_points>') > 0) THEN
+            found_points = .TRUE.
+            EXIT
+         END IF
+      END DO
+      IF (.NOT. found_points) THEN
+         CPABORT('RI-RS .ion file has no <grid_points> block: '//TRIM(filename))
+      END IF
+
+      ALLOCATE (points(3, npoints))
+      DO ipoint = 1, npoints
+         READ (iunit, *, IOSTAT=ierr) points(:, ipoint)
+         IF (ierr /= 0) THEN
+            CALL cp_abort(__LOCATION__, 'Invalid grid point in RI-RS .ion file: '//TRIM(filename))
+         END IF
+      END DO
+      CALL close_file(unit_number=iunit)
+      CALL timestop(handle)
+   END SUBROUTINE read_ri_rs_grid_file
+
+! **************************************************************************************************
+!> \brief Read and validate the point count in an open RI-RS grid file.
+!> \param iunit ...
+!> \param filename ...
+!> \param npoints ...
+! **************************************************************************************************
+   SUBROUTINE read_ri_rs_grid_header(iunit, filename, npoints)
+      INTEGER, INTENT(IN)                                :: iunit
+      CHARACTER(LEN=*), INTENT(IN)                       :: filename
+      INTEGER, INTENT(OUT)                               :: npoints
+
+      CHARACTER(LEN=default_path_length)                 :: line
+      INTEGER                                            :: colon, ierr
+      LOGICAL                                            :: found_size
+
+      found_size = .FALSE.
+      npoints = 0
+      DO
+         READ (iunit, '(A)', IOSTAT=ierr) line
+         IF (ierr /= 0) EXIT
+         IF (INDEX(line, 'n points') > 0) THEN
+            colon = INDEX(line, ':')
+            IF (colon > 0) THEN
+               READ (line(colon + 1:), *, IOSTAT=ierr) npoints
+               found_size = ierr == 0 .AND. npoints > 0
+            END IF
+            EXIT
+         END IF
+      END DO
+      IF (.NOT. found_size) THEN
+         CPABORT('RI-RS .ion file has no valid n points field: '//TRIM(filename))
+      END IF
+   END SUBROUTINE read_ri_rs_grid_header
+
+END MODULE ri_rs_grid_read_from_file

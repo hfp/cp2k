@@ -12,13 +12,15 @@
 
 MODULE rt_bse_types
 
+   USE bandstructure_api,               ONLY: compute_3c_integrals,&
+                                              post_scf_bandstructure_type
    USE basis_set_types,                 ONLY: gto_basis_set_p_type
+   USE bse_bs_env_link,                 ONLY: report_gw_level_marks
    USE cp_cfm_types,                    ONLY: cp_cfm_create,&
                                               cp_cfm_release,&
                                               cp_cfm_set_all,&
                                               cp_cfm_to_fm,&
-                                              cp_cfm_type,&
-                                              cp_fm_to_cfm
+                                              cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_create,&
                                               dbcsr_get_info,&
@@ -36,13 +38,10 @@ MODULE rt_bse_types
                                               dbt_destroy,&
                                               dbt_type
    USE force_env_types,                 ONLY: force_env_type
-   USE gw_tensor_large_cell_Gamma,      ONLY: compute_3c_integrals
-   USE gw_utils,                        ONLY: report_gw_level_marks,&
-                                              rtbse_resolve_rirs_flag
-   USE gw_utils_compute_integrals,      ONLY: build_3c_integral_block
    USE input_constants,                 ONLY: &
         do_bch, do_exact, rtp_bse_ham_gw, rtp_bse_ham_ks, rtp_bse_header_ipa, &
-        rtp_bse_screening_bare, rtp_bse_screening_none, rtp_bse_screening_screened, &
+        rtp_bse_kernel_ri_ao, rtp_bse_kernel_ri_rs, rtp_bse_screening_bare, &
+        rtp_bse_screening_none, rtp_bse_screening_screened, rtp_method_bse_linearized, &
         use_mom_ref_coac, xc_funct_no_shortcut, xc_none
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
@@ -59,12 +58,10 @@ MODULE rt_bse_types
                                               mo_window_type
    USE parallel_gemm_api,               ONLY: parallel_gemm
    USE physcon,                         ONLY: evolt
-   USE post_scf_bandstructure_types,    ONLY: eps_qp_gap,&
-                                              max_qp_gap,&
-                                              post_scf_bandstructure_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
    USE qs_tensors,                      ONLY: neighbor_list_3c_destroy
+   USE ri_rs_api,                       ONLY: build_3c_integral_block
    USE rt_propagation_utils,            ONLY: warn_section_unused
 #include "../base/base_uses.f90"
 
@@ -80,7 +77,6 @@ MODULE rt_bse_types
              rtbse_restart_marker_type, &
              create_rtbse_env, &
              release_rtbse_env, &
-             multiply_cfm_fm, &
              multiply_fm_cfm, &
              get_ov_layout, &
              reference_eigenvalues
@@ -130,9 +126,10 @@ MODULE rt_bse_types
 !> \param n_occ Number of occupied orbitals, spin dependent
 !> \param spin_degeneracy Number of electrons per orbital
 !> \param field Electric field calculated at the given timestep
-!> \param moments Moment operators (2nd index = spin) along cartesian directions - centered at zero charge - used for plotting
+!> \param moments Dipole operators (2nd index = spin) along the Cartesian directions about the PRINT%MOMENTS reference point;
+!>                they give the moments trace and drive the linearized kick and field
 !> \param moments_field Moment operators (2nd index = spin) along cartesian directions - used to coupling to the field -
-!>                origin bound to unit cell
+!>                origin bound to unit cell; full RT-BSE only
 !> \param sim_step Current step of the simulation
 !> \param sim_start Starting step of the simulation
 !> \param sim_nsteps Number of steps of the simulation
@@ -150,8 +147,8 @@ MODULE rt_bse_types
 !>                      exponential propagators etc.
 !> \param rho Density matrix at the current time step
 !> \param rho_new Density matrix - workspace in ETRS
-!> \param rho_new_last Density matrix - workspace in ETRS; the lab-frame copy of build_rho_lab in
-!>                     the linearized propagation
+!> \param rho_new_last Density matrix - workspace in ETRS; the phase-restored copy of
+!>                     build_rho_phase_restored in the linearized propagation
 !> \param rho_M Density matrix - workspace in ETRS
 !> \param S_inv_fm Inverse overlap matrix, full matrix
 !> \param S_fm Overlap matrix, full matrix
@@ -229,8 +226,11 @@ MODULE rt_bse_types
       ! Liouvillian eigenvalue diagnostic, once at init without propagation: assemble_abba_blocks probes
       ! apply_liouvillian for A (TDA) or A+B and A-B (ABBA), diagonalized directly or by Cholesky reduction
       LOGICAL                                                   :: diagnose_liouvillian_eig = .FALSE.
-      ! AUTO_TIMESTEP: rewrite TIMESTEP and STEPS to fit the RK4 stability bound
+      ! AUTO_TIMESTEP: rewrite TIMESTEP and STEPS to fit t*, the smaller of the RK4 stability bound and the EFIELD's
+      ! time scales
       LOGICAL                                                   :: auto_timestep = .FALSE.
+      ! the bound that sets t*: the RK4 stability, an EFIELD's carrier frequency plus Ω_0 or a GAUSSIAN's SIGMA
+      CHARACTER(LEN=24)                                         :: maximum_timestep_set_by = "RK4 stability"
       ! Owned fm structures sized to the active MO window. Equal to the full n_ao x n_ao
       ! when no truncation is active.
       TYPE(cp_fm_struct_type), POINTER                          :: fm_struct_mo_active => NULL()
@@ -253,8 +253,9 @@ MODULE rt_bse_types
                                                                    ! Needed to continue runs by loading previous moments trace
                                                                    sim_start_orig = 0, &
                                                                    sim_nsteps = -1, &
-                                                                   ! Default reference point type for output moments
-                                                                   ! Field moments always use zero reference
+                                                                   ! Reference point of the moments, PRINT%MOMENTS%REFERENCE:
+                                                                   ! the moments trace and the linearized kick and field;
+                                                                   ! full RT-BSE's field moments use the origin
                                                                    moment_ref_type = use_mom_ref_coac
       ! Restart output bookkeeping: RESTART.trace is rewritten (header + prefix) at the first step with
       ! the restart key on, then appended
@@ -285,6 +286,13 @@ MODULE rt_bse_types
                                                                    ! a restart); AUTO_TIMESTEP reuses it instead of recomputing dt
                                                                    sim_dt_restart = -1.0_dp, &
                                                                    maximum_timestep = -1.0_dp, &
+                                                                   ! MOTION%MD%TIMESTEP as input, before AUTO_TIMESTEP resets it
+                                                                   sim_dt_input = -1.0_dp, &
+                                                                   ! the smallest GAUSSIAN SIGMA (< 0 without one) and the
+                                                                   ! fastest EFIELD frequency ω_L + Ω_0 (0 without an EFIELD,
+                                                                   ! or when no field has a carrier and Ω_0 is 0)
+                                                                   field_sigma_min = -1.0_dp, &
+                                                                   field_omega_src = 0.0_dp, &
                                                                    omega_max = -1.0_dp, &
                                                                    etrs_threshold = 1.0e-7_dp, &
                                                                    exp_accuracy = 1.0e-10_dp
@@ -314,10 +322,8 @@ MODULE rt_bse_types
       TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: sigma_SEX => NULL()
       TYPE(cp_fm_type), DIMENSION(:), POINTER                   :: sigma_COH => NULL(), &
                                                                    hartree_curr => NULL()
-      ! AO-sized SEX and Hartree buffers of the linearized RT-BSE kernels; the MO-sized sigma_SEX and
-      ! hartree_curr above serve full RT-BSE only. Only allocated when linearized=.TRUE..
+      ! AO-sized SEX for linearized RT-BSE. Full RT-BSE uses sigma_SEX above.
       TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: sigma_SEX_ao => NULL()
-      TYPE(cp_fm_type)                                          :: hartree_curr_ao = cp_fm_type()
       ! Summed AO kernel Σ^SEX + g V^H of one spin (fm_s struct, as sigma_SEX_ao), rewritten by
       ! apply_liouvillian before its one AO-to-MO transform.
       TYPE(cp_cfm_type)                                         :: kernel_ao = cp_cfm_type()
@@ -353,6 +359,9 @@ MODULE rt_bse_types
       TYPE(cp_cfm_type)                                         :: rho_delta_mo = cp_cfm_type()
       ! Workspace for rk4 in linearized RTBSE
       TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: rk4_coefficients => NULL()
+      ! the EFIELD's dipole source (f_n - f_m) sum_j E_j(t) D^j_mn of one spin at one RK4 stage
+      ! (linearized, with an EFIELD); its own buffer, since the Liouvillian owns its scratch
+      TYPE(cp_cfm_type)                                         :: field_source = cp_cfm_type()
 
       TYPE(cp_fm_type)                                          :: S_inv_fm = cp_fm_type(), &
                                                                    S_fm = cp_fm_type()
@@ -364,8 +373,6 @@ MODULE rt_bse_types
       TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: rho_workspace => NULL()
       ! Many methods use real and imaginary parts separately - prevent unnecessary reallocation
       TYPE(cp_fm_type), DIMENSION(:), POINTER                   :: real_workspace => NULL()
-      ! AO-sized complex scratch used to stage the real part in get_sigma_complex.
-      TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: sigma_complex_workspace => NULL()
       ! Workspace for saving the values for FT
       ! Index 1 : spin, Index 2 : direction, Index 3 : time point
       COMPLEX(KIND=dp), DIMENSION(:, :, :), POINTER               :: moments_trace => NULL()
@@ -496,9 +503,11 @@ CONTAINS
                                      .AND. rtbse_env%screening /= rtp_bse_screening_none
       END IF
       ! RI-RS kernel switch (KERNEL_RI: DEFAULT=do_gw_ri_rs, RS/AO force, full-RTBSE force-off)
-      ! is resolved by the shared helper so de_init_bs_env reaches the same verdict when
-      ! deciding whether to retain nl_3c.
       CALL rtbse_resolve_rirs_flag(force_env%qs_env, bs_env, rirs_kernel=rtbse_env%rirs_kernel)
+      ! the GW keeps its 3c neighbour list for the RT-BSE; the RI-RS kernels do not read it
+      IF (rtbse_env%rirs_kernel .AND. ASSOCIATED(bs_env%nl_3c%ij_list) .AND. .NOT. bs_env%keep_3c_nl) THEN
+         CALL neighbor_list_3c_destroy(bs_env%nl_3c)
+      END IF
       CALL section_vals_val_get(input, "DFT%REAL_TIME_PROPAGATION%RTBSE%DIAGNOSE_LIOUVILLIAN_EIG", &
                                 l_val=rtbse_env%diagnose_liouvillian_eig)
       CALL section_vals_val_get(input, "DFT%REAL_TIME_PROPAGATION%RTBSE%EPS_FILTER_RHO", &
@@ -592,12 +601,9 @@ CONTAINS
       ! in full RT-BSE they remain AO-sized (initialized from overlap template).
       NULLIFY (rtbse_env%moments)
       ALLOCATE (rtbse_env%moments(3, rtbse_env%n_spin))
-      NULLIFY (rtbse_env%moments_field)
-      ALLOCATE (rtbse_env%moments_field(3, rtbse_env%n_spin))
       DO i_spin = 1, rtbse_env%n_spin
          DO k = 1, 3
             CALL cp_fm_create(rtbse_env%moments(k, i_spin), mo_struct)
-            CALL cp_fm_create(rtbse_env%moments_field(k, i_spin), mo_struct)
          END DO
       END DO
 
@@ -640,12 +646,20 @@ CONTAINS
       END DO
 
       ! 7. Allocate the matrices of the full propagator
-      ! The inverse and complex overlap, the reference density and Hamiltonian, the effective
-      ! Hamiltonian, the ETRS midpoint density, the SEX, Coulomb-hole and Hartree matrices and the
-      ! FT traces serve only the full propagator
+      ! The inverse and complex overlap, the dipole matrices about the origin, the reference density and
+      ! Hamiltonian, the effective Hamiltonian, the ETRS midpoint density, the SEX, Coulomb-hole and Hartree
+      ! matrices and the FT traces serve only the full propagator
       IF (.NOT. rtbse_env%linearized) THEN
          CALL cp_fm_create(rtbse_env%S_inv_fm, bs_env%fm_s_Gamma%matrix_struct)
          CALL cp_cfm_create(rtbse_env%S_cfm, bs_env%fm_s_Gamma%matrix_struct)
+         ! the linearized propagator drives its kick and field with moments, see build_dipole_source
+         NULLIFY (rtbse_env%moments_field)
+         ALLOCATE (rtbse_env%moments_field(3, rtbse_env%n_spin))
+         DO i_spin = 1, rtbse_env%n_spin
+            DO k = 1, 3
+               CALL cp_fm_create(rtbse_env%moments_field(k, i_spin), mo_struct)
+            END DO
+         END DO
          NULLIFY (rtbse_env%ham_reference)
          NULLIFY (rtbse_env%rho_orig)
          ALLOCATE (rtbse_env%ham_reference(rtbse_env%n_spin))
@@ -733,10 +747,6 @@ CONTAINS
          CALL cp_fm_create(rtbse_env%real_workspace(i), rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
          CALL cp_fm_set_all(rtbse_env%real_workspace(i), 0.0_dp)
       END DO
-      NULLIFY (rtbse_env%sigma_complex_workspace)
-      ALLOCATE (rtbse_env%sigma_complex_workspace(1))
-      CALL cp_cfm_create(rtbse_env%sigma_complex_workspace(1), rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
-      CALL cp_cfm_set_all(rtbse_env%sigma_complex_workspace(1), CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       ! The overlap matrix
       CALL cp_fm_create(rtbse_env%S_fm, rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
 
@@ -767,12 +777,12 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       ! Steps:
-      !   1. AO density scratch, active energies and RK4 coefficients
+      !   1. AO density scratch, active energies, RK4 coefficients and the field source
       !   2. AO kernel buffers: SEX, Hartree and their sum
       !   3. MO and AO-MO workspaces, C_active and the masked-copy scratch
       !   4. Liouvillian diagnostic: the OV-pair struct, the probes and the eigenvalues
 
-      ! 1. AO density scratch, active energies and RK4 coefficients
+      ! 1. AO density scratch, active energies, RK4 coefficients and the field source
       ! Allocate additional space for AO density matrix
       ! in linearized RT-BSE, where the density is MO-active
       NULLIFY (rtbse_env%rho_ao_scratch)
@@ -793,6 +803,9 @@ CONTAINS
          CALL cp_cfm_create(rtbse_env%rk4_coefficients(i), rtbse_env%fm_struct_mo_active)
          CALL cp_cfm_set_all(rtbse_env%rk4_coefficients(i), CMPLX(0.0, 0.0, KIND=dp))
       END DO
+      IF (rtbse_env%dft_control%apply_efield_field) THEN
+         CALL cp_cfm_create(rtbse_env%field_source, rtbse_env%fm_struct_mo_active)
+      END IF
       ! 2. AO kernel buffers: SEX, Hartree and their sum
       NULLIFY (rtbse_env%sigma_SEX_ao)
       ALLOCATE (rtbse_env%sigma_SEX_ao(rtbse_env%n_spin))
@@ -800,9 +813,6 @@ CONTAINS
          CALL cp_cfm_create(rtbse_env%sigma_SEX_ao(i), rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
          CALL cp_cfm_set_all(rtbse_env%sigma_SEX_ao(i), CMPLX(0.0, 0.0, KIND=dp))
       END DO
-      ! one real AO Hartree buffer, for the shared Hermitian Hartree
-      CALL cp_fm_create(rtbse_env%hartree_curr_ao, rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
-      CALL cp_fm_set_all(rtbse_env%hartree_curr_ao, 0.0_dp)
       CALL cp_cfm_create(rtbse_env%kernel_ao, rtbse_env%bs_env%fm_s_Gamma%matrix_struct)
       CALL cp_cfm_set_all(rtbse_env%kernel_ao, CMPLX(0.0_dp, 0.0_dp, KIND=dp))
       ! 3. MO and AO-MO workspaces, C_active and the masked-copy scratch
@@ -937,6 +947,7 @@ CONTAINS
          CALL cp_cfm_release_pa1(rtbse_env%ham_effective)
          CALL cp_cfm_release_pa1(rtbse_env%rho_M)
          CALL cp_fm_release(rtbse_env%sigma_COH)
+         CALL cp_fm_release(rtbse_env%moments_field)
       END IF
       ! 2. Release the traces, the shared matrices, the densities and the moments
       ! allocated by create_rtbse_env on the full path, by the linearized driver otherwise
@@ -956,7 +967,6 @@ CONTAINS
       CALL cp_cfm_release_pa1(rtbse_env%rho_orig)
 
       CALL cp_fm_release(rtbse_env%moments)
-      CALL cp_fm_release(rtbse_env%moments_field)
 
       ! 3. Release rtp_control's print array, the GW's 3c list and the RI-RS kernels
       ! rtp_control owns the array, released here as on the TDDFT path
@@ -998,7 +1008,6 @@ CONTAINS
       CALL timeset(routineN, handle)
 
       CALL cp_fm_release(rtbse_env%real_workspace)
-      CALL cp_cfm_release_pa1(rtbse_env%sigma_complex_workspace)
       CALL cp_fm_release(rtbse_env%S_fm)
       CALL release_sigma_workspace(rtbse_env)
       CALL release_hartree_ri_workspace(rtbse_env)
@@ -1023,8 +1032,9 @@ CONTAINS
       CALL cp_cfm_release_pa1(rtbse_env%rho_ao_scratch)
       DEALLOCATE (rtbse_env%eps_active)
       CALL cp_cfm_release_pa1(rtbse_env%rk4_coefficients)
+      ! created only with an EFIELD, in create_mo_workspaces
+      IF (rtbse_env%dft_control%apply_efield_field) CALL cp_cfm_release(rtbse_env%field_source)
       CALL cp_cfm_release_pa1(rtbse_env%sigma_SEX_ao)
-      CALL cp_fm_release(rtbse_env%hartree_curr_ao)
       CALL cp_cfm_release(rtbse_env%kernel_ao)
       CALL cp_fm_release(rtbse_env%real_workspace_mo)
       CALL cp_fm_release(rtbse_env%ao_mo_workspace)
@@ -1065,6 +1075,51 @@ CONTAINS
    END SUBROUTINE release_kernel_workspaces
 
 ! **************************************************************************************************
+!> \brief Resolve the linRTBSE RI-RS kernel switch from the KERNEL_RI input and the GW default.
+!> \param qs_env ...
+!> \param bs_env ...
+!> \param rirs_kernel (optional) .TRUE. if the Hartree + SEX kernels use the RI-RS grid backend
+!> \author Maximilian Graml
+!> \note KERNEL_RI=DEFAULT follows bs_env%do_gw_ri_rs; RS/AO force; forced .FALSE. for
+!>       non-linearized (full) RT-BSE (warn on explicit RS).
+! **************************************************************************************************
+   SUBROUTINE rtbse_resolve_rirs_flag(qs_env, bs_env, rirs_kernel)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: rirs_kernel
+
+      INTEGER                                            :: kernel_ri
+      LOGICAL                                            :: my_rirs_kernel
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(section_vals_type), POINTER                   :: input
+
+      NULLIFY (dft_control, input)
+      CALL get_qs_env(qs_env, dft_control=dft_control, input=input)
+
+      CALL section_vals_val_get(input, "DFT%REAL_TIME_PROPAGATION%RTBSE%KERNEL_RI", &
+                                i_val=kernel_ri)
+      SELECT CASE (kernel_ri)
+      CASE (rtp_bse_kernel_ri_rs)
+         my_rirs_kernel = .TRUE.
+      CASE (rtp_bse_kernel_ri_ao)
+         my_rirs_kernel = .FALSE.
+      CASE DEFAULT  ! rtp_bse_kernel_ri_default
+         my_rirs_kernel = bs_env%do_gw_ri_rs
+      END SELECT
+
+      ! RI-RS kernels are implemented for linearized RT-BSE only; full RT-BSE always uses AO-RI.
+      IF (dft_control%rtp_control%rtp_method /= rtp_method_bse_linearized) THEN
+         IF (kernel_ri == rtp_bse_kernel_ri_rs) THEN
+            CPWARN("RI-RS kernels are implemented for linearized RT-BSE only; forcing AO")
+         END IF
+         my_rirs_kernel = .FALSE.
+      END IF
+
+      IF (PRESENT(rirs_kernel)) rirs_kernel = my_rirs_kernel
+
+   END SUBROUTINE rtbse_resolve_rirs_flag
+
+! **************************************************************************************************
 !> \brief Abort if the quasiparticle spectrum handed to the propagator is inverted or has diverged.
 !>
 !> Tests the fundamental gap per spin channel - not E(HOMO+1) - E(HOMO), since GW reorders levels -
@@ -1103,14 +1158,14 @@ CONTAINS
                    MAXVAL(bs_env%eigenval_scf_Gamma(1:homo, ispin))
 
          ! requiring a healthy SCF gap keeps the inversion test from firing on a genuine metal
-         IF (gap < -eps_qp_gap .AND. gap_scf > eps_qp_gap) THEN
+         IF (gap < -bs_env%eps_qp_gap .AND. gap_scf > bs_env%eps_qp_gap) THEN
             CALL cp_abort(__LOCATION__, &
                           "RTBSE: the quasiparticle gap of PROPERTIES%BANDSTRUCTURE%GW for spin "// &
                           TRIM(ADJUSTL(cp_to_string(ispin)))//" is negative ("// &
                           TRIM(ADJUSTL(cp_to_string(gap*evolt, '(F12.3)')))// &
                           " eV): propagating an inverted spectrum is meaningless. Check the GW "// &
                           "numerical parameters, or set "//TRIM(remedy))
-         ELSE IF (ABS(gap) > max_qp_gap) THEN
+         ELSE IF (ABS(gap) > bs_env%max_qp_gap) THEN
             CALL cp_abort(__LOCATION__, &
                           "RTBSE: the quasiparticle gap of PROPERTIES%BANDSTRUCTURE%GW for spin "// &
                           TRIM(ADJUSTL(cp_to_string(ispin)))//" is implausibly large ("// &
@@ -1572,127 +1627,29 @@ CONTAINS
       CALL dbcsr_release(rtbse_env%w_dbcsr)
    END SUBROUTINE release_sigma_workspace
 ! **************************************************************************************************
-!> \brief Multiplies real matrix by a complex matrix from the right
-!> \param trans_r op of matrix_r, as in parallel_gemm
-!> \param trans_c op of matrix_c: N, T or C
-!> \param na rows of the result
-!> \param nb columns of the result
-!> \param nc inner dimension of the product
-!> \param alpha factor of the product
-!> \param matrix_r real left factor
-!> \param matrix_c complex right factor
-!> \param beta parallel_gemm's beta, applied to the real and imaginary result scratch created here
-!> \param res complex result, overwritten
+!> \brief Left-multiply a complex AO matrix by the real overlap or its inverse.
+!> \param rtbse_env Full RT-BSE environment with two real AO work matrices
+!> \param matrix_r Real left factor
+!> \param matrix_c Complex right factor
+!> \param res Complex result in the same AO layout
 !> \date 09.2024
 !> \author Stepan Marek
-!> \note Splits the complex matrix into real and imaginary parts and runs one real gemm on each
 ! **************************************************************************************************
-   SUBROUTINE multiply_fm_cfm(trans_r, trans_c, na, nb, nc, &
-                              alpha, matrix_r, matrix_c, beta, res)
-      ! Transposition
-      CHARACTER(LEN=1)                                   :: trans_r, trans_c
-      INTEGER                                            :: na, nb, nc
-      REAL(KIND=dp)                                      :: alpha
-      TYPE(cp_fm_type)                                   :: matrix_r
-      TYPE(cp_cfm_type)                                  :: matrix_c
-      REAL(KIND=dp)                                      :: beta
-      TYPE(cp_cfm_type)                                  :: res
+   SUBROUTINE multiply_fm_cfm(rtbse_env, matrix_r, matrix_c, res)
+      TYPE(rtbse_env_type), INTENT(IN)                   :: rtbse_env
+      TYPE(cp_fm_type), INTENT(IN)                       :: matrix_r
+      TYPE(cp_cfm_type), INTENT(IN)                      :: matrix_c
+      TYPE(cp_cfm_type), INTENT(INOUT)                   :: res
 
-      CHARACTER(LEN=1)                                   :: trans_cr
-      REAL(KIND=dp)                                      :: i_unit
-      TYPE(cp_fm_type)                                   :: res_im, res_re, work_im, work_re
+      ASSOCIATE (work => rtbse_env%real_workspace, n => rtbse_env%n_ao)
+         CPASSERT(ASSOCIATED(res%matrix_struct, work(2)%matrix_struct))
+         CALL cp_cfm_to_fm(matrix_c, mtargetr=work(1))
+         CALL parallel_gemm("N", "N", n, n, n, 1.0_dp, matrix_r, work(1), 0.0_dp, work(2))
+         res%local_data(:, :)%re = work(2)%local_data
 
-! accept real numbers
-! TODO : Just use complex numbers and import z_one, z_zero etc.
-
-      CALL cp_fm_create(work_re, matrix_c%matrix_struct)
-      CALL cp_fm_create(work_im, matrix_c%matrix_struct)
-      CALL cp_fm_create(res_re, res%matrix_struct)
-      CALL cp_fm_create(res_im, res%matrix_struct)
-      CALL cp_cfm_to_fm(matrix_c, work_re, work_im)
-      SELECT CASE (trans_c)
-      CASE ("C")
-         i_unit = -1.0_dp
-         trans_cr = "T"
-      CASE ("T")
-         i_unit = 1.0_dp
-         trans_cr = "T"
-      CASE default
-         i_unit = 1.0_dp
-         trans_cr = "N"
-      END SELECT
-      ! Actual multiplication
-      CALL parallel_gemm(trans_r, trans_cr, na, nb, nc, &
-                         alpha, matrix_r, work_re, beta, res_re)
-      CALL parallel_gemm(trans_r, trans_cr, na, nb, nc, &
-                         i_unit*alpha, matrix_r, work_im, beta, res_im)
-      CALL cp_fm_to_cfm(res_re, res_im, res)
-      CALL cp_fm_release(work_re)
-      CALL cp_fm_release(work_im)
-      CALL cp_fm_release(res_re)
-      CALL cp_fm_release(res_im)
-
+         CALL cp_cfm_to_fm(matrix_c, mtargeti=work(1))
+         CALL parallel_gemm("N", "N", n, n, n, 1.0_dp, matrix_r, work(1), 0.0_dp, work(2))
+         res%local_data(:, :)%im = work(2)%local_data
+      END ASSOCIATE
    END SUBROUTINE multiply_fm_cfm
-! **************************************************************************************************
-!> \brief Multiplies complex matrix by a real matrix from the right
-!> \param trans_c op of matrix_c: N, T or C
-!> \param trans_r op of matrix_r, as in parallel_gemm
-!> \param na rows of the result
-!> \param nb columns of the result
-!> \param nc inner dimension of the product
-!> \param alpha factor of the product
-!> \param matrix_c complex left factor
-!> \param matrix_r real right factor
-!> \param beta parallel_gemm's beta, applied to the real and imaginary result scratch created here
-!> \param res complex result, overwritten
-!> \date 09.2024
-!> \author Stepan Marek
-!> \note Splits the complex matrix into real and imaginary parts and runs one real gemm on each
-! **************************************************************************************************
-   SUBROUTINE multiply_cfm_fm(trans_c, trans_r, na, nb, nc, &
-                              alpha, matrix_c, matrix_r, beta, res)
-      ! Transposition
-      CHARACTER(LEN=1)                                   :: trans_c, trans_r
-      INTEGER                                            :: na, nb, nc
-      REAL(KIND=dp)                                      :: alpha
-      TYPE(cp_cfm_type)                                  :: matrix_c
-      TYPE(cp_fm_type)                                   :: matrix_r
-      REAL(KIND=dp)                                      :: beta
-      TYPE(cp_cfm_type)                                  :: res
-
-      CHARACTER(LEN=1)                                   :: trans_cr
-      REAL(KIND=dp)                                      :: i_unit
-      TYPE(cp_fm_type)                                   :: res_im, res_re, work_im, work_re
-
-! accept real numbers
-! TODO : complex number support via interface?
-
-      CALL cp_fm_create(work_re, matrix_c%matrix_struct)
-      CALL cp_fm_create(work_im, matrix_c%matrix_struct)
-      CALL cp_fm_create(res_re, res%matrix_struct)
-      CALL cp_fm_create(res_im, res%matrix_struct)
-      CALL cp_cfm_to_fm(matrix_c, work_re, work_im)
-      SELECT CASE (trans_c)
-      CASE ("C")
-         i_unit = -1.0_dp
-         trans_cr = "T"
-      CASE ("T")
-         i_unit = 1.0_dp
-         trans_cr = "T"
-      CASE default
-         i_unit = 1.0_dp
-         trans_cr = "N"
-      END SELECT
-      ! Actual multiplication
-      CALL parallel_gemm(trans_cr, trans_r, na, nb, nc, &
-                         alpha, work_re, matrix_r, beta, res_re)
-      CALL parallel_gemm(trans_cr, trans_r, na, nb, nc, &
-                         i_unit*alpha, work_im, matrix_r, beta, res_im)
-      CALL cp_fm_to_cfm(res_re, res_im, res)
-      CALL cp_fm_release(work_re)
-      CALL cp_fm_release(work_im)
-      CALL cp_fm_release(res_re)
-      CALL cp_fm_release(res_im)
-
-   END SUBROUTINE multiply_cfm_fm
 END MODULE rt_bse_types

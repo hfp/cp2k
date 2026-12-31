@@ -14,10 +14,10 @@
 ! **************************************************************************************************
 MODULE rel_control_types
 
+   USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
+   USE cp_dbcsr_operations,             ONLY: dbcsr_deallocate_matrix_set
    USE input_constants,                 ONLY: rel_none,&
-                                              rel_pot_full,&
-                                              rel_trans_full,&
-                                              rel_zora_full
+                                              rel_sczora_mp
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get
@@ -42,11 +42,12 @@ MODULE rel_control_types
 
 ! **************************************************************************************************
 !> \brief contains the parameters needed by a relativistic calculation
-!> \param method used relativistic method (NONE, DKH)
-!> \param DKH_order order of the DKH transformation (2,3)
-!> \param transformation used blocks of the full matrix (FULL, MOLECULE, ATOM)
-!> \param z_cutoff considered range of the Coulomb interaction
-!> \param potential nuclear electron Coulomb potential (FULL, ERFC)
+!> \param method used relativistic method (NONE, DKH, ZORA)
+!> \param DKH_order order of the DKH transformation (0, 1, 2, 3)
+!> \param ZORA_type ZORA with atomic model potential, unscaled or scaled (MP, SCMP)
+!> \param x2c_spin_orbit_matrices spin-orbit matrices L^α_μν(R) of the X2C Hamiltonian in the
+!>        atomic orbitals, (α = x, y, z; cell R), computed with the X2C correction of the kinetic
+!>        energy matrix when DFT%SOC%METHOD is X2C
 !> \par History
 !>      09.2002 created [fawzi] for scf_control_type
 !>      10.2008 copied to rel_control_type [JT]
@@ -56,9 +57,7 @@ MODULE rel_control_types
       INTEGER                               :: rel_method = -1
       INTEGER                               :: rel_DKH_order = -1
       INTEGER                               :: rel_ZORA_type = -1
-      INTEGER                               :: rel_transformation = -1
-      INTEGER                               :: rel_z_cutoff = -1
-      INTEGER                               :: rel_potential = -1
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER :: x2c_spin_orbit_matrices => NULL()
    END TYPE rel_control_type
 
 CONTAINS
@@ -79,10 +78,7 @@ CONTAINS
 
       rel_control%rel_method = rel_none
       rel_control%rel_DKH_order = 2
-      rel_control%rel_ZORA_type = rel_zora_full
-      rel_control%rel_transformation = rel_trans_full
-      rel_control%rel_z_cutoff = 1
-      rel_control%rel_potential = rel_pot_full
+      rel_control%rel_ZORA_type = rel_sczora_mp
 
    END SUBROUTINE rel_c_create
 
@@ -93,14 +89,12 @@ CONTAINS
 !>      09.2002 created [fawzi] for scf_control_type
 !>      10.2008 copied to rel_control_type [JT]
 !> \author Fawzi Mohamed
-!> \note
-!>      at the moment does nothing
 ! **************************************************************************************************
    SUBROUTINE rel_c_release(rel_control)
 
-      TYPE(rel_control_type), INTENT(IN)                 :: rel_control
+      TYPE(rel_control_type), INTENT(INOUT)              :: rel_control
 
-      MARK_USED(rel_control)
+      CALL dbcsr_deallocate_matrix_set(rel_control%x2c_spin_orbit_matrices)
 
    END SUBROUTINE rel_c_release
 
@@ -130,12 +124,6 @@ CONTAINS
                                 i_val=rel_control%rel_DKH_order)
       CALL section_vals_val_get(rel_section, "ZORA_TYPE", &
                                 i_val=rel_control%rel_zora_type)
-      CALL section_vals_val_get(rel_section, "transformation", &
-                                i_val=rel_control%rel_transformation)
-      CALL section_vals_val_get(rel_section, "z_cutoff", &
-                                i_val=rel_control%rel_z_cutoff)
-      CALL section_vals_val_get(rel_section, "potential", &
-                                i_val=rel_control%rel_potential)
 
    END SUBROUTINE rel_c_read_parameters
 

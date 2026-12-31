@@ -35,13 +35,14 @@ MODULE bibliography
    ! all reference keys
    INTEGER, PUBLIC, SAVE :: Richters2018, VandeVondele2005a, VandeVondele2003, &
                             Laino2005, Laino2006, Goedecker1996, Hartwigsen1998, Krack2005, &
+                            FloresMoreno2006, Oleynichenko2023, &
                             Lippert1997, Lippert1999, Krack2000, Krack2002, Iannuzzi2005, &
                             Iannuzzi2006, Iannuzzi2007, Toukmaji1996, Martyna1999, &
                             VandeVondele2005b, Perdew1981, Avezac2005, Porezag1995, &
                             Seifert1996, Elstner1998, Zhechkov2005, Henkelman1999, Henkelman2014, Xiao2014, &
-                            Frigo2005, Nose1984a, Nose1984b, Brelaz1979, Bussi2007, &
+                            Frigo2005, McGrath2005, Nose1984a, Nose1984b, Brelaz1979, Bussi2007, &
                             Genovese2006, Genovese2007, Evans1983, Minary2003, Byrd1995, &
-                            VandeVondele2007, Ortiz1994, Becke1988, Perdew1996, Zhang1998, &
+                            VandeVondele2007, Ye2022, Ortiz1994, Becke1988, Perdew1996, Zhang1998, &
                             Perdew2008, Lee1988, Heyd2006, Vydrov2006, Heyd2003, Heyd2004, &
                             Vosko1980, Aguado2003, Essmann1995, Ewald1921, Darden1993, &
                             Bazant1996, Bazant1997, Goedecker2002, Lenosky2000, Siepmann1995, &
@@ -69,9 +70,9 @@ MODULE bibliography
                             Khaliullin2007, Khaliullin2008, Merlot2014, Lin2009, Lin2013, Lin2016ACE, &
                             Batzner2022, Batatia2022, DelBen2015, Souza2002, Umari2002, Stengel2009, &
                             Luber2014, Berghold2011, DelBen2015b, Campana2009, &
-                            Schiffmann2015, Bruck2014, Rappe1992, Ceriotti2012, &
+                            Schiffmann2015, Bruck2014, Rappe1992, Witt2009, Ceriotti2012, &
                             Ceriotti2010, Walewski2014, Monkhorst1976, MacDonald1978, Worlton1972, &
-                            Quan2026, &
+                            Quan2026, Reed2003, &
                             Gilbert2008, Schonherr2014, Ceriotti2014, BaniHashemian2016, &
                             Kapil2016, Heinzmann1976, Ehrhardt1985, Rybkin2016, West2006, &
                             Bates2013, Andermatt2016, Zhu2016, Schuett2016, Lu2004, &
@@ -86,7 +87,7 @@ MODULE bibliography
                             cp2kqs2020, Iannuzzi2026, Mirhosseini2026, Behler2007, Behler2011, Schran2020a, Schran2020b, &
                             Rycroft2009, Thomas2015, Brehm2018, Brehm2020, Shigeta2001, Heinecke2016, &
                             Brehm2021, Bussy2021a, Bussy2021b, Ditler2021, Ditler2022, Mattiat2019, &
-                            Mattiat2022, Belleflamme2023, Knizia2013, Musaelian2023, Eriksen2020, &
+                            Mattiat2022, Belleflamme2023, Knizia2013, Sayfutyarova2017, Musaelian2023, Eriksen2020, &
                             Bussy2023, Bussy2024, Wang2018, Zeng2023, Graml2024, Solca2024, &
                             Caldeweyher2017, Caldeweyher2019, Caldeweyher2020, Wittmann2024, Freeman1977, &
                             Gruneis2009, Blaha2010, KresseFurthmueller1996, &
@@ -95,7 +96,7 @@ MODULE bibliography
                             Sander2015, Schreiber2008, vanSetten2015, Setyawan2010, Ahart2024, Knysh2024, &
                             Schambeck2024, Mewes2018, Sertcan2024, Drautz2019, Lysogorskiy2021, Bochkarev2024, &
                             VazdaCruz2021, Chen2025, Hernandez2025, Marek2025, Hehn2022, Hehn2024, Pasquier2025, &
-                            Hedin1965, Hybertsen1986, Tyagi2024, Tyagi2026, &
+                            Hedin1965, Hybertsen1986, Tyagi2024, Tyagi2026, Tyagi2026b, &
                             Hanasaki2025, Graml2026, Graml2026b, Tan2025, Broyden1965, Johnson1988, Kerker1981, &
                             FuHo1983, MethfesselPaxton1989, Marzari1999, dosSantos2023, Mermin1965, &
                             KuhneHeskeProdan2020, Schreder2021, Schreder2024_1, &
@@ -105,7 +106,9 @@ MODULE bibliography
                             Wong2026, Loring2015, EsteveParedes2023, Cerjan2023, Bairnsfather2026, Davidson1975, &
                             Olsen1988, Stratmann1998, Vecharynski2017, Stathopoulos1998, Bai2012, &
                             Fukaya2014, Schreder2024_3, Pizzi2020, Marzari1997, Souza2001, &
-                            Hummel2017, Cheng2015, Fei2021, Bitzek2006, Guenole2020
+                            Hummel2017, Cheng2015, Fei2021, Bitzek2006, Guenole2020, Kaltak2020, &
+                            Douglas1974, Hess1986, vanLenthe1993, vanLenthe1994, vanWullen1998, Dyall1997, &
+                            Liu2009, Boettger2000
 
 CONTAINS
 
@@ -126,6 +129,13 @@ CONTAINS
 !>                the article number)
 ! **************************************************************************************************
    SUBROUTINE add_all_references()
+      CALL add_reference(key=Witt2009, &
+                         authors=s2a("A. Witt", "S. D. Ivanov", "M. Shiga", "H. Forbert", "D. Marx"), &
+                         title="On the applicability of centroid and ring polymer path integral "// &
+                         "molecular dynamics for vibrational spectroscopy", &
+                         source="J. Chem. Phys.", volume="130", pages="194510", &
+                         year=2009, doi="10.1063/1.3125009")
+
       CALL add_reference(key=Ceriotti2012, &
                          authors=s2a("M. Ceriotti", "D. Manolopoulos"), &
                          title="Efficient First-Principles Calculation "// &
@@ -416,6 +426,14 @@ CONTAINS
                          source="Comput. Phys. Commun.", volume="148", pages="124-135", &
                          year=2002, doi="10.1016/S0010-4655(02)00466-6")
 
+      CALL add_reference(key=McGrath2005, &
+                         authors=s2a("M. J. McGrath", "J. I. Siepmann", "I-F. W. Kuo", "C. J. Mundy", &
+                                     "J. VandeVondele", "J. Hutter", "F. Mohamed", "M. Krack"), &
+                         title="Isobaric–Isothermal Monte Carlo Simulations from First Principles: "// &
+                         "Application to Liquid Water at Ambient Conditions", &
+                         source="ChemPhysChem", volume="6", pages="1894-1901", &
+                         year=2005, doi="10.1002/cphc.200400580")
+
       CALL add_reference(key=Siepmann1995, &
                          authors=s2a("J. I. Siepmann", "M. Sprik"), &
                          title="Influence of surface topology and electrostatic potential on water/electrode systems ", &
@@ -478,6 +496,28 @@ CONTAINS
                          title="Relativistic separable dual-space Gaussian pseudopotentials from H to Rn", &
                          source="Phys. Rev. B", volume="58", pages="3641-3662", &
                          year=1998, doi="10.1103/PhysRevB.58.3641")
+
+      CALL add_reference(key=Boettger2000, &
+                         authors=s2a("J. C. Boettger"), &
+                         title="Approximate two-electron spin-orbit coupling term for "// &
+                         "density-functional-theory DFT calculations using the "// &
+                         "Douglas-Kroll-Hess transformation", &
+                         source="Phys. Rev. B", volume="62", pages="7809-7815", &
+                         year=2000, doi="10.1103/PhysRevB.62.7809")
+
+      CALL add_reference(key=FloresMoreno2006, &
+                         authors=s2a("R. Flores-Moreno", "R. J. Alvarez-Mendez", "A. Vela", "A. M. Koster"), &
+                         title="Half-numerical evaluation of pseudopotential integrals", &
+                         source="J. Comput. Chem.", volume="27", pages="1009-1019", &
+                         year=2006, doi="10.1002/jcc.20410")
+
+      CALL add_reference(key=Oleynichenko2023, &
+                         authors=s2a("A. V. Oleynichenko", "A. Zaitsevskii", "N. S. Mosyagin", "A. N. Petrov", &
+                                     "E. Eliav", "A. V. Titov"), &
+                         title="LIBGRPP: A Library for the Evaluation of Molecular Integrals of the Generalized "// &
+                         "Relativistic Pseudopotential Operator over Gaussian Functions", &
+                         source="Symmetry", volume="15", pages="197", &
+                         year=2023, doi="10.3390/sym15010197")
 
       CALL add_reference(key=Krack2005, &
                          authors=s2a("M. Krack"), &
@@ -647,6 +687,12 @@ CONTAINS
                          "in gas and condensed phases", &
                          source="J. Chem. Phys.", volume="127", pages="114105", &
                          year=2007, doi="10.1063/1.2770708")
+
+      CALL add_reference(key=Ye2022, &
+                         authors=s2a("H.-Z. Ye", "T. C. Berkelbach"), &
+                         title="Correlation-Consistent Gaussian Basis Sets for Solids Made Simple", &
+                         source="J. Chem. Theory Comput.", volume="18", pages="1595-1606", &
+                         year=2022, doi="10.1021/acs.jctc.1c01245")
 
       CALL add_reference(key=Ortiz1994, &
                          authors=s2a("G. Ortiz", "P. Ballone"), &
@@ -1682,6 +1728,13 @@ CONTAINS
                          source="Phys. Rev. B", volume="88", pages="035120", &
                          year=2013, doi="10.1103/PhysRevB.88.035120")
 
+      CALL add_reference(key=Reed2003, &
+                         authors=s2a("E. J. Reed", "L. E. Fried", "J. D. Joannopoulos"), &
+                         title="A Method for Tractable Dynamical Studies "// &
+                         "of Single and Double Shock Compression", &
+                         source="Phys. Rev. Lett.", volume="90", pages="235503", &
+                         year=2003, doi="10.1103/PhysRevLett.90.235503")
+
       CALL add_reference(key=Martin2003, &
                          authors=s2a("R. L. Martin"), &
                          title="Natural transition orbitals", &
@@ -1926,6 +1979,12 @@ CONTAINS
                          title="Intrinsic Atomic Orbitals: An Unbiased Bridge between Quantum Theory and Chemical Concepts", &
                          source="J. Chem. Theory Comput.", volume="9", pages="4834-4843", &
                          year=2013, doi="10.1021/ct400687b")
+
+      CALL add_reference(key=Sayfutyarova2017, &
+                         authors=s2a("E. R. Sayfutyarova", "Q. Sun", "G. K.-L. Chan", "G. Knizia"), &
+                         title="Automated Construction of Molecular Active Spaces from Atomic Valence Orbitals", &
+                         source="J. Chem. Theory Comput.", volume="13", pages="4063-4078", &
+                         year=2017, doi="10.1021/acs.jctc.7b00128")
 
       CALL add_reference(key=Musaelian2023, &
                          authors=s2a("A. Musaelian", "S. Batzner", "A. Johansson", &
@@ -2266,6 +2325,12 @@ CONTAINS
                          source="In preparation", &
                          year=2026)
 
+      CALL add_reference(key=Tyagi2026b, &
+                         authors=s2a("R. Tyagi", "M. Graml", "J. Wilhelm"), &
+                         title="Low-Scaling G0W0 with Real-Space Resolution of the Identity for Thousands of Atoms", &
+                         source="arXiv", pages="2612.18643", &
+                         year=2026, doi="10.48550/arXiv.2612.18643")
+
       CALL add_reference(key=Pasquier2025, &
                          authors=s2a("R. Pasquier", "M. Camarasa-Gómez", &
                                      "A. Hehn", "D. Hernangómez-Pérez", "J. Wilhelm"), &
@@ -2568,6 +2633,59 @@ CONTAINS
                          title="Nevanlinna Analytical Continuation", &
                          source="Phys. Rev. Lett.", volume="126", pages="056402", &
                          year=2021, doi="10.1103/PhysRevLett.126.056402")
+
+      CALL add_reference(key=Kaltak2020, &
+                         authors=s2a("M. Kaltak", "G. Kresse"), &
+                         title="Minimax isometry method: A compressive sensing approach for Matsubara "// &
+                         "summation in many-body perturbation theory", &
+                         source="Phys. Rev. B", volume="101", pages="205145", &
+                         year=2020, doi="10.1103/PhysRevB.101.205145")
+
+      CALL add_reference(key=Douglas1974, &
+                         authors=s2a("M. Douglas", "N. M. Kroll"), &
+                         title="Quantum electrodynamical corrections to the fine structure of helium", &
+                         source="Ann. Phys.", volume="82", pages="89-155", &
+                         year=1974, doi="10.1016/0003-4916(74)90333-9")
+
+      CALL add_reference(key=Hess1986, &
+                         authors=s2a("B. A. Hess"), &
+                         title="Relativistic electronic-structure calculations employing a two-component "// &
+                         "no-pair formalism with external-field projection operators", &
+                         source="Phys. Rev. A", volume="33", pages="3742-3748", &
+                         year=1986, doi="10.1103/PhysRevA.33.3742")
+
+      CALL add_reference(key=vanLenthe1993, &
+                         authors=s2a("E. van Lenthe", "E. J. Baerends", "J. G. Snijders"), &
+                         title="Relativistic regular two-component Hamiltonians", &
+                         source="J. Chem. Phys.", volume="99", pages="4597-4610", &
+                         year=1993, doi="10.1063/1.466059")
+
+      CALL add_reference(key=vanLenthe1994, &
+                         authors=s2a("E. van Lenthe", "E. J. Baerends", "J. G. Snijders"), &
+                         title="Relativistic total energy using regular approximations", &
+                         source="J. Chem. Phys.", volume="101", pages="9783-9792", &
+                         year=1994, doi="10.1063/1.467943")
+
+      CALL add_reference(key=vanWullen1998, &
+                         authors=s2a("C. van Wüllen"), &
+                         title="Molecular density functional calculations in the regular relativistic "// &
+                         "approximation: Method, application to coinage metal diatomics, hydrides, "// &
+                         "fluorides and chlorides, and comparison with first-order relativistic calculations", &
+                         source="J. Chem. Phys.", volume="109", pages="392-399", &
+                         year=1998, doi="10.1063/1.476576")
+
+      CALL add_reference(key=Dyall1997, &
+                         authors=s2a("K. G. Dyall"), &
+                         title="Interfacing relativistic and nonrelativistic methods. I. Normalized "// &
+                         "elimination of the small component in the modified Dirac equation", &
+                         source="J. Chem. Phys.", volume="106", pages="9618-9626", &
+                         year=1997, doi="10.1063/1.473860")
+
+      CALL add_reference(key=Liu2009, &
+                         authors=s2a("W. Liu", "D. Peng"), &
+                         title="Exact two-component Hamiltonians revisited", &
+                         source="J. Chem. Phys.", volume="131", pages="031104", &
+                         year=2009, doi="10.1063/1.3159445")
 
    END SUBROUTINE add_all_references
 

@@ -16,14 +16,6 @@ MODULE qs_active_space_methods
                          get_admm_env, &
                          admm_env_release
    USE atomic_kind_types, ONLY: atomic_kind_type
-   USE basis_set_types, ONLY: allocate_sto_basis_set, &
-                              create_gto_from_sto_basis, &
-                              deallocate_sto_basis_set, &
-                              gto_basis_set_type, &
-                              init_orb_basis_set, &
-                              set_sto_basis_set, &
-                              srules, &
-                              sto_basis_set_type
    USE cell_types, ONLY: cell_type, use_perd_none, use_perd_xyz
    USE cell_methods, ONLY: init_cell, set_cell_param, write_cell_low
    USE cp_blacs_env, ONLY: cp_blacs_env_type, cp_blacs_env_create, cp_blacs_env_release, BLACS_GRID_SQUARE
@@ -60,10 +52,10 @@ MODULE qs_active_space_methods
    USE erf_complex, ONLY: erfz_fast
    USE group_dist_types, ONLY: get_group_dist, release_group_dist, group_dist_d1_type
    USE input_constants, ONLY: &
-      casci_canonical, eri_method_full_gpw, eri_method_gpw_ht, eri_operator_coulomb, &
+      avas_selection, iao_projection, casci_canonical, eri_method_full_gpw, eri_method_gpw_ht, eri_operator_coulomb, &
       eri_operator_erf, eri_operator_erfc, eri_operator_gaussian, eri_operator_yukawa, &
       eri_operator_trunc, eri_operator_lr_trunc, &
-      fci_solver, manual_selection, mao_projection, no_solver, qiskit_solver, wannier_projection, &
+      fci_solver, manual_selection, mao_projection, no_solver, socket_solver, wannier_projection, &
       eri_poisson_analytic, eri_poisson_periodic, eri_poisson_mt, high_spin_roks, &
       ot_precond_full_single_inverse, ot_precond_solver_default
    USE kpoint_types, ONLY: get_kpoint_info, kpoint_type
@@ -90,7 +82,6 @@ MODULE qs_active_space_methods
    USE parallel_gemm_api, ONLY: parallel_gemm
    USE particle_list_types, ONLY: particle_list_type
    USE particle_types, ONLY: particle_type
-   USE periodic_table, ONLY: ptable
    USE physcon, ONLY: angstrom, bohr
    USE preconditioner, ONLY: make_preconditioner
    USE preconditioner_types, ONLY: destroy_preconditioner, &
@@ -124,9 +115,10 @@ MODULE qs_active_space_methods
                        qcschema_env_release, &
                        qcschema_to_hdf5, &
                        qcschema_type
-   USE qs_active_space_fci, ONLY: solve_active_space_fci
+   USE qs_active_space_fci, ONLY: solve_active_space_fci, solve_fci_ensemble, release_fci_ensemble, fci_ensemble_type
    USE qs_active_space_types, ONLY: active_space_type, &
                                     create_active_space_type, &
+                                    release_active_space_type, &
                                     csr_idx_from_combined, &
                                     csr_idx_to_combined, &
                                     eri_type, &
@@ -134,6 +126,7 @@ MODULE qs_active_space_methods
    USE qs_active_space_mixing, ONLY: active_space_mixing_label, &
                                      initialize_active_space_mixing, &
                                      update_active_density
+   USE qs_active_space_projection, ONLY: project_active_space
    USE qs_active_space_utils, ONLY: eri_to_array, &
                                     find_degenerate_splits, &
                                     subspace_matrix_to_array
@@ -231,19 +224,15 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'active_space_main'
 
-      CHARACTER(LEN=10)                                  :: cshell, lnam(5)
       CHARACTER(LEN=default_path_length)                 :: qcschema_filename
       CHARACTER(LEN=default_string_length)               :: basis_type, kp_scheme
-      INTEGER :: as_solver, eri_method, eri_operator, eri_print, group_size, handle, i, iatom, &
-         ishell, isp, ispin, iw, j, jm, m, max_orb_ind, mselect, n1, n2, nao, natom, nel, &
-         nelec_active, nelec_inactive, nelec_total, nkp, nmo, nmo_active, nmo_available, &
-         nmo_inactive, nmo_inactive_remaining, nmo_occ, nmo_virtual, nn1, nn2, nrow_global, nspins
-      INTEGER, DIMENSION(5)                              :: nshell
+      INTEGER :: as_solver, eri_method, eri_operator, eri_print, group_size, handle, i, isp, &
+         ispin, iw, j, jm, m, max_orb_ind, mselect, n1, n2, nao, nel, nelec_active, &
+         nelec_inactive, nelec_total, nkp, nmo, nmo_active, nmo_available, nmo_inactive, &
+         nmo_inactive_remaining, nmo_occ, nmo_virtual, nn1, nn2, nrow_global, nspins
       INTEGER, DIMENSION(:), POINTER                     :: invals
-      LOGICAL                                            :: do_ddapc, do_kpoints, ex_omega, &
-                                                            ex_operator, ex_perd, ex_rcut, &
-                                                            explicit, stop_after_print, store_wfn, &
-                                                            use_real_wfn
+      LOGICAL :: do_ddapc, do_kpoints, ensemble, ex_omega, ex_operator, ex_perd, ex_rcut, &
+         explicit, stop_after_print, store_wfn, use_real_wfn
       REAL(KIND=dp) :: eri_eps_filter, eri_eps_grid, eri_eps_int, eri_gpw_cutoff, eri_op_omega, &
          eri_rcut, eri_rel_cutoff, fel, focc, max_offdiag, maxocc, nze_percentage
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: eigenvalues
@@ -254,6 +243,7 @@ CONTAINS
       TYPE(cp_blacs_env_type), POINTER                   :: context
       TYPE(cp_fm_struct_type), POINTER                   :: fm_struct_tmp
       TYPE(cp_fm_type)                                   :: mo_virtual
+      TYPE(cp_fm_type), ALLOCATABLE, TARGET              :: projected(:)
       TYPE(cp_fm_type), POINTER                          :: fm_target_active, fm_target_inactive, &
                                                             fmat, mo_coeff, mo_ref, mo_target
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -275,8 +265,8 @@ CONTAINS
       TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(scf_control_type), POINTER                    :: scf_control
       TYPE(section_vals_type), POINTER                   :: adiabatic_rescaling, as_input, &
-                                                            hfx_section, input, loc_print, &
-                                                            loc_section, print_orb, xc_section
+                                                            hfx_section, input, print_orb, &
+                                                            xc_section
 
       !--------------------------------------------------------------------------------------------!
 
@@ -312,10 +302,7 @@ CONTAINS
          IF (.NOT. ASSOCIATED(kpoints%kp_env)) THEN
             CALL cp_abort(__LOCATION__, "Missing Gamma-point environment for active space module")
          END IF
-         IF (.NOT. ASSOCIATED(kpoints%kp_env(1)%kpoint_env)) THEN
-            CALL cp_abort(__LOCATION__, "Missing Gamma-point environment for active space module")
-         END IF
-         IF (.NOT. ASSOCIATED(kpoints%kp_env(1)%kpoint_env%mos)) THEN
+         IF (.NOT. ASSOCIATED(kpoints%kp_env(1)%mos)) THEN
             CALL cp_abort(__LOCATION__, "Missing Gamma-point MOs for active space module")
          END IF
       END IF
@@ -375,7 +362,16 @@ CONTAINS
          active_space_env%qcschema_filename = qcschema_filename
       END IF
 
-      CALL section_vals_val_get(as_input, "ACTIVE_ELECTRONS", i_val=nelec_active)
+      CALL section_vals_val_get(as_input, "ORBITAL_SELECTION", i_val=mselect)
+      SELECT CASE (mselect)
+      CASE (avas_selection, wannier_projection, mao_projection, iao_projection)
+         IF (do_kpoints) CPABORT("Omit KPOINTS for projection-based orbital selection.")
+         CALL project_active_space(qs_env, as_input, mselect, iw, projected, nelec_active, nmo_active)
+      CASE DEFAULT
+         CALL section_vals_val_get(as_input, "ACTIVE_ELECTRONS", i_val=nelec_active)
+         CALL section_vals_val_get(as_input, "ACTIVE_ORBITALS", explicit=explicit, i_val=nmo_active)
+         IF (.NOT. explicit) CPABORT("Number of Active Orbitals has to be specified.")
+      END SELECT
       CALL get_qs_env(qs_env, nelectron_total=nelec_total)
 
       IF (nelec_active <= 0) CPABORT("Specify a positive number of active electrons.")
@@ -403,18 +399,35 @@ CONTAINS
       active_space_env%restricted_orbitals = dft_control%roks
 
       ! define the active/inactive space orbitals
-      CALL section_vals_val_get(as_input, "ACTIVE_ORBITALS", explicit=explicit, i_val=nmo_active)
-      IF (.NOT. explicit) THEN
-         CALL cp_abort(__LOCATION__, "Number of Active Orbitals has to be specified.")
-      END IF
       active_space_env%nmo_active = nmo_active
       ! this is safe because nelec_inactive is always even
       nmo_inactive = nelec_inactive/2
       active_space_env%nmo_inactive = nmo_inactive
 
+      CALL section_vals_val_get(as_input, "AS_SOLVER", i_val=as_solver)
+      CALL section_vals_val_get(as_input, "FCI_ENSEMBLE", l_val=ensemble)
+      IF (ensemble) THEN
+         IF (as_solver /= fci_solver) THEN
+            CPABORT("FCI_ENSEMBLE requires AS_SOLVER FCI.")
+         END IF
+         ASSOCIATE (ms2 => active_space_env%multiplicity - 1)
+            IF (dft_control%roks .AND. (nspins /= 2 .OR. ms2 <= 0)) THEN
+               CPABORT("FCI_ENSEMBLE supports only high-spin ROKS.")
+            END IF
+            IF ((nspins == 1 .AND. ms2 /= 0) .OR. ms2 < 0 .OR. ms2 > nelec_active .OR. &
+                MOD(nelec_active + ms2, 2) /= 0 .OR. nelec_active + ms2 > 2*nmo_active .OR. &
+                nelec_active <= 0 .OR. nelec_active >= 2*nmo_active .OR. nmo_active < 2) THEN
+               CALL cp_abort(__LOCATION__, &
+                             "FCI_ENSEMBLE: incompatible active electron count, orbital count or multiplicity.")
+            END IF
+         END ASSOCIATE
+         CALL section_vals_val_get(as_input, "SCF_EMBEDDING", l_val=active_space_env%do_scf_embedding)
+         IF (.NOT. active_space_env%do_scf_embedding) THEN
+            CPABORT("FCI_ENSEMBLE requires SCF_EMBEDDING T.")
+         END IF
+      END IF
       CALL initialize_active_space_mixing(active_space_env, as_input)
 
-      CALL section_vals_val_get(as_input, "ORBITAL_SELECTION", i_val=mselect)
       IF (iw > 0) THEN
          SELECT CASE (mselect)
          CASE DEFAULT
@@ -422,6 +435,10 @@ CONTAINS
          CASE (casci_canonical)
             WRITE (iw, '(/,T3,A)') &
                "Active space orbitals selected using energy ordered canonical orbitals"
+         CASE (avas_selection)
+            WRITE (iw, '(/,T3,A)') "Atomic valence active space (AVAS)"
+         CASE (iao_projection)
+            WRITE (iw, '(/,T3,A)') "Active space selected using intrinsic atomic orbitals (IAO)"
          CASE (wannier_projection)
             WRITE (iw, '(/,T3,A)') &
                "Active space orbitals selected using projected Wannier orbitals"
@@ -437,41 +454,13 @@ CONTAINS
          WRITE (iw, '(T3,A,T70,I10)') "Number of active orbitals", nmo_active
       END IF
 
-      ! get projection spaces
-      CALL section_vals_val_get(as_input, "SUBSPACE_ATOM", i_val=iatom, explicit=explicit)
-      IF (explicit) THEN
-         CALL get_qs_env(qs_env, natom=natom)
-         IF (iatom <= 0 .OR. iatom > natom) THEN
-            IF (iw > 0) THEN
-               WRITE (iw, '(/,T3,A,I3)') "ERROR: SUBSPACE_ATOM number is not valid", iatom
-            END IF
-            CPABORT("Select a valid SUBSPACE_ATOM")
-         END IF
-      END IF
-      CALL section_vals_val_get(as_input, "SUBSPACE_SHELL", c_val=cshell, explicit=explicit)
-      nshell = 0
-      lnam = ""
-      IF (explicit) THEN
-         cshell = ADJUSTL(cshell)
-         n1 = 1
-         DO i = 1, 5
-            ishell = i
-            IF (cshell(n1:n1) == " ") THEN
-               ishell = ishell - 1
-               EXIT
-            END IF
-            READ (cshell(n1:), "(I1,A1)") nshell(i), lnam(i)
-            n1 = n1 + 2
-         END DO
-      END IF
-
       ! generate orbitals
       SELECT CASE (mselect)
       CASE DEFAULT
          CPABORT("Unknown orbital selection method")
-      CASE (casci_canonical)
+      CASE (casci_canonical, avas_selection, wannier_projection, mao_projection, iao_projection)
          IF (do_kpoints) THEN
-            mos => kpoints%kp_env(1)%kpoint_env%mos(:)
+            mos => kpoints%kp_env(1)%mos(:)
          ELSE
             CALL get_qs_env(qs_env, mos=mos)
          END IF
@@ -550,52 +539,55 @@ CONTAINS
             END IF
 
             ! calculate virtual MOs and copy inactive and active orbitals
-            IF (iw > 0) THEN
-               WRITE (iw, '(/,T3,A)') "Calculating virtual MOs..."
-            END IF
+            IF (iw > 0 .AND. .NOT. ALLOCATED(projected)) WRITE (iw, '(/,T3,A)') "Calculating virtual MOs..."
             DO ispin = 1, nspins
-               ! the selection needs canonical SCF orbitals (e.g. not after OT)
-               CALL ensure_canonical_orbitals(qs_env, mos(ispin), ks_matrix(ispin)%matrix, ispin, &
-                                              .FALSE., do_kpoints, iw)
-               ! nmo_available is the number of MOs available from the SCF calculation:
-               ! this is at least the number of occupied orbitals in the SCF, plus
-               ! any number of added MOs (virtuals) requested in the SCF section
-               CALL get_mo_set(mos(ispin), mo_coeff=mo_ref, nmo=nmo_available)
+               IF (ALLOCATED(projected)) THEN
+                  mo_ref => projected(ispin)
+                  nmo_available = nmo_occ
+               ELSE
+                  ! the selection needs canonical SCF orbitals (e.g. not after OT)
+                  CALL ensure_canonical_orbitals(qs_env, mos(ispin), ks_matrix(ispin)%matrix, ispin, &
+                                                 .FALSE., do_kpoints, iw)
+                  ! nmo_available is the number of MOs available from the SCF calculation:
+                  ! this is at least the number of occupied orbitals in the SCF, plus
+                  ! any number of added MOs (virtuals) requested in the SCF section
+                  CALL get_mo_set(mos(ispin), mo_coeff=mo_ref, nmo=nmo_available)
 
-               ! calculate how many extra MOs we still have to compute
-               nmo_virtual = nmo_occ - nmo_available
-               nmo_virtual = MAX(nmo_virtual, 0)
+                  ! calculate how many extra MOs we still have to compute
+                  nmo_virtual = nmo_occ - nmo_available
+                  nmo_virtual = MAX(nmo_virtual, 0)
 
-               NULLIFY (evals_virtual)
-               ALLOCATE (evals_virtual(nmo_virtual))
+                  NULLIFY (evals_virtual)
+                  ALLOCATE (evals_virtual(nmo_virtual))
 
-               CALL cp_fm_get_info(mo_ref, context=context, para_env=para_env, &
-                                   nrow_global=nrow_global)
+                  CALL cp_fm_get_info(mo_ref, context=context, para_env=para_env, &
+                                      nrow_global=nrow_global)
 
-               CALL cp_fm_struct_create(fm_struct_tmp, para_env=para_env, context=context, &
-                                        nrow_global=nrow_global, ncol_global=nmo_virtual)
-               CALL cp_fm_create(mo_virtual, fm_struct_tmp, name="virtual")
-               CALL cp_fm_struct_release(fm_struct_tmp)
-               CALL cp_fm_init_random(mo_virtual, nmo_virtual)
+                  CALL cp_fm_struct_create(fm_struct_tmp, para_env=para_env, context=context, &
+                                           nrow_global=nrow_global, ncol_global=nmo_virtual)
+                  CALL cp_fm_create(mo_virtual, fm_struct_tmp, name="virtual")
+                  CALL cp_fm_struct_release(fm_struct_tmp)
+                  CALL cp_fm_init_random(mo_virtual, nmo_virtual)
 
-               ! compute missing virtual MOs
-               CALL virtual_orbital_preconditioner(local_preconditioner, mos(ispin), ks_matrix(ispin)%matrix, &
-                                                   s_matrix(1)%matrix, nmo_virtual, para_env, context)
-               CALL ot_eigensolver(matrix_h=ks_matrix(ispin)%matrix, matrix_s=s_matrix(1)%matrix, &
-                                   matrix_c_fm=mo_virtual, matrix_orthogonal_space_fm=mo_ref, &
-                                   eps_gradient=scf_control%eps_lumos, &
-                                   preconditioner=local_preconditioner, &
-                                   iter_max=scf_control%max_iter_lumos, &
-                                   size_ortho_space=nmo_available)
-               IF (ASSOCIATED(local_preconditioner)) THEN
-                  CALL destroy_preconditioner(local_preconditioner)
-                  DEALLOCATE (local_preconditioner)
+                  ! compute missing virtual MOs
+                  CALL virtual_orbital_preconditioner(local_preconditioner, mos(ispin), ks_matrix(ispin)%matrix, &
+                                                      s_matrix(1)%matrix, nmo_virtual, para_env, context)
+                  CALL ot_eigensolver(matrix_h=ks_matrix(ispin)%matrix, matrix_s=s_matrix(1)%matrix, &
+                                      matrix_c_fm=mo_virtual, matrix_orthogonal_space_fm=mo_ref, &
+                                      eps_gradient=scf_control%eps_lumos, &
+                                      preconditioner=local_preconditioner, &
+                                      iter_max=scf_control%max_iter_lumos, &
+                                      size_ortho_space=nmo_available)
+                  IF (ASSOCIATED(local_preconditioner)) THEN
+                     CALL destroy_preconditioner(local_preconditioner)
+                     DEALLOCATE (local_preconditioner)
+                  END IF
+
+                  ! get the eigenvalues
+                  CALL calculate_subspace_eigenvalues(mo_virtual, ks_matrix(ispin)%matrix, evals_virtual)
                END IF
 
-               ! get the eigenvalues
-               CALL calculate_subspace_eigenvalues(mo_virtual, ks_matrix(ispin)%matrix, evals_virtual)
-
-               ! orbital energies <i|F|i> of the SCF orbitals, which are used unchanged
+               ! Diagonal Fock elements in the selected basis
                CALL calculate_orbital_fock_elements(mo_ref, ks_matrix(ispin)%matrix, &
                                                     eigenvalues(:, ispin), max_offdiag)
 
@@ -636,19 +628,25 @@ CONTAINS
                      mo_set%occupation_numbers(m) = 0.0_dp
                   ELSE
                      CALL cp_fm_to_fm(mo_ref, mo_target, 1, m, m)
-                     mo_set%occupation_numbers(m) = mos(ispin)%occupation_numbers(m)
+                     IF (ALLOCATED(projected)) THEN
+                        mo_set%occupation_numbers(m) = MERGE(maxocc, 0.0_dp, (i - 1)*NINT(maxocc) < nel)
+                     ELSE
+                        mo_set%occupation_numbers(m) = mos(ispin)%occupation_numbers(m)
+                     END IF
                   END IF
                   mo_set%eigenvalues(m) = eigenvalues(m, ispin)
                END DO
                ! Release
-               DEALLOCATE (evals_virtual)
-               CALL cp_fm_release(mo_virtual)
+               IF (.NOT. ALLOCATED(projected)) THEN
+                  DEALLOCATE (evals_virtual)
+                  CALL cp_fm_release(mo_virtual)
+               END IF
             END DO
 
             IF (iw > 0) THEN
                DO ispin = 1, nspins
-                  WRITE (iw, '(/,T3,A,I3,T66,A)') "Canonical Orbital Selection for spin", ispin, &
-                     "[atomic units]"
+                  WRITE (iw, '(/,T3,A,I3,T66,A)') MERGE("Projected", "Canonical", ALLOCATED(projected))// &
+                     " Orbital Selection for spin", ispin, "[atomic units]"
                   DO i = 1, nmo_inactive, 4
                      jm = MIN(3, nmo_inactive - i)
                      WRITE (iw, '(T3,4(F14.6,A5))') (eigenvalues(i + j, ispin), " [I]", j=0, jm)
@@ -657,7 +655,11 @@ CONTAINS
                      jm = MIN(3, nmo_inactive + nmo_active - i)
                      WRITE (iw, '(T3,4(F14.6,A5))') (eigenvalues(i + j, ispin), " [A]", j=0, jm)
                   END DO
-                  WRITE (iw, '(/,T3,A,I3)') "Active Orbital Indices for spin", ispin
+                  IF (ALLOCATED(projected)) THEN
+                     WRITE (iw, '(/,T3,A,I3)') "Active orbital indices in the projected basis for spin", ispin
+                  ELSE
+                     WRITE (iw, '(/,T3,A,I3)') "Active Orbital Indices for spin", ispin
+                  END IF
                   DO i = 1, SIZE(active_space_env%active_orbitals, 1), 4
                      jm = MIN(3, SIZE(active_space_env%active_orbitals, 1) - i)
                      WRITE (iw, '(T3,4(I4))') (active_space_env%active_orbitals(i + j, ispin), j=0, jm)
@@ -705,7 +707,7 @@ CONTAINS
             END DO
 
             IF (do_kpoints) THEN
-               mos => kpoints%kp_env(1)%kpoint_env%mos(:)
+               mos => kpoints%kp_env(1)%mos(:)
             ELSE
                CALL get_qs_env(qs_env, mos=mos)
             END IF
@@ -866,22 +868,13 @@ CONTAINS
             DEALLOCATE (eigenvalues)
          END IF
 
-      CASE (wannier_projection)
-         NULLIFY (loc_section, loc_print)
-         loc_section => section_vals_get_subs_vals(as_input, "LOCALIZE")
-         CPASSERT(ASSOCIATED(loc_section))
-         loc_print => section_vals_get_subs_vals(as_input, "LOCALIZE%PRINT")
-         !
-         CPABORT("not yet available")
-         !
-      CASE (mao_projection)
-         !
-         CPABORT("not yet available")
-         !
       END SELECT
 
-      ! Warn if the active space splits a set of degenerate orbitals
-      CALL check_active_space_degeneracy(active_space_env, mos)
+      IF (ALLOCATED(projected)) THEN
+         CALL cp_fm_release(projected)
+      ELSE
+         CALL check_active_space_degeneracy(active_space_env, mos)
+      END IF
 
       ! Print orbitals on Cube files
       print_orb => section_vals_get_subs_vals(as_input, "PRINT_ORBITAL_CUBES")
@@ -898,6 +891,7 @@ CONTAINS
                   '!----------------- Early End of Active Space Interface -----------------------!'
             END IF
 
+            CALL release_active_space_type(active_space_env)
             CALL timestop(handle)
 
             RETURN
@@ -1099,37 +1093,28 @@ CONTAINS
          CALL get_mo_set(mo_set, mo_coeff=mo_coeff, nmo=nmo)
          CALL create_subspace_matrix(mo_coeff, active_space_env%p_active(isp), nmo)
       END DO
-      SELECT CASE (mselect)
-      CASE DEFAULT
-         CPABORT("Unknown orbital selection method")
-      CASE (casci_canonical, manual_selection)
-         focc = 2.0_dp
-         IF (nspins == 2) focc = 1.0_dp
-         DO isp = 1, nspins
-            fmat => active_space_env%p_active(isp)
-            CALL cp_fm_set_all(fmat, alpha=0.0_dp)
-            IF (nspins == 2) THEN
-               IF (isp == 1) THEN
-                  nel = (active_space_env%nelec_active + active_space_env%multiplicity - 1)/2
-               ELSE
-                  nel = (active_space_env%nelec_active - active_space_env%multiplicity + 1)/2
-               END IF
+      focc = 2.0_dp
+      IF (nspins == 2) focc = 1.0_dp
+      DO isp = 1, nspins
+         fmat => active_space_env%p_active(isp)
+         CALL cp_fm_set_all(fmat, alpha=0.0_dp)
+         IF (nspins == 2) THEN
+            IF (isp == 1) THEN
+               nel = (active_space_env%nelec_active + active_space_env%multiplicity - 1)/2
             ELSE
-               nel = active_space_env%nelec_active
+               nel = (active_space_env%nelec_active - active_space_env%multiplicity + 1)/2
             END IF
-            DO i = 1, nmo_active
-               m = active_space_env%active_orbitals(i, isp)
-               fel = MIN(focc, REAL(nel, KIND=dp))
-               CALL cp_fm_set_element(fmat, m, m, fel)
-               nel = nel - NINT(fel)
-               nel = MAX(nel, 0)
-            END DO
+         ELSE
+            nel = active_space_env%nelec_active
+         END IF
+         DO i = 1, nmo_active
+            m = active_space_env%active_orbitals(i, isp)
+            fel = MIN(focc, REAL(nel, KIND=dp))
+            CALL cp_fm_set_element(fmat, m, m, fel)
+            nel = nel - NINT(fel)
+            nel = MAX(nel, 0)
          END DO
-      CASE (wannier_projection)
-         CPABORT("NOT IMPLEMENTED")
-      CASE (mao_projection)
-         CPABORT("NOT IMPLEMENTED")
-      END SELECT
+      END DO
 
       ! compute alpha-beta overlap matrix in case of spin-polarized calculation
       CALL calculate_spin_pol_overlap(active_space_env%mos_active, qs_env, active_space_env)
@@ -1185,7 +1170,6 @@ CONTAINS
       CALL set_qs_env(qs_env, active_space=active_space_env)
 
       ! Perform the embedding calculation when an active-space solver is specified
-      CALL section_vals_val_get(as_input, "AS_SOLVER", i_val=as_solver)
       SELECT CASE (as_solver)
       CASE (no_solver)
          IF (iw > 0) THEN
@@ -1193,7 +1177,7 @@ CONTAINS
             CALL m_flush(iw)
          END IF
          CALL para_env%sync()
-      CASE (qiskit_solver)
+      CASE (socket_solver)
          CALL rsdft_embedding(qs_env, active_space_env, as_input)
          CALL qs_scf_compute_properties(qs_env, wf_type="MC-DFT", do_mp2=.FALSE.)
       CASE (fci_solver)
@@ -1206,7 +1190,7 @@ CONTAINS
       ! Output a FCIDUMP file if requested
       IF (active_space_env%fcidump) THEN
          CALL fcidump(active_space_env, as_input, dft_control%roks, &
-                      dft_control%roks .AND. mselect == casci_canonical .AND. as_solver == no_solver)
+                      dft_control%roks .AND. mselect /= manual_selection .AND. as_solver == no_solver)
       END IF
 
       ! Output the inactive and active orbitals in FCIDUMP order as a Molden file if requested
@@ -2148,9 +2132,9 @@ CONTAINS
       END DO
       DEALLOCATE (mo_coeff_as, fm_mo_coeff_as)
       CALL release_neighbor_list_sets(sab_orb_sub)
-      CALL cp_blacs_env_release(blacs_env_sub)
       CALL dbcsr_release(mat_munu%matrix)
       DEALLOCATE (mat_munu%matrix)
+      CALL cp_blacs_env_release(blacs_env_sub)
       CALL pw_env_release(pw_env_sub)
       ! Return to the old qs_control
       dft_control%qs_control => qs_control_old
@@ -3146,69 +3130,6 @@ CONTAINS
    END SUBROUTINE build_subspace_spin_fock_matrix
 
 ! **************************************************************************************************
-!> \brief Creates a local basis
-!> \param pro_basis_set ...
-!> \param zval ...
-!> \param ishell ...
-!> \param nshell ...
-!> \param lnam ...
-!> \par History
-!>      05.2016 created [JGH]
-! **************************************************************************************************
-   SUBROUTINE create_pro_basis(pro_basis_set, zval, ishell, nshell, lnam)
-      TYPE(gto_basis_set_type), POINTER                  :: pro_basis_set
-      INTEGER, INTENT(IN)                                :: zval, ishell
-      INTEGER, DIMENSION(:), INTENT(IN)                  :: nshell
-      CHARACTER(LEN=*), DIMENSION(:), INTENT(IN)         :: lnam
-
-      CHARACTER(LEN=6), DIMENSION(:), POINTER            :: sym
-      INTEGER                                            :: i, l, nj
-      INTEGER, DIMENSION(4, 7)                           :: ne
-      INTEGER, DIMENSION(:), POINTER                     :: lq, nq
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: zet
-      TYPE(sto_basis_set_type), POINTER                  :: sto_basis_set
-
-      CPASSERT(.NOT. ASSOCIATED(pro_basis_set))
-      NULLIFY (sto_basis_set)
-
-      ! electronic configuration
-      ne = 0
-      DO l = 1, 4 !lq(1)+1
-         nj = 2*(l - 1) + 1
-         DO i = l, 7 ! nq(1)
-            ne(l, i) = ptable(zval)%e_conv(l - 1) - 2*nj*(i - l)
-            ne(l, i) = MAX(ne(l, i), 0)
-            ne(l, i) = MIN(ne(l, i), 2*nj)
-         END DO
-      END DO
-      ALLOCATE (nq(ishell), lq(ishell), zet(ishell), sym(ishell))
-      DO i = 1, ishell
-         nq(i) = nshell(i)
-         SELECT CASE (lnam(i))
-         CASE ('S', 's')
-            lq(i) = 0
-         CASE ('P', 'p')
-            lq(i) = 1
-         CASE ('D', 'd')
-            lq(i) = 2
-         CASE ('F', 'f')
-            lq(i) = 3
-         CASE DEFAULT
-            CPABORT("Wrong l QN")
-         END SELECT
-         sym(i) = lnam(i)
-         zet(i) = srules(zval, ne, nq(1), lq(1))
-      END DO
-      CALL allocate_sto_basis_set(sto_basis_set)
-      CALL set_sto_basis_set(sto_basis_set, nshell=1, nq=nq, lq=lq, zet=zet, symbol=sym)
-      CALL create_gto_from_sto_basis(sto_basis_set, pro_basis_set, 6)
-      pro_basis_set%norm_type = 2
-      CALL init_orb_basis_set(pro_basis_set)
-      CALL deallocate_sto_basis_set(sto_basis_set)
-
-   END SUBROUTINE create_pro_basis
-
-! **************************************************************************************************
 !> \brief Update the density matrix in AO basis with the active density contribution
 !> \param active_space_env the active space environment
 !> \param rho_ao the density matrix in AO basis
@@ -3321,11 +3242,14 @@ CONTAINS
 !> \brief Compute and print the AS rdm and the natural orbitals occupation numbers
 !> \param active_space_env active space environment
 !> \param iw output unit
+!> \param ensemble_density Verified alpha or spin-summed density in the final field
+!> \param ensemble_beta Verified beta density in the final field
 !> \author Stefano Battaglia
 ! **************************************************************************************************
-   SUBROUTINE print_pmat_noon(active_space_env, iw)
+   SUBROUTINE print_pmat_noon(active_space_env, iw, ensemble_density, ensemble_beta)
       TYPE(active_space_type), POINTER                   :: active_space_env
       INTEGER                                            :: iw
+      REAL(KIND=dp), DIMENSION(:), INTENT(IN), OPTIONAL  :: ensemble_density, ensemble_beta
 
       INTEGER                                            :: i1, i2, ii, ispin, jm, m1, m2, &
                                                             nmo_active, nspins
@@ -3343,17 +3267,30 @@ CONTAINS
          noon(:, ispin) = 0.0_dp
          pmat = 0.0_dp
 
-         DO i1 = 1, nmo_active
-            m1 = active_space_env%active_orbitals(i1, ispin)
-            DO i2 = 1, nmo_active
-               m2 = active_space_env%active_orbitals(i2, ispin)
-               CALL cp_fm_get_element(p_active, m1, m2, pmat(i1, i2))
+         IF (PRESENT(ensemble_density)) THEN
+            IF (ispin == 1) THEN
+               pmat(:, :) = RESHAPE(ensemble_density, SHAPE(pmat))
+            ELSE
+               CPASSERT(PRESENT(ensemble_beta))
+               pmat(:, :) = RESHAPE(ensemble_beta, SHAPE(pmat))
+            END IF
+         ELSE
+            DO i1 = 1, nmo_active
+               m1 = active_space_env%active_orbitals(i1, ispin)
+               DO i2 = 1, nmo_active
+                  m2 = active_space_env%active_orbitals(i2, ispin)
+                  CALL cp_fm_get_element(p_active, m1, m2, pmat(i1, i2))
+               END DO
             END DO
-         END DO
+         END IF
 
          IF (iw > 0) THEN
             WRITE (iw, '(/,T3,A,I2,A)') "Active space density matrix for spin ", ispin
             DO i1 = 1, nmo_active
+               IF (PRESENT(ensemble_density)) THEN
+                  WRITE (iw, '(T3,*(1X,ES20.12))') pmat(i1, :)
+                  CYCLE
+               END IF
                DO ii = 1, nmo_active, 8
                   jm = MIN(7, nmo_active - ii)
                   WRITE (iw, '(T3,6(F9.4))') (pmat(i1, ii + i2), i2=0, jm)
@@ -3393,15 +3330,17 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'local_fci_embedding'
 
+      CHARACTER(LEN=15)                                  :: update_label
       INTEGER                                            :: handle, iter, iw, max_iter
-      LOGICAL                                            :: converged, do_scf_embedding
+      LOGICAL                                            :: converged, do_scf_embedding, ensemble
       REAL(KIND=dp)                                      :: delta_E, energy_corr, energy_new, &
-                                                            energy_old, energy_scf, eps_iter, t1, &
-                                                            t2
+                                                            energy_old, energy_scf, eps_iter, &
+                                                            eps_rdm, rdm_residual, t1, t2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: p_act_mo_a, p_act_mo_b
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
       TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(fci_ensemble_type)                            :: state
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos_active
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(qs_energy_type), POINTER                      :: energy
@@ -3422,19 +3361,38 @@ CONTAINS
       IF (max_iter < 0) CPABORT("Specify a non-negative number of max iterations.")
       CALL section_vals_val_get(as_input, "EPS_ITER", r_val=eps_iter)
       IF (eps_iter < 0.0_dp) CPABORT("Specify a non-negative convergence threshold.")
+      CALL section_vals_val_get(as_input, "EPS_RDM", r_val=eps_rdm)
+      IF (.NOT. (eps_rdm >= 0.0_dp)) CPABORT("EPS_RDM must be non-negative.")
 
       CALL get_qs_env(qs_env, rho=rho, energy=energy, ks_env=ks_env)
       CALL qs_rho_get(rho, rho_ao=rho_ao)
 
+      CALL section_vals_val_get(as_input, "FCI_ENSEMBLE", l_val=ensemble)
+      IF (ensemble) THEN
+         CALL section_vals_val_get(as_input, "EPS_FCI_GAP", r_val=state%gap)
+         IF (.NOT. (state%gap > 0.0_dp .AND. eps_rdm > 0.0_dp) .OR. max_iter < 2) THEN
+            CPABORT("FCI_ENSEMBLE requires positive EPS_FCI_GAP and EPS_RDM and MAX_ITER >= 2.")
+         END IF
+      END IF
       IF (iw > 0) THEN
          WRITE (UNIT=iw, FMT="(/,T2,A,/)") &
             "RANGE-SEPARATED DFT EMBEDDING WITH LIBFCI SOLVER"
          WRITE (iw, '(T3,A,T68,I12)') "Max. iterations", max_iter
-         WRITE (iw, '(T3,A,T68,E12.4)') "Conv. threshold", eps_iter
-         WRITE (iw, '(T3,A,T68,A)') "Density mixer", TRIM(active_space_mixing_label(active_space_env))
-         WRITE (iw, '(T3,A,T66,F14.2)') "Mixing alpha", active_space_env%alpha
-         WRITE (UNIT=iw, FMT="(/,T3,A,T11,A,T21,A,T34,A,T55,A,T75,A,/,T3,A)") &
-            "Iter", "Update", "Time", "Corr. energy", "Total energy", "Change", REPEAT("-", 78)
+         WRITE (iw, '(T3,A,T68,E12.4)') "Energy threshold", eps_iter
+         WRITE (iw, '(T3,A,T68,E12.4)') "1-RDM threshold", eps_rdm
+         IF (ensemble) THEN
+            IF (active_space_env%nspins == 1) THEN
+               WRITE (iw, '(T3,A,T68,E12.4)') "T=0 singlet ensemble (Davidson) gap threshold [Ha]", state%gap
+            ELSE
+               WRITE (iw, '(T3,A,T68,E12.4)') "T=0 ensemble (Davidson) gap threshold [Ha]", state%gap
+            END IF
+            WRITE (iw, '(T3,A)') "Trial rows show proposed steps. Only Verified reports the raw ensemble residual."
+         ELSE
+            WRITE (iw, '(T3,A,T68,A)') "Density mixer", TRIM(active_space_mixing_label(active_space_env))
+            WRITE (iw, '(T3,A,T66,F14.2)') "Mixing alpha", active_space_env%alpha
+         END IF
+         WRITE (UNIT=iw, FMT="(/,T3,A,T11,A,T21,A,T34,A,T55,A,T75,A,T84,A,/,T3,A)") &
+            "Iter", "Update", "Time", "Corr. energy", "Total energy", "Change", "Max |dP|", REPEAT("-", 90)
       END IF
 
       iter = 0
@@ -3446,32 +3404,45 @@ CONTAINS
       DO WHILE (iter < max_iter)
          iter = iter + 1
 
-         IF (active_space_env%nspins == 2) THEN
-            CALL solve_active_space_fci(active_space_env, para_env, p_act_mo_a, p_act_mo_b)
-            active_space_env%energy_total = active_space_env%energy_inactive + active_space_env%energy_active
-            CALL update_active_density(p_act_mo_a, active_space_env, p_act_mo_b)
-            DEALLOCATE (p_act_mo_a, p_act_mo_b)
+         IF (ensemble) THEN
+            CALL solve_fci_ensemble(state, active_space_env, para_env, eps_iter, eps_rdm, p_act_mo_a, p_act_mo_b)
+            update_label = MERGE("Verified", "Trial   ", state%verified)
          ELSE
-            CALL solve_active_space_fci(active_space_env, para_env, p_act_mo_a)
-            active_space_env%energy_total = active_space_env%energy_inactive + active_space_env%energy_active
-            CALL update_active_density(p_act_mo_a, active_space_env)
-            DEALLOCATE (p_act_mo_a)
+            CALL solve_active_space_fci(active_space_env, para_env, p_act_mo_a, p_act_mo_b)
+            update_label = active_space_mixing_label(active_space_env)
          END IF
+         active_space_env%energy_total = active_space_env%energy_inactive + active_space_env%energy_active
 
          energy_old = energy_new
          energy_new = active_space_env%energy_total
          energy_corr = energy_new - energy_scf
          delta_E = energy_new - energy_old
+         converged = do_scf_embedding .AND. ABS(delta_E) <= eps_iter
+         IF (ensemble) converged = converged .AND. state%verified
+         CALL update_active_density(p_act_mo_a, active_space_env, eps_rdm, rdm_residual, converged, p_act_mo_b)
 
          t2 = t1
          t1 = m_walltime()
          IF (iw > 0) THEN
             WRITE (UNIT=iw, &
-                   FMT="(T3,I4,T11,A,T19,F6.1,T28,F18.10,T49,F18.10,T70,ES11.2)") &
-               iter, TRIM(active_space_mixing_label(active_space_env)), &
-               t1 - t2, energy_corr, energy_new, delta_E
+                   FMT="(T3,I4,T11,A,T19,F6.1,T28,F18.10,T49,F18.10,T70,ES11.2,T82,ES11.2)") &
+               iter, TRIM(update_label), &
+               t1 - t2, energy_corr, energy_new, delta_E, rdm_residual
+            IF (ensemble .AND. converged) THEN
+               IF (active_space_env%nspins == 1) THEN
+                  WRITE (iw, '(T3,A,I6)') "Ensemble singlets:", state%cluster_size
+               ELSE
+                  WRITE (iw, '(T3,A,I6)') "Ensemble states:", state%cluster_size
+               END IF
+               WRITE (iw, '(T3,A,ES18.10)') "Ensemble width [Ha]:", state%width
+               WRITE (iw, '(T3,A,ES18.10)') "Ensemble residual:", state%residual
+               WRITE (iw, '(T3,A,*(1X,F16.12))') "Ensemble weights:", state%weights
+            END IF
             CALL m_flush(iw)
          END IF
+
+         ! Keep the Hamiltonian whose energy and density passed both tests.
+         IF (converged .AND. eps_rdm > 0.0_dp) EXIT
 
          CALL update_density_ao(active_space_env, rho_ao)
          CALL qs_rho_update_rho(rho, qs_env=qs_env)
@@ -3492,20 +3463,19 @@ CONTAINS
             END IF
             converged = .TRUE.
             EXIT
-         ELSE IF (ABS(delta_E) <= eps_iter) THEN
-            IF (iw > 0) THEN
-               WRITE (UNIT=iw, FMT="(/,T3,A,I5,A)") &
-                  "*** rs-DFT embedding run converged in ", iter, " iteration(s) ***"
-            END IF
-            converged = .TRUE.
-            EXIT
          END IF
+         IF (converged) EXIT
       END DO
 
-      IF (.NOT. converged) THEN
-         IF (iw > 0) THEN
-            WRITE (UNIT=iw, FMT="(/,T3,A,I5,A)") &
-               "*** rs-DFT embedding did not converged after ", iter, " iteration(s) ***"
+      IF (ensemble) THEN
+         CALL release_fci_ensemble(state)
+         IF (.NOT. converged) CPABORT("FCI_ENSEMBLE failed to converge.")
+      END IF
+      IF (iw > 0 .AND. do_scf_embedding) THEN
+         IF (converged) THEN
+            WRITE (iw, "(/,T3,A,I5,A)") "*** rs-DFT embedding run converged in ", iter, " iteration(s) ***"
+         ELSE
+            WRITE (iw, "(/,T3,A,I5,A)") "*** rs-DFT embedding did not converge after ", iter, " iteration(s) ***"
          END IF
       END IF
 
@@ -3524,7 +3494,11 @@ CONTAINS
             "Total rs-DFT energy:", active_space_env%energy_total
       END IF
 
-      CALL print_pmat_noon(active_space_env, iw)
+      IF (ensemble) THEN
+         CALL print_pmat_noon(active_space_env, iw, p_act_mo_a, p_act_mo_b)
+      ELSE
+         CALL print_pmat_noon(active_space_env, iw)
+      END IF
       CALL para_env%sync()
       CALL timestop(handle)
 
@@ -3555,7 +3529,9 @@ CONTAINS
       INTEGER                                            :: iw, client_fd, socket_fd, iter, max_iter
       LOGICAL                                            :: converged, do_scf_embedding, ionode
       REAL(KIND=dp)                                      :: delta_E, energy_corr, energy_new, &
-                                                            energy_old, energy_scf, eps_iter, t1, t2
+                                                            energy_old, energy_scf, eps_iter, eps_rdm, &
+                                                            rdm_residual, t1, t2
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: p_act_mo_a, p_act_mo_b
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: rho_ao
       TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos_active
@@ -3582,6 +3558,8 @@ CONTAINS
       IF (max_iter < 0) CPABORT("Specify a non-negative number of max iterations.")
       CALL section_vals_val_get(as_input, "EPS_ITER", r_val=eps_iter)
       IF (eps_iter < 0.0_dp) CPABORT("Specify a non-negative convergence threshold.")
+      CALL section_vals_val_get(as_input, "EPS_RDM", r_val=eps_rdm)
+      IF (.NOT. (eps_rdm >= 0.0_dp)) CPABORT("EPS_RDM must be non-negative.")
 
       ! create the socket and wait for the client to connect
       CALL initialize_socket(socket_fd, client_fd, as_input, ionode)
@@ -3599,12 +3577,13 @@ CONTAINS
             "RANGE-SEPARATED DFT EMBEDDING SELF-CONSISTENT OPTIMIZATION"
 
          WRITE (iw, '(T3,A,T68,I12)') "Max. iterations", max_iter
-         WRITE (iw, '(T3,A,T68,E12.4)') "Conv. threshold", eps_iter
+         WRITE (iw, '(T3,A,T68,E12.4)') "Energy threshold", eps_iter
+         WRITE (iw, '(T3,A,T68,E12.4)') "1-RDM threshold", eps_rdm
          WRITE (iw, '(T3,A,T68,A)') "Density mixer", TRIM(active_space_mixing_label(active_space_env))
          WRITE (iw, '(T3,A,T66,F14.2)') "Mixing alpha", active_space_env%alpha
 
-         WRITE (UNIT=iw, FMT="(/,T3,A,T11,A,T21,A,T34,A,T55,A,T75,A,/,T3,A)") &
-            "Iter", "Update", "Time", "Corr. energy", "Total energy", "Change", REPEAT("-", 78)
+         WRITE (UNIT=iw, FMT="(/,T3,A,T11,A,T21,A,T34,A,T55,A,T75,A,T84,A,/,T3,A)") &
+            "Iter", "Update", "Time", "Corr. energy", "Total energy", "Change", "Max |dP|", REPEAT("-", 90)
       END IF
       ! TODO: consider using an iteration level
 
@@ -3622,13 +3601,15 @@ CONTAINS
 
          ! send V_emb and E_ina to the active space solver and update
          ! the active space environment with the new active energy and density
-         CALL send_fock_to_client(client_fd, active_space_env, para_env)
+         CALL send_fock_to_client(client_fd, active_space_env, para_env, p_act_mo_a, p_act_mo_b)
 
          ! update energies
          energy_old = energy_new
          energy_new = active_space_env%energy_total
          energy_corr = energy_new - energy_scf
          delta_E = energy_new - energy_old
+         converged = do_scf_embedding .AND. ABS(delta_E) <= eps_iter
+         CALL update_active_density(p_act_mo_a, active_space_env, eps_rdm, rdm_residual, converged, p_act_mo_b)
 
          ! get timer
          t2 = t1
@@ -3636,11 +3617,14 @@ CONTAINS
          ! print out progress
          IF ((iw > 0)) THEN
             WRITE (UNIT=iw, &
-                   FMT="(T3,I4,T11,A,T19,F6.1,T28,F18.10,T49,F18.10,T70,ES11.2)") &
+                   FMT="(T3,I4,T11,A,T19,F6.1,T28,F18.10,T49,F18.10,T70,ES11.2,T82,ES11.2)") &
                iter, TRIM(active_space_mixing_label(active_space_env)), &
-               t1 - t2, energy_corr, energy_new, delta_E
+               t1 - t2, energy_corr, energy_new, delta_E, rdm_residual
             CALL m_flush(iw)
          END IF
+
+         ! Keep the Hamiltonian whose energy and density passed both tests.
+         IF (converged .AND. eps_rdm > 0.0_dp) EXIT
 
          ! update total density in AO basis with the AS contribution
          CALL update_density_ao(active_space_env, rho_ao) ! rho_ao is updated
@@ -3673,21 +3657,15 @@ CONTAINS
             END IF
             converged = .TRUE.
             EXIT
-            ! check for convergence
-         ELSE IF (ABS(delta_E) <= eps_iter) THEN
-            IF (iw > 0) THEN
-               WRITE (UNIT=iw, FMT="(/,T3,A,I5,A)") &
-                  "*** rs-DFT embedding run converged in ", iter, " iteration(s) ***"
-            END IF
-            converged = .TRUE.
-            EXIT
          END IF
+         IF (converged) EXIT
       END DO
 
-      IF (.NOT. converged) THEN
-         IF (iw > 0) THEN
-            WRITE (UNIT=iw, FMT="(/,T3,A,I5,A)") &
-               "*** rs-DFT embedding did not converged after ", iter, " iteration(s) ***"
+      IF (iw > 0 .AND. do_scf_embedding) THEN
+         IF (converged) THEN
+            WRITE (iw, "(/,T3,A,I5,A)") "*** rs-DFT embedding run converged in ", iter, " iteration(s) ***"
+         ELSE
+            WRITE (iw, "(/,T3,A,I5,A)") "*** rs-DFT embedding did not converge after ", iter, " iteration(s) ***"
          END IF
       END IF
 
@@ -3721,7 +3699,7 @@ CONTAINS
 
 #ifndef __NO_SOCKETS
 ! **************************************************************************************************
-!> \brief Creates the socket, spawns the client and connects to it
+!> \brief Creates the socket and waits for an external client to connect
 !> \param socket_fd the socket file descriptor
 !> \param client_fd the client file descriptor
 !> \param as_input active space inpute section
@@ -3910,11 +3888,15 @@ CONTAINS
 !> \param client_fd the client file descriptor
 !> \param active_space_env active space environment
 !> \param para_env parallel environment
+!> \param p_act_mo_a alpha or spin-summed active-space 1-RDM
+!> \param p_act_mo_b beta active-space 1-RDM for spin-resolved calculations
 ! **************************************************************************************************
-   SUBROUTINE send_fock_to_client(client_fd, active_space_env, para_env)
+   SUBROUTINE send_fock_to_client(client_fd, active_space_env, para_env, p_act_mo_a, p_act_mo_b)
       INTEGER, INTENT(IN)                                :: client_fd
       TYPE(active_space_type), INTENT(INOUT), POINTER    :: active_space_env
       TYPE(mp_para_env_type), INTENT(IN), POINTER        :: para_env
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:), &
+         INTENT(OUT)                                     :: p_act_mo_a, p_act_mo_b
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'send_fock_to_client'
       INTEGER, PARAMETER                                 :: header_len = 12
@@ -3922,7 +3904,7 @@ CONTAINS
       CHARACTER(LEN=default_string_length)               :: header
       INTEGER                                            :: handle, iw
       LOGICAL                                            :: debug, ionode
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: fock_a, fock_b, p_act_mo_a, p_act_mo_b
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: fock_a, fock_b
       TYPE(cp_logger_type), POINTER                      :: logger
 
       CALL timeset(routineN, handle)
@@ -3981,10 +3963,10 @@ CONTAINS
             END IF
 
          ELSE IF (TRIM(header) == "HAVEDATA") THEN
-            ! qiskit has data to transfer, let them know we want it and wait for it
+            ! Request the available data from the client
             CALL para_env%sync()
             IF (ionode) THEN
-               IF (debug .AND. iw > 0) WRITE (iw, *) "@SERVER: Qiskit has data to transfer"
+               IF (debug .AND. iw > 0) WRITE (iw, *) "@SERVER: Client has data to transfer"
                CALL writebuffer(client_fd, "GETDENSITY  ", header_len)
 
                ! read the active energy and density
@@ -4002,28 +3984,14 @@ CONTAINS
                CALL para_env%bcast(p_act_mo_b, para_env%source)
             END IF
 
-            ! update total and reference energies in active space enviornment
             active_space_env%energy_total = active_space_env%energy_inactive + active_space_env%energy_active
-
-            ! update the active density matrix in the active space environment
-            IF (active_space_env%nspins == 2) THEN
-               CALL update_active_density(p_act_mo_a, active_space_env, p_act_mo_b)
-            ELSE
-               CALL update_active_density(p_act_mo_a, active_space_env)
-            END IF
-
-            ! the non-iterative part is done, we can continue
             EXIT
          END IF
 
       END DO
 
-      DEALLOCATE (p_act_mo_a)
       DEALLOCATE (fock_a)
-      IF (active_space_env%nspins == 2) THEN
-         DEALLOCATE (p_act_mo_b)
-         DEALLOCATE (fock_b)
-      END IF
+      IF (ALLOCATED(fock_b)) DEALLOCATE (fock_b)
 
       CALL para_env%sync()
 

@@ -9,7 +9,7 @@
 !> \brief calculate the orbitals for a given atomic kind type
 ! **************************************************************************************************
 MODULE atom_kind_orbitals
-   USE ai_onecenter,                    ONLY: sg_erfc
+   USE ai_onecenter,                    ONLY: sg_nuclear
    USE atom_electronic_structure,       ONLY: calculate_atom
    USE atom_fit,                        ONLY: atom_fit_density
    USE atom_operators,                  ONLY: atom_int_release,&
@@ -40,7 +40,7 @@ MODULE atom_kind_orbitals
         barrier_conf, do_analytic, do_dkh0_atom, do_dkh1_atom, do_dkh2_atom, do_dkh3_atom, &
         do_gapw_log, do_nonrel_atom, do_numeric, do_rks_atom, do_sczoramp_atom, do_uks_atom, &
         do_zoramp_atom, ecp_pseudo, gth_pseudo, no_pseudo, poly_conf, rel_dkh, rel_none, &
-        rel_sczora_mp, rel_zora, rel_zora_full, rel_zora_mp, sgp_pseudo, upf_pseudo
+        rel_sczora_mp, rel_x2c, rel_zora, rel_zora_mp, sgp_pseudo, upf_pseudo
    USE input_section_types,             ONLY: section_vals_type
    USE kinds,                           ONLY: dp
    USE mathconstants,                   ONLY: dfac,&
@@ -100,10 +100,17 @@ CONTAINS
 !> \param which_n ...
 !> \param proj_shell_charge ...
 !> \param ao_coef ...
+!> \param rel_control relativistic method of the SCF: an all-electron atom is computed with the same
+!>        scalar-relativistic Hamiltonian (scaled ZORA for X2C), otherwise without relativistic terms
+!> \param etot       Atomic total energy [Ha]
+!> \param force_rks  Ignore magnetization and broken-symmetry occupations
+!> \param converged  Whether the atomic SCF calculation converged
+!> \param eps_scf    Convergence threshold of the atomic SCF, by default the one of atom_optimization
 ! **************************************************************************************************
    SUBROUTINE calculate_atomic_orbitals(atomic_kind, qs_kind, agrid, iunit, pmat, fmat, &
                                         density, wavefunction, wfninfo, confine, xc_section, nocc, &
-                                        which_l, which_n, proj_shell_charge, ao_coef)
+                                        which_l, which_n, proj_shell_charge, ao_coef, rel_control, &
+                                        etot, force_rks, converged, eps_scf)
       TYPE(atomic_kind_type), INTENT(IN)                 :: atomic_kind
       TYPE(qs_kind_type), INTENT(IN)                     :: qs_kind
       TYPE(grid_atom_type), OPTIONAL                     :: agrid
@@ -119,16 +126,22 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN), OPTIONAL                :: proj_shell_charge(4)
       REAL(KIND=dp), DIMENSION(:), INTENT(INOUT), &
          OPTIONAL, POINTER                               :: ao_coef
+      TYPE(rel_control_type), OPTIONAL, POINTER          :: rel_control
+      REAL(KIND=dp), INTENT(OUT), OPTIONAL               :: etot
+      LOGICAL, INTENT(IN), OPTIONAL                      :: force_rks
+      LOGICAL, INTENT(OUT), OPTIONAL                     :: converged
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: eps_scf
 
       INTEGER                                            :: i, ii, j, k, k1, k2, l, ll, m, mb, mo, &
                                                             nr, nset, nsgf, projector_index, &
-                                                            valence_n, z
+                                                            relativistic, valence_n, z
       INTEGER, DIMENSION(0:lmat)                         :: nbb
       INTEGER, DIMENSION(0:lmat, 10)                     :: ncalc, ncore, nelem
       INTEGER, DIMENSION(0:lmat, 100)                    :: set_index, shell_index
       INTEGER, DIMENSION(:), POINTER                     :: nshell
       INTEGER, DIMENSION(:, :), POINTER                  :: first_sgf, ls
-      LOGICAL                                            :: ecp_semi_local, ghost, has_pp, uks
+      LOGICAL                                            :: ecp_semi_local, ghost, has_pp, &
+                                                            scf_converged, uks, use_rks
       REAL(KIND=dp)                                      :: ok, qleft, scal, take, zeff
       REAL(KIND=dp), DIMENSION(0:lmat, 10)               :: occupation_neutral
       REAL(KIND=dp), DIMENSION(0:lmat, 10, 2)            :: edelta
@@ -141,6 +154,17 @@ CONTAINS
       TYPE(gth_potential_type), POINTER                  :: gth_potential
       TYPE(gto_basis_set_type), POINTER                  :: orb_basis_set
       TYPE(sgp_potential_type), POINTER                  :: sgp_potential
+
+      use_rks = PRESENT(ao_coef)
+
+      IF (PRESENT(force_rks)) THEN
+         use_rks = use_rks .OR. force_rks
+      END IF
+
+      scf_converged = .FALSE.
+
+      IF (PRESENT(etot)) etot = 0.0_dp
+      IF (PRESENT(converged)) converged = .FALSE.
 
       IF (PRESENT(ao_coef) .OR. PRESENT(which_l) .OR. &
           PRESENT(which_n) .OR. PRESENT(proj_shell_charge)) THEN
@@ -170,13 +194,18 @@ CONTAINS
 
       has_pp = ASSOCIATED(gth_potential) .OR. ASSOCIATED(sgp_potential)
 
+      ! the core density of a heavy atom differs by many electrons between a non-relativistic and a
+      ! relativistic atom; a non-relativistic guess makes the relativistic SCF of 5d atoms diverge
+      relativistic = do_nonrel_atom
+      IF (PRESENT(rel_control) .AND. .NOT. has_pp) relativistic = atom_relativistic_method(rel_control)
+
       atom%z = z
       CALL set_atom(atom, &
                     pp_calc=has_pp, &
                     do_zmp=.FALSE., &
                     doread=.FALSE., &
                     read_vxc=.FALSE., &
-                    relativistic=do_nonrel_atom, &
+                    relativistic=relativistic, &
                     coulomb_integral_type=do_numeric, &
                     exchange_integral_type=do_numeric)
 
@@ -232,6 +261,8 @@ CONTAINS
       ! optimization defaults
       atom%optimization = atom_optimization
 
+      IF (PRESENT(eps_scf)) atom%optimization%eps_scf = eps_scf
+
       ! set up the electronic state
       CALL init_atom_electronic_state(atomic_kind=atomic_kind, &
                                       qs_kind=qs_kind, &
@@ -239,7 +270,7 @@ CONTAINS
                                       ncore=ncore, &
                                       nelem=nelem, &
                                       edelta=edelta, &
-                                      rks=PRESENT(ao_coef))
+                                      rks=use_rks)
 
       ! restricted or unrestricted?
       IF (SUM(ABS(edelta)) > 0.0_dp) THEN
@@ -399,11 +430,18 @@ CONTAINS
 
       IF (.NOT. ghost) THEN
          IF (PRESENT(iunit)) THEN
-            CALL calculate_atom(atom, iunit)
+            CALL calculate_atom(atom, iunit, converged=scf_converged)
          ELSE
-            CALL calculate_atom(atom, -1)
+            CALL calculate_atom(atom, -1, converged=scf_converged)
          END IF
+         IF (PRESENT(etot)) THEN
+            etot = atom%energy%etot
+         END IF
+      ELSE
+         scf_converged = .TRUE.
       END IF
+      IF (PRESENT(converged)) converged = scf_converged
+
       IF (PRESENT(pmat)) THEN
          ! recover density matrix in CP2K/GPW order and normalization
          CALL get_gto_basis_set(orb_basis_set, &
@@ -886,7 +924,7 @@ CONTAINS
       INTEGER, DIMENSION(0:lmat, 100)                    :: set_index, shell_index
       INTEGER, DIMENSION(:), POINTER                     :: lmax, lmin, npgf, nshell
       INTEGER, DIMENSION(:, :), POINTER                  :: first_sgf, last_sgf, ls
-      REAL(KIND=dp)                                      :: al, alpha, ear, prefac, rk, zeff
+      REAL(KIND=dp)                                      :: al, ear, prefac, rk, zeff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: omat
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: zet
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: gcc
@@ -915,37 +953,8 @@ CONTAINS
          NULLIFY (atom%xc_section)
          NULLIFY (atom%orbitals)
          atom%z = z
-         alpha = SQRT(all_potential%alpha_core_charge)
 
-         ! set the method flag
-         SELECT CASE (rel_control%rel_method)
-         CASE DEFAULT
-            CPABORT("Unknown relativistic method for calculate_atomic_relkin")
-         CASE (rel_dkh)
-            SELECT CASE (rel_control%rel_DKH_order)
-            CASE DEFAULT
-               CPABORT("Unknown DKH order for calculate_atomic_relkin")
-            CASE (0)
-               relativistic = do_dkh0_atom
-            CASE (1)
-               relativistic = do_dkh1_atom
-            CASE (2)
-               relativistic = do_dkh2_atom
-            CASE (3)
-               relativistic = do_dkh3_atom
-            END SELECT
-         CASE (rel_zora)
-            SELECT CASE (rel_control%rel_zora_type)
-            CASE DEFAULT
-               CPABORT("Unknown ZORA type for calculate_atomic_relkin")
-            CASE (rel_zora_full)
-               CPABORT("ZORA full not yet implemented in calculate_atomic_relkin")
-            CASE (rel_zora_mp)
-               relativistic = do_zoramp_atom
-            CASE (rel_sczora_mp)
-               relativistic = do_sczoramp_atom
-            END SELECT
-         END SELECT
+         relativistic = atom_relativistic_method(rel_control)
 
          CALL set_atom(atom, &
                        pp_calc=.FALSE., &
@@ -1124,25 +1133,26 @@ CONTAINS
          CALL atom_ppint_setup(integrals, basis, potential=atom%potential)
          ! relativistic correction terms
          NULLIFY (integrals%tzora, integrals%hdkh)
-         CALL atom_relint_setup(integrals, basis, atom%relativistic, zcore=REAL(atom%zcore, dp), &
-                                alpha=alpha)
+         CALL atom_relint_setup(integrals, basis, atom%relativistic, zcore=REAL(atom%zcore, dp))
          CALL set_atom(atom, integrals=integrals)
 
-         ! for DKH we need erfc integrals to correct non-relativistic
+         ! for DKH the non-relativistic attraction to the nucleus is subtracted from the transformed Hamiltonian
          integrals%core = 0.0_dp
          DO l = 0, lmat
             n = integrals%n(l)
             m = basis%nprim(l)
             ALLOCATE (omat(m, m))
 
-            CALL sg_erfc(omat(1:m, 1:m), l, alpha, basis%am(1:m, l), basis%am(1:m, l))
+            CALL sg_nuclear(omat(1:m, 1:m), l, basis%am(1:m, l), basis%am(1:m, l))
             integrals%core(1:n, 1:n, l) = MATMUL(TRANSPOSE(basis%cm(1:m, 1:n, l)), &
                                                  MATMUL(omat(1:m, 1:m), basis%cm(1:m, 1:n, l)))
 
             DEALLOCATE (omat)
          END DO
 
-         ! recover relativistic kinetic matrix in CP2K/GPW order and normalization
+         ! recover relativistic kinetic matrix in CP2K/GPW order and normalization;
+         ! the contracted functions of the atomic code are not normalized when the contraction
+         ! coefficients of the basis set file are not, the Quickstep basis functions always are
          IF (ASSOCIATED(rtmat)) THEN
             DEALLOCATE (rtmat)
          END IF
@@ -1159,12 +1169,14 @@ CONTAINS
                      CPABORT("Unknown relativistic type for calculate_atomic_relkin")
                   CASE (do_zoramp_atom, do_sczoramp_atom)
                      DO m = 0, ll
-                        rtmat(i + m, j + m) = integrals%tzora(k1, k2, l)
+                        rtmat(i + m, j + m) = integrals%tzora(k1, k2, l)/ &
+                                              SQRT(integrals%ovlp(k1, k1, l)*integrals%ovlp(k2, k2, l))
                      END DO
                   CASE (do_dkh0_atom, do_dkh1_atom, do_dkh2_atom, do_dkh3_atom)
                      DO m = 0, ll
-                        rtmat(i + m, j + m) = integrals%hdkh(k1, k2, l) - integrals%kin(k1, k2, l) + &
-                                              atom%zcore*integrals%core(k1, k2, l)
+                        rtmat(i + m, j + m) = (integrals%hdkh(k1, k2, l) - integrals%kin(k1, k2, l) + &
+                                               atom%zcore*integrals%core(k1, k2, l))/ &
+                                              SQRT(integrals%ovlp(k1, k1, l)*integrals%ovlp(k2, k2, l))
                      END DO
                   END SELECT
                END DO
@@ -1197,6 +1209,51 @@ CONTAINS
       END IF
 
    END SUBROUTINE calculate_atomic_relkin
+
+! **************************************************************************************************
+!> \brief The relativistic method of the atom code for the relativistic method of the SCF; the atom
+!>        code has no X2C and takes scaled ZORA for it (its DKH orthogonalises the primitive Gaussians
+!>        and fails for nearly equal exponents, e.g. 10.0 and 10.12 bohr^-2 of In in the all-electron
+!>        core-valence basis sets)
+!> \param rel_control relativistic method of the SCF
+!> \return relativistic method of the atom code
+! **************************************************************************************************
+   FUNCTION atom_relativistic_method(rel_control) RESULT(relativistic)
+      TYPE(rel_control_type), POINTER                    :: rel_control
+      INTEGER                                            :: relativistic
+
+      SELECT CASE (rel_control%rel_method)
+      CASE DEFAULT
+         CPABORT("Unknown relativistic method for the atom code")
+      CASE (rel_none)
+         relativistic = do_nonrel_atom
+      CASE (rel_dkh)
+         SELECT CASE (rel_control%rel_DKH_order)
+         CASE DEFAULT
+            CPABORT("Unknown DKH order for the atom code")
+         CASE (0)
+            relativistic = do_dkh0_atom
+         CASE (1)
+            relativistic = do_dkh1_atom
+         CASE (2)
+            relativistic = do_dkh2_atom
+         CASE (3)
+            relativistic = do_dkh3_atom
+         END SELECT
+      CASE (rel_zora)
+         SELECT CASE (rel_control%rel_zora_type)
+         CASE DEFAULT
+            CPABORT("Unknown ZORA type for the atom code")
+         CASE (rel_zora_mp)
+            relativistic = do_zoramp_atom
+         CASE (rel_sczora_mp)
+            relativistic = do_sczoramp_atom
+         END SELECT
+      CASE (rel_x2c)
+         relativistic = do_sczoramp_atom
+      END SELECT
+
+   END FUNCTION atom_relativistic_method
 
 ! **************************************************************************************************
 !> \brief ...
@@ -1390,7 +1447,7 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE ecp_potential_conversion(sgp_potential, ecp_atompot)
       TYPE(sgp_potential_type), POINTER                  :: sgp_potential
-      TYPE(atom_ecppot_type)                             :: ecp_atompot
+      TYPE(atom_ecppot_type), INTENT(OUT)                :: ecp_atompot
 
       INTEGER, DIMENSION(:), POINTER                     :: ppeconf
       LOGICAL                                            :: ecp_local, ecp_semi_local
@@ -1405,12 +1462,14 @@ CONTAINS
       ecp_atompot%zion = zeff
       ecp_atompot%econf(0:3) = ppeconf(0:3)
       CALL get_potential(sgp_potential, sl_lmax=ecp_atompot%lmax)
-      ! local
-      CALL get_potential(sgp_potential, nloc=ecp_atompot%nloc, nrloc=ecp_atompot%nrloc, &
-                         aloc=ecp_atompot%aloc, bloc=ecp_atompot%bloc)
-      ! nonlocal
-      CALL get_potential(sgp_potential, npot=ecp_atompot%npot, nrpot=ecp_atompot%nrpot, &
-                         apot=ecp_atompot%apot, bpot=ecp_atompot%bpot)
+      ecp_atompot%nloc = sgp_potential%nloc
+      ALLOCATE (ecp_atompot%nrloc, SOURCE=sgp_potential%nrloc)
+      ALLOCATE (ecp_atompot%aloc, SOURCE=sgp_potential%aloc)
+      ALLOCATE (ecp_atompot%bloc, SOURCE=sgp_potential%bloc)
+      ecp_atompot%npot = sgp_potential%npot
+      ALLOCATE (ecp_atompot%nrpot, SOURCE=sgp_potential%nrpot)
+      ALLOCATE (ecp_atompot%apot, SOURCE=sgp_potential%apot)
+      ALLOCATE (ecp_atompot%bpot, SOURCE=sgp_potential%bpot)
 
    END SUBROUTINE ecp_potential_conversion
 ! **************************************************************************************************

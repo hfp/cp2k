@@ -80,6 +80,12 @@ The CP2K data directory contains several pseudopotential libraries:
 - `POTENTIAL_UZH` contains the UZH protocol GTH potentials designed to be used with matching UZH
   basis sets.
 - `NLCC_POTENTIALS` and `GTH_SOC_POTENTIALS` contain more specialized potentials.
+- `HF_POTENTIALS` contains GTH potentials fitted to Hartree-Fock atoms (`GTH-HF-q<n>`, H-Rn without
+  La-Lu), for RPA, MP2 and hybrid-functional calculations. Use them with the matching basis sets of
+  `BASIS_QZ_RPA` (`QZ-RPA` for the potential with the alias `GTH-HF`, `QZ-RPA-q<n>` for a further
+  potential `GTH-HF-q<n>`).
+- `HF_SOC_POTENTIALS` contains the same potentials with spin-orbit coefficients, for `&DFT &SOC`, in
+  the same way as `GTH_SOC_POTENTIALS` belongs to `GTH_POTENTIALS`.
 - `ECP_POTENTIALS` contains effective core potentials for Gaussian integral based calculations.
 
 For new GPW production inputs, prefer a matching UZH protocol pair from `POTENTIAL_UZH` and
@@ -96,6 +102,36 @@ GAPW method:
   POTENTIAL ALL
 &END KIND
 ```
+
+## Semilocal Gaussian Effective Core Potentials
+
+For elements covered by the ccECP set in `ECP_POTENTIALS`, set `POTENTIAL_FILE_NAME ECP_POTENTIALS`
+in `&DFT` and `POTENTIAL ECP ccECP` in each relevant `&KIND`. Here `ECP` is the potential type and
+`ccECP` is the library entry. Choose a basis set for the same core size.
+
+The [Basis Set Exchange](https://www.basissetexchange.org/) CP2K export can contain both the basis
+and its ECP. For example, for Sb in the def2-SVP export, set `BASIS_SET_FILE_NAME` and
+`POTENTIAL_FILE_NAME` to the exported file, then use `BASIS_SET def2-SVP` and
+`POTENTIAL ECP def2-SVP_ECP`. For all-electron atoms in the same calculation, add
+`POTENTIAL_FILE_NAME POTENTIAL` if the export lacks their `ALL` entries.
+
+For explicit ECP data, give the file name directly in `&KIND`. Use one block per element and omit
+basis sets and job directives. CP2K selects the block by element symbol.
+
+- `POTENTIAL GENECP <file>` reads scalar Gaussian GenECP blocks starting with `element 0`, then
+  `name lmax ncore`. Each channel has a title, a term count and the Gaussian terms.
+- `POTENTIAL MOLECP <file>` reads explicit
+  [Molpro ECP cards](https://www.molpro.net/manual/doku.php?id=effective_core_potentials) starting
+  with `ECP,element,ncore,lmax[,lso]`. Both formats list the local term first, then the differences
+  from the local potential starting at S. Molpro spin-orbit channels start at P. Their coefficients
+  multiply $\mathbf{L}\cdot\mathbf{S}$ directly. CP2K converts them to the $j=l+1/2$ minus $j=l-1/2$
+  differences used by `GRPP_CHANNEL` by multiplying by $(2l+1)/2$.
+
+Use `POTENTIAL GRPP <file>` for the starred, multi-element `ecp.inp` format of libgrpp. CP2K selects
+the element by nuclear charge. Set `GRPP_CORE_ELECTRONS` to the number of electrons replaced by the
+potential. The scalar part uses the same integrals as `POTENTIAL ECP`. The file can also supply
+outer-core pseudospinors and spin-orbit terms. Enable `SOC` in `&DFT` to include spin-orbit
+coupling.
 
 ## UPF Collections and Regression Data
 
@@ -134,8 +170,8 @@ For a tested minimal GPW input using GTH pseudopotentials, see
 ## See Also
 
 - <https://en.wikipedia.org/wiki/Pseudopotential>
-- <https://cp2k.org/static/potentials/>
-- <https://www.cp2k.org/tools:cp2k-basis>
+- [Goedecker-Teter-Hutter (GTH) pseudopotentials](https://htmlpreview.github.io/?https://github.com/cp2k/cp2k-data/blob/master/potentials/Goedecker/index.html)
+- [](./basis_sets.md#cp2k-basis-browse-basis-sets-and-pseudos)
 - [](#Goedecker1996)
 - [](#Hartwigsen1998)
 - [](#Krack2005)

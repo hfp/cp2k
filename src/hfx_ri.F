@@ -39,6 +39,7 @@ MODULE hfx_ri
    USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
                                               copy_fm_to_dbcsr,&
                                               cp_dbcsr_dist2d_to_dist,&
+                                              cp_dbcsr_m_by_n_from_row_template,&
                                               dbcsr_deallocate_matrix_set
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
@@ -82,6 +83,8 @@ MODULE hfx_ri
    USE kinds,                           ONLY: default_string_length,&
                                               dp,&
                                               int_8
+   USE kpoint_types,                    ONLY: get_kpoint_info,&
+                                              kpoint_type
    USE machine,                         ONLY: m_walltime
    USE message_passing,                 ONLY: mp_cart_type,&
                                               mp_comm_type,&
@@ -95,8 +98,9 @@ MODULE hfx_ri
    USE qs_integral_utils,               ONLY: basis_set_list_setup
    USE qs_interactions,                 ONLY: init_interaction_radii_orb_basis
    USE qs_kind_types,                   ONLY: qs_kind_type
-   USE qs_ks_types,                     ONLY: qs_ks_env_type
-   USE qs_mo_types,                     ONLY: get_mo_set,&
+   USE qs_ks_types,                     ONLY: get_ks_env,&
+                                              qs_ks_env_type
+   USE qs_mo_types,                     ONLY: has_uniform_occupation,&
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type,&
                                               release_neighbor_list_sets
@@ -113,7 +117,16 @@ MODULE hfx_ri
                                               distribution_3d_type,&
                                               neighbor_list_3c_type,&
                                               split_block_sizes
+   USE qs_upf_inverse_hfx,              ONLY: qs_upf_inverse_hfx_lattice_centers,&
+                                              qs_upf_inverse_hfx_lattice_tensor
+   USE qs_upf_inverse_lattice,          ONLY: qs_upf_inverse_lattice_prepare
+   USE qs_upf_inverse_ri,               ONLY: qs_upf_inverse_ri_forces,&
+                                              qs_upf_inverse_ri_integrals
+   USE qs_upf_inverse_types,            ONLY: qs_upf_exchange_ao,&
+                                              qs_upf_inverse_scf_type,&
+                                              qs_upf_inverse_type
    USE string_utilities,                ONLY: uppercase
+   USE uspp_augmentation,               ONLY: uspp_augmentation_type
    USE util,                            ONLY: sort
    USE virial_types,                    ONLY: virial_type
 #include "./base/base_uses.f90"
@@ -123,6 +136,7 @@ MODULE hfx_ri
    IMPLICIT NONE
    PRIVATE
 
+   PUBLIC :: hfx_ri_upf_state
    PUBLIC :: hfx_ri_update_ks, hfx_ri_update_forces, get_force_from_3c_trace, get_2c_der_force, &
              get_idx_to_atom, print_ri_hfx, hfx_ri_pre_scf_calc_tensors, check_inverse
 
@@ -464,7 +478,8 @@ CONTAINS
          sizes_RI_ext_split, starts_array_mc_block_int, starts_array_mc_int
       INTEGER, CONTIGUOUS, DIMENSION(:), POINTER         :: col_bsize, row_bsize
       INTEGER, DIMENSION(3)                              :: pcoord, pdims
-      LOGICAL                                            :: converged, do_kpoints_prv
+      LOGICAL                                            :: converged, do_kpoints_prv, &
+                                                            inverse_transition
       REAL(dp)                                           :: max_ev, min_ev, occ, RI_range
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(dbcsr_distribution_type)                      :: dbcsr_dist
@@ -486,6 +501,7 @@ CONTAINS
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
 
       CALL timeset(routineN, handle)
       NULLIFY (col_bsize, row_bsize, dist_2d, nl_2c_pot, nl_2c_RI, &
@@ -502,6 +518,8 @@ CONTAINS
          nimg = ri_data%nimg
          RI_range = ri_data%kp_RI_range
       END IF
+      inverse_transition = .FALSE.
+      IF (do_kpoints_prv) inverse_transition = hfx_ri_upf_state(qs_env, inverse)
 
       ALLOCATE (sizes_RI(natom), sizes_AO(natom))
       ALLOCATE (basis_set_RI(nkind), basis_set_AO(nkind))
@@ -575,6 +593,11 @@ CONTAINS
             CALL dbt_copy(t_3c_int(1, 1), t_3c_tmp)
             CALL dbt_copy(t_3c_tmp, t_3c_int(1, 1), order=[1, 3, 2], summation=.TRUE., move_data=.TRUE.)
 
+            CALL get_ks_env(ks_env, upf_inverse=inverse)
+            IF (ASSOCIATED(inverse)) THEN
+               CALL qs_upf_inverse_ri_integrals(inverse, qs_kind_set, basis_set_RI, particle_set, t_3c_int(1, 1), ri_data%ri_metric)
+            END IF
+
             ! For RI-RHO filter_eps_storage is reserved for screening tensor contracted with RI-metric
             ! with RI metric but not to bare integral tensor
             CALL dbt_filter(t_3c_int(1, 1), ri_data%filter_eps)
@@ -628,8 +651,16 @@ CONTAINS
          DEALLOCATE (dist_RI, dist_AO_1, dist_AO_2)
 
          ! create 3c tensor for storage of ints
-         CALL build_3c_neighbor_lists(nl_3c, basis_set_AO, basis_set_AO, basis_set_RI, dist_3d, ri_data%ri_metric, &
-                                      "HFX_3c_nl", qs_env, op_pos=2, sym_ij=.FALSE., own_dist=.TRUE.)
+         IF (inverse_transition) THEN
+            ! The AO pair spans at most 2*RI_range and the auxiliary site
+            ! is within RI_range of its first AO center.
+            CALL build_3c_neighbor_lists(nl_3c, basis_set_AO, basis_set_AO, basis_set_RI, dist_3d, &
+                                         ri_data%ri_metric, "HFX_3c_nl", qs_env, op_pos=2, sym_ij=.FALSE., &
+                                         own_dist=.TRUE., max_jk_distance=3.0_dp*RI_range)
+         ELSE
+            CALL build_3c_neighbor_lists(nl_3c, basis_set_AO, basis_set_AO, basis_set_RI, dist_3d, ri_data%ri_metric, &
+                                         "HFX_3c_nl", qs_env, op_pos=2, sym_ij=.FALSE., own_dist=.TRUE.)
+         END IF
 
          CALL create_3c_tensor(t_3c_int(1, 1), dist_RI, dist_AO_1, dist_AO_2, ri_data%pgrid, &
                                sizes_RI_ext_split, ri_data%bsizes_AO_split, ri_data%bsizes_AO_split, &
@@ -666,6 +697,8 @@ CONTAINS
          DEALLOCATE (t_3c_int_batched)
          CALL neighbor_list_3c_destroy(nl_3c)
          CALL dbt_destroy(t_3c_tmp)
+         IF (inverse_transition) CALL inverse_3c_lattice_integrals(qs_env, inverse, &
+                                                                   ri_data, basis_set_RI, particle_set, qs_kind_set, t_3c_int(1, :))
       END IF
       CALL dbt_pgrid_destroy(pgrid)
 
@@ -703,9 +736,15 @@ CONTAINS
       CALL release_neighbor_list_sets(nl_2c_pot)
 
       IF (.NOT. ri_data%same_op) THEN
-         CALL build_2c_neighbor_lists(nl_2c_RI, basis_set_RI, basis_set_RI, ri_data%ri_metric, &
-                                      "HFX_2c_nl_RI", qs_env, sym_ij=.NOT. do_kpoints_prv, &
-                                      dist_2d=dist_2d)
+         IF (inverse_transition) THEN
+            ! Two auxiliaries in the same local fitting domain are at most 2*RI_range apart.
+            CALL build_2c_neighbor_lists(nl_2c_RI, basis_set_RI, basis_set_RI, ri_data%ri_metric, &
+                                         "HFX_2c_nl_RI", qs_env, sym_ij=.FALSE., dist_2d=dist_2d, &
+                                         max_distance=2.0_dp*RI_range)
+         ELSE
+            CALL build_2c_neighbor_lists(nl_2c_RI, basis_set_RI, basis_set_RI, ri_data%ri_metric, &
+                                         "HFX_2c_nl_RI", qs_env, sym_ij=.NOT. do_kpoints_prv, dist_2d=dist_2d)
+         END IF
 
          CALL build_2c_integrals(t_2c_int_RI, ri_data%filter_eps_2c, qs_env, nl_2c_RI, basis_set_RI, basis_set_RI, &
                                  ri_data%ri_metric, do_kpoints=do_kpoints_prv, do_hfx_kpoints=do_kpoints_prv)
@@ -763,6 +802,100 @@ CONTAINS
 
       CALL timestop(handle)
    END SUBROUTINE hfx_ri_pre_scf_calc_tensors
+
+! **************************************************************************************************
+!> \brief Return the orbital-basis UPF state for an explicit k-point calculation.
+!> \param qs_env Quickstep environment
+!> \param inverse Borrowed state with the full set of Bloch contributions
+!> \return True for an active UPF k-point calculation
+! **************************************************************************************************
+   FUNCTION hfx_ri_upf_state(qs_env, inverse) RESULT(active)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
+      LOGICAL                                            :: active
+
+      TYPE(qs_ks_env_type), POINTER                      :: ks_env
+
+      CALL get_qs_env(qs_env, ks_env=ks_env)
+      CALL get_ks_env(ks_env, upf_inverse=inverse)
+      active = ASSOCIATED(inverse)
+      IF (active) active = inverse%enabled .AND. ASSOCIATED(inverse%bloch%kpoints)
+   END FUNCTION hfx_ri_upf_state
+
+! **************************************************************************************************
+!> \brief Add original transition integrals in the native physical AO and RI image ordering.
+!>        This precedes image reordering and the per-atom local RI inverse. The unfiltered
+!>        correction can create blocks absent from ordinary Gaussian three-center integrals.
+!> \param qs_env ...
+!> \param inverse Active UPF state
+!> \param ri_data ...
+!> \param basis_set_RI ...
+!> \param atoms ...
+!> \param kinds ...
+!> \param integrals ...
+! **************************************************************************************************
+   SUBROUTINE inverse_3c_lattice_integrals(qs_env, inverse, ri_data, basis_set_RI, atoms, kinds, integrals)
+      TYPE(qs_environment_type), POINTER                 :: qs_env
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
+      TYPE(hfx_ri_type), INTENT(IN)                      :: ri_data
+      TYPE(gto_basis_set_p_type), INTENT(IN)             :: basis_set_RI(:)
+      TYPE(particle_type), INTENT(IN)                    :: atoms(:)
+      TYPE(qs_kind_type), INTENT(IN)                     :: kinds(:)
+      TYPE(dbt_type), INTENT(INOUT)                      :: integrals(:)
+
+      COMPLEX(dp), POINTER                               :: coefficients(:, :, :)
+      INTEGER                                            :: atom, info, kind
+      INTEGER, ALLOCATABLE                               :: center_images(:, :)
+      INTEGER, POINTER                                   :: cells(:, :), coefficient_images(:, :)
+      TYPE(dft_control_type), POINTER                    :: control
+      TYPE(gto_basis_set_p_type), ALLOCATABLE            :: bases(:)
+      TYPE(kpoint_type), POINTER                         :: kpoints
+      TYPE(qs_upf_inverse_type), POINTER                 :: frame
+      TYPE(uspp_augmentation_type), POINTER              :: augmentation(:)
+
+      CALL get_qs_env(qs_env, dft_control=control, kpoints=kpoints)
+      CPASSERT(ASSOCIATED(kpoints))
+      CPASSERT(SIZE(inverse%bloch%frames) > 0)
+      frame => qs_upf_exchange_ao(inverse%bloch)
+      augmentation => inverse%bloch%augmentation%kinds
+      CPASSERT(ri_data%flavor == ri_pmat)
+      CALL get_kpoint_info(kpoints, index_to_cell=cells)
+      CPASSERT(ri_data%nimg == SIZE(integrals) .AND. ri_data%nimg <= SIZE(cells, 2))
+      CPASSERT(SIZE(ri_data%RI_cell_to_img) == ri_data%ncell_RI)
+      CPASSERT(ALL(ri_data%RI_cell_to_img > 0) .AND. ALL(ri_data%RI_cell_to_img <= SIZE(cells, 2)))
+      ALLOCATE (bases(SIZE(atoms)))
+      DO atom = 1, SIZE(atoms)
+         kind = atoms(atom)%atomic_kind%kind_number
+         bases(atom)%gto_basis_set => basis_set_RI(kind)%gto_basis_set
+      END DO
+      NULLIFY (coefficient_images, coefficients)
+      IF (frame%atom_local) THEN
+         ALLOCATE (center_images, SOURCE=frame%images)
+      ELSE
+         IF (.NOT. inverse%lattice%ready) THEN
+            CALL qs_upf_inverse_lattice_prepare(frame, inverse%lattice, control%qs_control%eps_ppnl, info)
+            SELECT CASE (info)
+            CASE (1, 2)
+               CPABORT("Could not solve the periodic inverse equations for RI exchange")
+            CASE (3)
+               CPABORT("The uniform inverse RI coefficient bound is inconclusive")
+            CASE (4)
+               CPABORT("The requested accuracy for the periodic RI coefficients cannot be reached")
+            CASE (5)
+               CPABORT("The periodic RI coefficient array exceeds the supported index range")
+            END SELECT
+            CPASSERT(info == 0 .AND. inverse%lattice%ready)
+         END IF
+         coefficient_images => inverse%lattice%inverse%images
+         coefficients => inverse%lattice%coefficients
+         CALL qs_upf_inverse_hfx_lattice_centers(coefficient_images, cells(:, 1:ri_data%nimg), center_images)
+      END IF
+      CALL qs_upf_inverse_hfx_lattice_tensor(frame, kinds, augmentation, bases, &
+                                             cells(:, ri_data%RI_cell_to_img), cells(:, 1:ri_data%nimg), &
+                                             center_images, integrals, metric=ri_data%ri_metric, &
+                                             coefficient_images=coefficient_images, coupled_coefficients=coefficients, &
+                                             native_cell_shifts=inverse%bloch%native_cell_shifts)
+   END SUBROUTINE inverse_3c_lattice_integrals
 
 ! **************************************************************************************************
 !> \brief Pre-SCF steps in rho flavor of RI HFX
@@ -1025,6 +1158,47 @@ CONTAINS
    END SUBROUTINE sort_unique_blkind_2d
 
 ! **************************************************************************************************
+!> \brief Copy only occupied orbitals for RI exchange and its derivatives.
+!> \param qs_env Quickstep environment.
+!> \param mo Molecular orbitals for one spin.
+!> \param ispin Spin index.
+!> \param for_forces Apply the density scaling used for the exchange derivatives.
+!> \param mo_coeff_b Occupied orbitals weighted by the square root of the occupation.
+! **************************************************************************************************
+   SUBROUTINE get_ri_mo_coeffs(qs_env, mo, ispin, for_forces, mo_coeff_b)
+      TYPE(qs_environment_type), INTENT(IN)              :: qs_env
+      TYPE(mo_set_type), INTENT(IN)                      :: mo
+      INTEGER, INTENT(IN)                                :: ispin
+      LOGICAL, INTENT(IN)                                :: for_forces
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: mo_coeff_b
+
+      REAL(dp)                                           :: weight
+
+      CPASSERT(has_uniform_occupation(mo, last_mo=mo%homo))
+      CPASSERT(has_uniform_occupation(mo, first_mo=mo%homo + 1, occupation=0.0_dp))
+      IF (mo%use_mo_coeff_b .AND. mo%homo == mo%nmo) THEN
+         CALL dbcsr_copy(mo_coeff_b, mo%mo_coeff_b)
+      ELSE
+         CALL cp_dbcsr_m_by_n_from_row_template(mo_coeff_b, mo%mo_coeff_b, mo%homo)
+         IF (mo%use_mo_coeff_b) THEN
+            CALL dbcsr_complete_redistribute(mo%mo_coeff_b, mo_coeff_b)
+         ELSE
+            CALL copy_fm_to_dbcsr(mo%mo_coeff, mo_coeff_b, ncol=mo%homo)
+         END IF
+      END IF
+
+      ! Match the auxiliary density used by RI_FLAVOR RHO. ADMMP scales it only for forces.
+      weight = mo%maxocc
+      IF (ASSOCIATED(qs_env%admm_env)) THEN
+         ASSOCIATE (admm => qs_env%admm_env)
+            IF (admm%charge_constrain .OR. (for_forces .AND. admm%do_admmp)) weight = weight*admm%gsi(ispin)
+         END ASSOCIATE
+      END IF
+      CALL dbcsr_scale(mo_coeff_b, SQRT(weight))
+
+   END SUBROUTINE get_ri_mo_coeffs
+
+! **************************************************************************************************
 !> \brief ...
 !> \param qs_env ...
 !> \param ri_data ...
@@ -1054,14 +1228,10 @@ CONTAINS
       CHARACTER(1)                                       :: mtype
       INTEGER                                            :: handle, handle2, i, ispin, j
       INTEGER(int_8)                                     :: nblks
-      INTEGER, DIMENSION(2)                              :: homo
       LOGICAL                                            :: is_antisymmetric
       REAL(dp)                                           :: etmp, fac
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
-      TYPE(cp_fm_type), POINTER                          :: mo_coeff
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: my_ks_matrix, my_rho_ao
       TYPE(dbcsr_type), DIMENSION(2)                     :: mo_coeff_b
-      TYPE(dbcsr_type), POINTER                          :: mo_coeff_b_tmp
       TYPE(mp_para_env_type), POINTER                    :: para_env
 
       CALL timeset(routineN, handle)
@@ -1111,22 +1281,12 @@ CONTAINS
          CALL timeset(routineN//"_MO", handle2)
 
          DO ispin = 1, nspins
-            NULLIFY (mo_coeff_b_tmp)
-            CPASSERT(mos(ispin)%uniform_occupation)
-            CALL get_mo_set(mo_set=mos(ispin), mo_coeff=mo_coeff, eigenvalues=mo_eigenvalues, mo_coeff_b=mo_coeff_b_tmp)
-
-            IF (.NOT. mos(ispin)%use_mo_coeff_b) CALL copy_fm_to_dbcsr(mo_coeff, mo_coeff_b_tmp)
-            CALL dbcsr_copy(mo_coeff_b(ispin), mo_coeff_b_tmp)
-         END DO
-
-         DO ispin = 1, nspins
-            CALL dbcsr_scale(mo_coeff_b(ispin), SQRT(mos(ispin)%maxocc))
-            homo(ispin) = mos(ispin)%homo
+            CALL get_ri_mo_coeffs(qs_env, mos(ispin), ispin, .FALSE., mo_coeff_b(ispin))
          END DO
 
          CALL timestop(handle2)
 
-         CALL hfx_ri_update_ks_mo(qs_env, ri_data, my_ks_matrix, mo_coeff_b, homo, &
+         CALL hfx_ri_update_ks_mo(qs_env, ri_data, my_ks_matrix, mo_coeff_b, &
                                   geometry_did_change, nspins, fac)
       CASE (ri_pmat)
 
@@ -1189,18 +1349,16 @@ CONTAINS
 !> \param ri_data ...
 !> \param ks_matrix ...
 !> \param mo_coeff C(mu, i)
-!> \param homo ...
 !> \param geometry_did_change ...
 !> \param nspins ...
 !> \param fac ...
 ! **************************************************************************************************
    SUBROUTINE hfx_ri_update_ks_mo(qs_env, ri_data, ks_matrix, mo_coeff, &
-                                  homo, geometry_did_change, nspins, fac)
+                                  geometry_did_change, nspins, fac)
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(hfx_ri_type), INTENT(INOUT)                   :: ri_data
       TYPE(dbcsr_p_type), DIMENSION(:, :)                :: ks_matrix
       TYPE(dbcsr_type), DIMENSION(:), INTENT(IN)         :: mo_coeff
-      INTEGER, DIMENSION(:)                              :: homo
       LOGICAL, INTENT(IN)                                :: geometry_did_change
       INTEGER, INTENT(IN)                                :: nspins
       REAL(dp), INTENT(IN)                               :: fac
@@ -1349,14 +1507,14 @@ CONTAINS
 
          DEALLOCATE (dist1, dist2)
 
-         CPASSERT(homo(ispin)/ri_data%n_mem > 0)
+         CPASSERT(n_mos/ri_data%n_mem > 0)
 
          IF (do_initialize) THEN
             pdims(:) = 0
 
             CALL dbt_pgrid_create(para_env, pdims, pgrid, &
                                   tensor_dims=[SIZE(ri_data%bsizes_RI_fit), &
-                                               (homo(ispin) - 1)/ri_data%n_mem + 1, &
+                                               (n_mos - 1)/ri_data%n_mem + 1, &
                                                SIZE(ri_data%bsizes_AO_fit)])
             CALL create_3c_tensor(ri_data%t_3c_int_mo(ispin, 1, 1), dist1, dist2, dist3, pgrid, &
                                   ri_data%bsizes_RI_fit, mo_bsizes_2, ri_data%bsizes_AO_fit, &
@@ -2505,7 +2663,8 @@ CONTAINS
       INTEGER, DIMENSION(2, 1)                           :: ibounds, jbounds, kbounds
       INTEGER, DIMENSION(2, 2)                           :: ijbounds
       INTEGER, DIMENSION(2, 3)                           :: bounds_cpy
-      LOGICAL                                            :: do_resp, resp_only_prv, use_virial_prv
+      LOGICAL                                            :: do_resp, inverse_exchange, &
+                                                            resp_only_prv, use_virial_prv
       REAL(dp)                                           :: pref, spin_fac, t1, t2
       REAL(dp), DIMENSION(3, 3)                          :: work_virial
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -2515,7 +2674,7 @@ CONTAINS
       TYPE(dbcsr_type)                                   :: dbcsr_tmp, virial_trace
       TYPE(dbt_type) :: rho_ao_1, rho_ao_2, t_2c_RI, t_2c_RI_tmp, t_2c_tmp, t_2c_virial, t_3c_1, &
          t_3c_2, t_3c_3, t_3c_4, t_3c_5, t_3c_ao_ri_ao, t_3c_help_1, t_3c_help_2, t_3c_int, &
-         t_3c_int_2, t_3c_ri_ao_ao, t_3c_sparse, t_3c_virial, t_R, t_SVS
+         t_3c_int_2, t_3c_inverse_covector, t_3c_ri_ao_ao, t_3c_sparse, t_3c_virial, t_R, t_SVS
       TYPE(dbt_type), ALLOCATABLE, DIMENSION(:)          :: t_2c_der_metric, t_2c_der_RI, &
                                                             t_3c_der_AO, t_3c_der_RI
       TYPE(dft_control_type), POINTER                    :: dft_control
@@ -2531,6 +2690,8 @@ CONTAINS
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(qs_force_type), DIMENSION(:), POINTER         :: force
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
+      TYPE(qs_ks_env_type), POINTER                      :: ks_env
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
       TYPE(virial_type), POINTER                         :: virial
 
       !The idea is the following: we need to compute the gradients
@@ -2564,7 +2725,7 @@ CONTAINS
       CALL get_qs_env(qs_env, natom=natom, particle_set=particle_set, nkind=nkind, &
                       atomic_kind_set=atomic_kind_set, virial=virial, &
                       cell=cell, force=force, para_env=para_env, dft_control=dft_control, &
-                      qs_kind_set=qs_kind_set, dbcsr_dist=dbcsr_dist)
+                      qs_kind_set=qs_kind_set, dbcsr_dist=dbcsr_dist, ks_env=ks_env)
 
       CALL create_3c_tensor(t_3c_ao_ri_ao, dist1, dist2, dist3, ri_data%pgrid_1, &
                             ri_data%bsizes_AO_split, ri_data%bsizes_RI_split, ri_data%bsizes_AO_split, &
@@ -2576,6 +2737,12 @@ CONTAINS
                             [1], [2, 3], name="(RI | AO AO)")
       DEALLOCATE (dist1, dist2, dist3)
 
+      CALL get_ks_env(ks_env, upf_inverse=inverse)
+      inverse_exchange = ASSOCIATED(inverse)
+      IF (inverse_exchange) THEN
+         IF (do_resp .OR. resp_only_prv) CPABORT("USPP and PAW RI response forces are not implemented yet")
+         CALL dbt_create(t_3c_ri_ao_ao, t_3c_inverse_covector)
+      END IF
       ALLOCATE (basis_set_RI(nkind), basis_set_AO(nkind))
       CALL basis_set_list_setup(basis_set_RI, ri_data%ri_basis_type, qs_kind_set)
       CALL get_particle_set(particle_set, qs_kind_set, basis=basis_set_RI)
@@ -2797,6 +2964,9 @@ CONTAINS
                CALL dbt_copy(t_3c_int, t_3c_int_2, order=[2, 1, 3], bounds=bounds_cpy)
                CALL dbt_copy(t_3c_1, t_3c_3, order=[2, 1, 3], move_data=.TRUE.)
 
+               ijbounds(:, 1) = ibounds(:, 1)
+               ijbounds(:, 2) = jbounds(:, 1)
+
                DO k_mem = 1, n_mem_RI
                   kbounds(:, 1) = [batch_start_RI(k_mem), batch_end_RI(k_mem)]
 
@@ -2811,14 +2981,14 @@ CONTAINS
                                     contract_1=[2], notcontract_1=[1], &
                                     contract_2=[1], notcontract_2=[2, 3], &
                                     map_1=[1], map_2=[2, 3], filter_eps=ri_data%filter_eps, &
-                                    retain_sparsity=.TRUE., unit_nr=unit_nr_dbcsr, flop=nflop)
+                                    bounds_2=kbounds, bounds_3=ijbounds, &
+                                    retain_sparsity=.NOT. inverse_exchange, unit_nr=unit_nr_dbcsr, flop=nflop)
                   ri_data%dbcsr_nflop = ri_data%dbcsr_nflop + nflop
+                  ! Augmentation may reach blocks outside the Gaussian derivative sparsity pattern.
+                  IF (inverse_exchange) CALL dbt_copy(t_3c_4, t_3c_inverse_covector, summation=.TRUE.)
                   CALL dbt_batched_contract_finalize(t_SVS)
 
                   CALL dbt_copy(t_3c_4, t_3c_5, summation=.TRUE., move_data=.TRUE.)
-
-                  ijbounds(:, 1) = ibounds(:, 1)
-                  ijbounds(:, 2) = jbounds(:, 1)
 
                   !Contract R_PS = (acP) M_acS
                   CALL dbt_batched_contract_init(t_R)
@@ -2961,6 +3131,13 @@ CONTAINS
          END IF
       END DO !i_spin
 
+      IF (inverse_exchange) THEN
+         CALL dbt_scale(t_3c_inverse_covector, -hf_fraction*spin_fac)
+         CALL qs_upf_inverse_ri_forces(inverse, qs_kind_set, basis_set_RI, particle_set, &
+                                       t_3c_inverse_covector, force, atom_of_kind, use_virial_prv, virial, ri_data%ri_metric)
+         CALL dbt_destroy(t_3c_inverse_covector)
+      END IF
+
       CALL dbt_batched_contract_finalize(t_3c_int)
       CALL dbt_batched_contract_finalize(t_3c_int_2)
       CALL dbt_batched_contract_finalize(t_3c_1)
@@ -3058,29 +3235,15 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'hfx_ri_update_forces'
 
       INTEGER                                            :: handle, ispin
-      INTEGER, DIMENSION(2)                              :: homo
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: mo_eigenvalues
-      TYPE(cp_fm_type), POINTER                          :: mo_coeff
       TYPE(dbcsr_type), DIMENSION(2)                     :: mo_coeff_b
-      TYPE(dbcsr_type), POINTER                          :: mo_coeff_b_tmp
 
       CALL timeset(routineN, handle)
 
       SELECT CASE (ri_data%flavor)
       CASE (ri_mo)
-
+         CPASSERT(PRESENT(mos))
          DO ispin = 1, nspins
-            NULLIFY (mo_coeff_b_tmp)
-            CPASSERT(mos(ispin)%uniform_occupation)
-            CALL get_mo_set(mo_set=mos(ispin), mo_coeff=mo_coeff, eigenvalues=mo_eigenvalues, mo_coeff_b=mo_coeff_b_tmp)
-
-            IF (.NOT. mos(ispin)%use_mo_coeff_b) CALL copy_fm_to_dbcsr(mo_coeff, mo_coeff_b_tmp)
-            CALL dbcsr_copy(mo_coeff_b(ispin), mo_coeff_b_tmp)
-         END DO
-
-         DO ispin = 1, nspins
-            CALL dbcsr_scale(mo_coeff_b(ispin), SQRT(mos(ispin)%maxocc))
-            homo(ispin) = mos(ispin)%homo
+            CALL get_ri_mo_coeffs(qs_env, mos(ispin), ispin, .TRUE., mo_coeff_b(ispin))
          END DO
 
          CALL hfx_ri_forces_mo(qs_env, ri_data, nspins, hf_fraction, mo_coeff_b, use_virial)

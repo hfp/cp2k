@@ -131,6 +131,21 @@ if [[ ! -f "${SPACK_BUILD_PATH}/BUILD_DEPENDENCIES_COMPLETED" ]]; then
   # shellcheck source=/dev/null
   source "${SPACK_ROOT}/share/spack/setup-env.sh"
 
+  # Keep the Spack bootstrap store (e.g. clingo) outside of the Spack folder, which is removed by
+  # the (-bd | --build_deps) flag, because a bootstrap from source can take several minutes.
+  # It is kept in the folder used as Spack cache, if any.
+  if [[ "${SPACK_CACHE}" == file:///* ]]; then
+    SPACK_BOOTSTRAP_ROOT="${SPACK_CACHE#file://}"
+    SPACK_BOOTSTRAP_ROOT="${SPACK_BOOTSTRAP_ROOT%% *}/bootstrap" # drop additional options
+  else
+    SPACK_BOOTSTRAP_ROOT="${CP2K_ROOT}/spack_cache/bootstrap"
+  fi
+  if ! spack bootstrap root "${SPACK_BOOTSTRAP_ROOT}" &> /dev/null; then
+    echo "ERROR: Setting the Spack bootstrap store to ${SPACK_BOOTSTRAP_ROOT} failed"
+    exit 1
+  fi
+  echo "Spack bootstrap store: $(spack bootstrap root)"
+
   # Add spack cache as mirror if possible
   if [[ "${USE_CACHE}" == @("folder"|"minio") ]]; then
     echo "SPACK_CACHE = \"${SPACK_CACHE}\""
@@ -159,11 +174,58 @@ if [[ ! -f "${SPACK_BUILD_PATH}/BUILD_DEPENDENCIES_COMPLETED" ]]; then
     exit 1
   fi
 
+  # On macOS, Spack prefers Apple clang as C and C++ compiler, which lacks OpenMP support and would
+  # mix with the Fortran runtime of the GNU compiler. Thus, prefer GCC for all languages. GCC cannot
+  # be required, because some packages like CPython conflict with GCC on macOS and need clang.
+  # GNU Make does not compile with the C23 default of GCC 15 and later, thus use the GNU Make of
+  # the host (e.g. from Homebrew) checked by make_cp2k.sh. Spack calls <prefix>/bin/make, but
+  # Homebrew provides only gmake, thus Spack gets a prefix with links to it.
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    GMAKE_VERSION="$(gmake --version | awk 'NR==1 {print $3}')"
+    GMAKE_PREFIX="${SPACK_BUILD_PATH}/gmake"
+    mkdir -p "${GMAKE_PREFIX}/bin"
+    ln -sf "$(command -v gmake)" "${GMAKE_PREFIX}/bin/make"
+    ln -sf "$(command -v gmake)" "${GMAKE_PREFIX}/bin/gmake"
+    sed -E \
+      -e '/^  packages:$/a\    c:\n      prefer:\n        - "gcc"\n    cxx:\n      prefer:\n        - "gcc"\n    fortran:\n      prefer:\n        - "gcc"' \
+      -e "/^  packages:\$/a\\    gmake:\\n      buildable: false\\n      externals:\\n        - spec: \"gmake@${GMAKE_VERSION}\"\\n          prefix: \"${GMAKE_PREFIX}\"" \
+      -i "${CP2K_CONFIG_FILE}"
+    # Spack applies patches with the first patch command in the PATH, but the patch of macOS rejects
+    # some patches (e.g. of ELPA), thus use GNU patch (gpatch) checked by make_cp2k.sh
+    mkdir -p "${SPACK_BUILD_PATH}/gnubin"
+    ln -sf "$(command -v gpatch)" "${SPACK_BUILD_PATH}/gnubin/patch"
+    export PATH="${SPACK_BUILD_PATH}/gnubin:${PATH}"
+    # Use also the CMake of the host (e.g. from Homebrew) checked by make_cp2k.sh. Spack gets a
+    # prefix with links to it, because the activation of the Spack environment adds the bin and lib
+    # folders of the external prefixes to PATH and DYLD_FALLBACK_LIBRARY_PATH, i.e. a prefix like
+    # /opt/homebrew would expose all other Homebrew packages (e.g. spack, open-mpi, openblas).
+    CMAKE_VERSION="$(cmake --version | awk 'NR==1 {print $3}')"
+    CMAKE_PREFIX="${SPACK_BUILD_PATH}/cmake"
+    mkdir -p "${CMAKE_PREFIX}/bin"
+    for cmd in cmake ctest cpack; do
+      ln -sf "$(command -v "${cmd}")" "${CMAKE_PREFIX}/bin/${cmd}"
+    done
+    sed -E \
+      -e "/^    cmake:\$/a\\      buildable: false\\n      externals:\\n        - spec: \"cmake@${CMAKE_VERSION}\"\\n          prefix: \"${CMAKE_PREFIX}\"" \
+      -i "${CP2K_CONFIG_FILE}"
+    # Use also the git of the host, which is only a build dependency of some Python packages (e.g. of
+    # PyTorch), because its dependency curl does not link with GCC if the macOS SDK used by GCC is
+    # older than the one used by CMake.
+    GIT_VERSION="$(git --version | awk '{print $3}')"
+    GIT_PREFIX="${SPACK_BUILD_PATH}/git"
+    mkdir -p "${GIT_PREFIX}/bin"
+    ln -sf "$(command -v git)" "${GIT_PREFIX}/bin/git"
+    sed -E \
+      -e "/^  packages:\$/a\\    git:\\n      buildable: false\\n      externals:\\n        - spec: \"git@${GIT_VERSION}\"\\n          prefix: \"${GIT_PREFIX}\"" \
+      -i "${CP2K_CONFIG_FILE}"
+  fi
+
   # Apply selected MPI type if needed
   # MPICH is selected by default for psmp and no change needed for ssmp
   if [[ "${MPI_MODE}" == "openmpi" ]]; then
     sed -E \
       -e '/\s*-\s+"mpich@/ s/^ /#/' \
+      -e '/\s*-\s+"libfabric@/ s/^ /#/' \
       -e '/\s*#\s*-\s+"openmpi@/ s/#/ /' \
       -e '/\s*-\s+mpich/ s/mpich$/openmpi/' \
       -i "${CP2K_CONFIG_FILE}"
@@ -196,6 +258,36 @@ if [[ ! -f "${SPACK_BUILD_PATH}/BUILD_DEPENDENCIES_COMPLETED" ]]; then
       -e 's/"~cuda\s+~gdrcopy"/"\~cuda"/' \
       -e '/\s*-\s+"libgint@/ s/^ /#/' \
       -i "${CP2K_CONFIG_FILE}"
+  fi
+
+  # Activate ROCm (HIP) in the spack configuration file if requested. The ROCm packages are
+  # taken from the ROCm installation (ROCM_PATH) as external packages, since building ROCm with
+  # Spack would take hours. The CP2K dependencies with AMD GPU support require +rocm and the
+  # AMD GPU target (amdgpu_target) of the selected GPU model, if their recipe provides it
+  # (COSMA and SpLA have only a rocm variant). All other packages prefer that target.
+  if [[ -n "${AMDGPU_TARGET:-}" ]]; then
+    ROCM_EXTERNALS=""
+    for package in comgr hip hipblas hipblas-common hipcub hipfft hipify-clang hiprand hipsolver \
+      hipsparse hsa-rocr-dev llvm-amdgpu rocblas rocfft rocm-cmake rocm-core rocm-device-libs \
+      rocm-smi-lib rocminfo rocprim rocprofiler-register rocrand rocsolver rocsparse rocthrust \
+      roctracer-dev-api; do
+      if [[ "${package}" == "llvm-amdgpu" ]]; then
+        prefix="${ROCM_PATH}/llvm"
+      else
+        prefix="${ROCM_PATH}"
+      fi
+      ROCM_EXTERNALS+="\\n\\n    ${package}:\\n      buildable: false\\n      externals:"
+      ROCM_EXTERNALS+="\\n        - spec: ${package}@${ROCM_VERSION}\\n          prefix: ${prefix}"
+    done
+    # SpFFT has no package entry with requirements yet
+    ROCM_EXTERNALS+="\\n\\n    spfft:\\n      require:\\n        - \"+rocm amdgpu_target=${AMDGPU_TARGET}\"\\n"
+    sed -E \
+      -e "/^  packages:\$/a\\${ROCM_EXTERNALS:4}" \
+      -e "0,/\"~rocm\"/s//\"~rocm\"\\n        - \"amdgpu_target=${AMDGPU_TARGET}\"/" \
+      -e "/^    (dbcsr|dla-future|elpa|sirius):\$/{n; s/^      require:\$/&\\n        - \"+rocm amdgpu_target=${AMDGPU_TARGET}\"/}" \
+      -e "/^    (cosma|spla):\$/{n; s/^      require:\$/&\\n        - \"+rocm\"/}" \
+      -i "${CP2K_CONFIG_FILE}"
+    echo -e "\nThe CP2K dependencies will be built with ROCm ${ROCM_VERSION} support (amdgpu_target=${AMDGPU_TARGET})"
   fi
 
   # Activate OpenCL support if requested
@@ -245,8 +337,48 @@ if [[ ! -f "${SPACK_BUILD_PATH}/BUILD_DEPENDENCIES_COMPLETED" ]]; then
   # Add a specific GCC version to the spack configuration if requested
   if [[ "${GCC_VERSION}" == "auto" ]]; then
     echo "Spack will automatically select the GCC version which is not necessarily the newest one found"
+    # On macOS, the GCC compiler is an external package with the prefix of the host (e.g. /opt/homebrew).
+    # As root spec, its prefix would be added to PATH, CMAKE_PREFIX_PATH, and DYLD_FALLBACK_LIBRARY_PATH
+    # by the activation of the Spack environment, which would expose all other Homebrew packages.
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      sed -E -e '/^\s*-\s+"gcc@10:"/d' -i "${CP2K_CONFIG_FILE}"
+    fi
   else
     sed -E -e "s/gcc@10:/gcc@${GCC_VERSION}/" -i "${CP2K_CONFIG_FILE}"
+  fi
+
+  # On macOS, Homebrew provides several GCC versions (e.g. gcc-14 and gcc for the newest one). If Spack
+  # knows all of them, it may select any GCC version for each package, which lets the concretization
+  # explode (e.g. with Open MPI). Thus, restrict Spack to the default GCC of the host, which is also
+  # employed for the CP2K build (make_cp2k.sh checks that it is GCC 16 or later).
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    GCC_SPEC="gcc@$(gcc -dumpfullversion)"
+    GCC_BLOCK="    gcc::
+      buildable: false
+      externals:
+        - spec: ${GCC_SPEC} languages:='c,c++,fortran'
+          prefix: $(dirname "$(dirname "$(command -v gcc)")")
+          extra_attributes:
+            compilers:
+              c: $(command -v gcc)
+              cxx: $(command -v g++)
+              fortran: $(command -v gfortran)"
+    GCC_BLOCK="${GCC_BLOCK}" awk '{print} /^  packages:$/ {print ENVIRON["GCC_BLOCK"]}' "${CP2K_CONFIG_FILE}" \
+      > "${CP2K_CONFIG_FILE}.tmp" && mv -f "${CP2K_CONFIG_FILE}.tmp" "${CP2K_CONFIG_FILE}"
+    echo "Spack uses only the external GCC compiler ${GCC_SPEC} ($(command -v gcc))"
+  fi
+
+  # Build all packages for the requested Spack target instead of the host target, e.g. the
+  # generic target x86_64 for portable binaries (all packages get a new hash for another target).
+  # Package-specific requirements replace those of "all", so each list needs the target as well,
+  # except for virtual packages whose requirements select only the provider.
+  if [[ -n "${SPACK_TARGET:-}" ]]; then
+    sed -E \
+      -e "/^    (blas|fftw-api|lapack|mpi|scalapack):\$/{n;b}" \
+      -e "/^      require:\$/a\\        - \"target=${SPACK_TARGET}\"" \
+      -e "/^    all:\$/a\\      require:\\n        - \"target=${SPACK_TARGET}\"" \
+      -i "${CP2K_CONFIG_FILE}"
+    echo "All CP2K dependencies will be built by spack for the target ${SPACK_TARGET}"
   fi
 
   # Create CP2K environment if needed
@@ -347,12 +479,6 @@ if [[ ! -f "${SPACK_BUILD_PATH}/BUILD_DEPENDENCIES_COMPLETED" ]]; then
       echo "HINT:  Try to re-run the build without the (-ue | --use_externals) flag which avoids"
       echo "       errors or conflicts caused by externals from the host system"
     fi
-    exit 1
-  fi
-
-  # Find all compilers
-  if ! spack compiler find; then
-    echo "ERROR: The compiler detection of spack failed"
     exit 1
   fi
 

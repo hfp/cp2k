@@ -52,10 +52,10 @@ MODULE sap_kind_types
          LOGICAL                                    :: sgf_soft_only = .FALSE.
          REAL(KIND=dp)                              :: maxac = 0.0_dp
          REAL(KIND=dp)                              :: maxach = 0.0_dp
+         REAL(KIND=dp)                              :: maxalk = 0.0_dp
          REAL(KIND=dp), DIMENSION(3)                :: rac = 0.0_dp
          ${integral_type}$ (KIND=dp), DIMENSION(:, :, :), POINTER :: acint => NULL()
          ${integral_type}$ (KIND=dp), DIMENSION(:, :, :), POINTER :: achint => NULL()
-         ${integral_type}$ (KIND=dp), DIMENSION(:, :, :), POINTER :: alint => NULL()
          ${integral_type}$ (KIND=dp), DIMENSION(:, :, :), POINTER :: alkint => NULL()
       END TYPE clist${type_suffix}$_type
 
@@ -63,6 +63,9 @@ MODULE sap_kind_types
          INTEGER                                    :: aatom = -1
          INTEGER                                    :: nclist = -1
          TYPE(clist${type_suffix}$_type), DIMENSION(:), POINTER    :: clist => NULL()
+         #:if not type_suffix
+            INTEGER, ALLOCATABLE                    :: image_head(:), image_next(:)
+         #:endif
       END TYPE alist${type_suffix}$_type
 
       TYPE sap_int${type_suffix}$_type
@@ -78,7 +81,7 @@ MODULE sap_kind_types
    PUBLIC :: sap_int_type, clist_type, alist_type, &
              sap_int_complex_type, clist_complex_type, alist_complex_type, &
              release_sap_int, get_alist, alist_pre_align_blk, &
-             alist_post_align_blk, sap_sort, build_sap_ints
+             alist_post_align_blk, sap_sort, build_sap_ints, ppnl_negligible
 
    INTERFACE release_sap_int
       MODULE PROCEDURE release_sap_int_real, release_sap_int_complex
@@ -89,6 +92,9 @@ MODULE sap_kind_types
    INTERFACE sap_sort
       MODULE PROCEDURE sap_sort_real, sap_sort_complex
    END INTERFACE sap_sort
+   INTERFACE ppnl_negligible
+      MODULE PROCEDURE ppnl_negligible_real, ppnl_negligible_complex
+   END INTERFACE ppnl_negligible
 
 CONTAINS
 
@@ -112,6 +118,11 @@ CONTAINS
          DO i = 1, SIZE(sap_int)
             IF (ASSOCIATED(sap_int(i)%alist)) THEN
                DO j = 1, SIZE(sap_int(i)%alist)
+                  #:if not type_suffix
+                     IF (ALLOCATED(sap_int(i)%alist(j)%image_head)) THEN
+                        DEALLOCATE (sap_int(i)%alist(j)%image_head, sap_int(i)%alist(j)%image_next)
+                     END IF
+                  #:endif
                   IF (ASSOCIATED(sap_int(i)%alist(j)%clist)) THEN
                      DO k = 1, SIZE(sap_int(i)%alist(j)%clist)
                         clist => sap_int(i)%alist(j)%clist(k)
@@ -123,9 +134,6 @@ CONTAINS
                         END IF
                         IF (ASSOCIATED(clist%achint)) THEN
                            DEALLOCATE (clist%achint)
-                        END IF
-                        IF (ASSOCIATED(clist%alint)) THEN
-                           DEALLOCATE (clist%alint)
                         END IF
                         IF (ASSOCIATED(clist%alkint)) THEN
                            DEALLOCATE (clist%alkint)
@@ -177,6 +185,29 @@ CONTAINS
          END IF
 
       END SUBROUTINE get_alist_${suffix}$
+   #:endfor
+
+   #:for type_suffix, suffix in [('', 'real'), ('_complex', 'complex')]
+! **************************************************************************************************
+!> \brief Whether the estimated coupling of two atoms a and b through the projectors p_c of a
+!>        third atom c is below eps_ppnl. maxac and maxach are the largest overlaps of an atom with
+!>        the projectors of c, without and with their coupling constants. The estimate is the larger
+!>        of the products for both orders of the two atoms, so that both orders are screened alike
+!>        and H_aa(R) = H_aa(-R)^T holds with k-points.
+!> \param clist_ac overlaps of atom a with the projectors of atom c
+!> \param clist_bc overlaps of atom b with the projectors of atom c
+!> \param eps_ppnl screening threshold
+!> \return .TRUE. if the term of atom c can be skipped
+! **************************************************************************************************
+      PURE FUNCTION ppnl_negligible_${suffix}$ (clist_ac, clist_bc, eps_ppnl) RESULT(negligible)
+
+         TYPE(clist${type_suffix}$_type), INTENT(IN)        :: clist_ac, clist_bc
+         REAL(KIND=dp), INTENT(IN)                          :: eps_ppnl
+         LOGICAL                                            :: negligible
+
+         negligible = MAX(clist_ac%maxac*clist_bc%maxach, clist_ac%maxach*clist_bc%maxac) < eps_ppnl
+
+      END FUNCTION ppnl_negligible_${suffix}$
    #:endfor
 
 ! **************************************************************************************************

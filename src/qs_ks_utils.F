@@ -21,6 +21,7 @@
 
 MODULE qs_ks_utils
    USE admm_types,                      ONLY: admm_type,&
+                                              admm_xc_factors,&
                                               get_admm_env
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
                                               get_atomic_kind
@@ -128,12 +129,15 @@ MODULE qs_ks_utils
                                               zero_rho_atom_integrals
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_upf_inverse_coulomb,          ONLY: qs_upf_inverse_coulomb_xc_integrate
    USE qs_upf_inverse_forces,           ONLY: qs_upf_inverse_force
    USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active,&
+                                              qs_upf_inverse_scf_add_coulomb,&
                                               qs_upf_inverse_scf_integrate
+   USE qs_upf_inverse_types,            ONLY: qs_upf_inverse_scf_type
    USE qs_vxc_atom,                     ONLY: calculate_vxc_atom
-   USE skala_gpw_functional,            ONLY: native_skala_gapw_composite_direct_ao,&
-                                              native_skala_gapw_composite_reference
+   USE skala_model_selection,           ONLY: skala_model_for_section,&
+                                              skala_model_info_type
    USE task_list_types,                 ONLY: task_list_type
    USE virial_types,                    ONLY: virial_type
    USE xc,                              ONLY: xc_exc_calc,&
@@ -215,7 +219,7 @@ CONTAINS
 
       NULLIFY (ks_env, rho_ao, rho_atom_set)
       gapw = dft_control%qs_control%gapw
-      use_gauxc = gapw .AND. dft_control%use_gauxc
+      use_gauxc = gapw .AND. dft_control%use_model_backend
       compute_tau = .FALSE.
 
       ! Test for not compatible options
@@ -502,7 +506,7 @@ CONTAINS
             ! add this to the mo_derivs, again based on the alpha mo_coeff
             DO ispin = 1, Nspin
                CALL dbcsr_multiply('n', 'n', 1.0_dp, matrix_h(ispin)%matrix, mo_coeff, &
-                                   0.0_dp, dbcsr_deriv, last_column=k_alpha)
+                                   0.0_dp, dbcsr_deriv)
 
                scaling = 1.0_dp
                scaling(k_alpha - Nelectron + 1:k_alpha) = occupations(ispin, :, iterm)
@@ -961,8 +965,7 @@ CONTAINS
       ! Hartree sic corrections
       SELECT CASE (dft_control%sic_method_id)
       CASE (sic_mauri_us, sic_mauri_spz)
-         CALL pw_copy(rho_g(1), work_rho)
-         CALL pw_axpy(rho_g(2), work_rho, alpha=-1._dp)
+         CALL pw_axpy(work_rho, rho_g(1), rho_g(2), alpha=-1._dp)
          CALL pw_poisson_solve(poisson_env, work_rho, ener, work_v)
       CASE (sic_ad)
          ! find out how many elecs we have
@@ -970,8 +973,7 @@ CONTAINS
          CALL get_mo_set(mo_set=mo_array(1), nelectron=nelec_a)
          CALL get_mo_set(mo_set=mo_array(2), nelectron=nelec_b)
          nelec = nelec_a + nelec_b
-         CALL pw_copy(rho_g(1), work_rho)
-         CALL pw_axpy(rho_g(2), work_rho)
+         CALL pw_axpy(work_rho, rho_g(1), rho_g(2))
          scaling = 1.0_dp/REAL(nelec, KIND=dp)
          CALL pw_scale(work_rho, scaling)
          CALL pw_poisson_solve(poisson_env, work_rho, ener, work_v)
@@ -1078,6 +1080,7 @@ CONTAINS
       CALL check_sum_energy(energy%total, energy%cdft, "CDFT constraint energy")
       CALL check_sum_energy(energy%total, energy%exc1_aux_fit, "Wfn fit soft/hard atomic rho1 Exc contribution energy")
       CALL check_sum_energy(energy%total, energy%embed_corr, "Embedding potential correction energy")
+      CALL check_sum_energy(energy%total, energy%soc, "Spin-orbit coupling energy")
 
       IF (abnormal_value(energy%total)) THEN
          CALL cp_abort(__LOCATION__, &
@@ -1382,6 +1385,9 @@ CONTAINS
          IF (dft_control%qs_control%gapw_xc) THEN
             WRITE (UNIT=output_unit, FMT="(/,(T3,A,T61,F20.10))") &
                "GAPW| Exc from hard and soft atomic rho1:      ", energy%exc1 + energy%exc1_aux_fit
+         ELSE IF (.NOT. dft_control%qs_control%gapw .AND. energy%exc1 /= 0.0_dp) THEN
+            WRITE (UNIT=output_unit, FMT="(T3,A,T61,F20.10)") &
+               "Atom-centered exchange-correlation energy:     ", energy%exc1
          END IF
          IF (dft_control%dft_plus_u) THEN
             WRITE (UNIT=output_unit, FMT="(T3,A,T61,F20.10)") &
@@ -1540,8 +1546,8 @@ CONTAINS
                                                             nkind, nspins
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
       LOGICAL :: do_ppl, gapw, gapw_composite_direct_ao, gapw_composite_reference, gapw_xc, &
-         inverse_scf, lrigpw, rigpw, use_work_v_rspace
-      REAL(KIND=dp)                                      :: csign, dvol, fadm
+         inverse_coulomb, inverse_scf, lrigpw, rigpw, use_work_v_rspace
+      REAL(KIND=dp)                                      :: csign, dvol, fadm(2)
       TYPE(admm_type), POINTER                           :: admm_env
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: ksmat, rho_ao, rho_ao_nokp, smat
@@ -1562,7 +1568,9 @@ CONTAINS
       TYPE(pw_r3d_rs_type), TARGET                       :: v_rspace_work
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(qs_rho_type), POINTER                         :: rho_aux_fit
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
       TYPE(section_vals_type), POINTER                   :: input, xc_section
+      TYPE(skala_model_info_type)                        :: model_info
       TYPE(task_list_type), POINTER                      :: task_list
 
       CALL timeset(routineN, handle)
@@ -1580,15 +1588,19 @@ CONTAINS
                       ks_env=ks_env, vee=vee)
 
       inverse_scf = qs_upf_inverse_scf_active(ks_env)
+      CALL get_ks_env(ks_env, upf_inverse=inverse)
+      inverse_coulomb = .FALSE.
+      IF (ASSOCIATED(inverse)) inverse_coulomb = ASSOCIATED(inverse%coulomb)
       CALL qs_rho_get(rho, rho_ao_kp=rho_ao_kp)
       CALL pw_env_get(pw_env, poisson_env=poisson_env, auxbas_pw_pool=auxbas_pw_pool)
       gapw = dft_control%qs_control%gapw
       gapw_xc = dft_control%qs_control%gapw_xc
       xc_section => section_vals_get_subs_vals(input, "DFT%XC")
-      gapw_composite_reference = native_skala_gapw_composite_reference(xc_section) .AND. &
+      model_info = skala_model_for_section(xc_section, qs_env%skala)
+      gapw_composite_reference = model_info%gapw_composite_reference .AND. &
                                  (gapw .OR. gapw_xc)
       gapw_composite_direct_ao = gapw_composite_reference .AND. &
-                                 native_skala_gapw_composite_direct_ao(xc_section)
+                                 model_info%gapw_composite_direct_ao
       do_ppl = dft_control%qs_control%do_ppl_method == do_ppl_grid
 
       rigpw = dft_control%qs_control%rigpw
@@ -1618,7 +1630,7 @@ CONTAINS
                                        calculate_forces=calculate_forces, &
                                        gapw=gapw .AND. .NOT. gapw_composite_direct_ao)
                CALL pw_copy(v_rspace, v_rspace_new(ispin))
-            ELSE IF (gapw_xc) THEN
+            ELSE IF (gapw_xc .AND. .NOT. inverse_scf) THEN
                ! SIC not implemented (or at least not tested)
                CPASSERT(dft_control%sic_method_id == sic_none)
                !Only the xc potential, because it has to be integrated with the soft basis
@@ -1635,6 +1647,9 @@ CONTAINS
 
                ! Now the Hartree potential to be integrated with the full basis
                CALL pw_copy(v_rspace, v_rspace_new(ispin))
+            ELSE IF (inverse_coulomb) THEN
+               ! The complete Hartree operator has a separate source transpose.
+               CALL pw_scale(v_rspace_new(ispin), v_rspace_new(ispin)%pw_grid%dvol)
             ELSE
                ! Add v_hartree + v_xc = v_rspace_new
                CALL pw_axpy(v_rspace, v_rspace_new(ispin), 1.0_dp, v_rspace_new(ispin)%pw_grid%dvol)
@@ -1752,7 +1767,15 @@ CONTAINS
                   CALL inverse_potential(ispin)%create(v_rspace_new(ispin)%pw_grid)
                   CALL pw_copy(v_rspace_new(ispin), inverse_potential(ispin))
                END IF
-             CALL qs_upf_inverse_scf_integrate(ks_env, v_rspace_new(ispin), ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin)
+               IF (inverse_coulomb) THEN
+                  CALL qs_upf_inverse_coulomb_xc_integrate(qs_env, v_rspace_new(ispin), &
+                                                           ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin, &
+                                                           kinetic_potential=v_tau_rspace)
+               ELSE
+                  CALL qs_upf_inverse_scf_integrate(ks_env, v_rspace_new(ispin), &
+                                                    ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin, &
+                                                    kinetic_potential=v_tau_rspace)
+               END IF
             ELSE
                rho_ao => my_rho(ispin, :)
                ksmat => ks_matrix(ispin, :)
@@ -1778,10 +1801,16 @@ CONTAINS
          CPASSERT(dft_control%sic_method_id == sic_none)
          CPASSERT(.NOT. dft_control%qs_control%ddapc_restraint_is_spin)
          DO ispin = 1, nspins
-            use_work_v_rspace = dft_control%qs_control%cdft
+            ! the Hartree potential itself is used again for the other spin and in GAPW
+            use_work_v_rspace = dft_control%qs_control%cdft .OR. inverse_coulomb .OR. &
+                                dft_control%apply_external_potential
             IF (use_work_v_rspace) THEN
                CALL auxbas_pw_pool%create_pw(v_rspace_work)
-               CALL pw_copy(v_rspace, v_rspace_work)
+               IF (inverse_coulomb) THEN
+                  v_rspace_work%array = 0.0_dp
+               ELSE
+                  CALL pw_copy(v_rspace, v_rspace_work)
+               END IF
                v_rspace_used => v_rspace_work
             ELSE
                v_rspace_used => v_rspace
@@ -1819,6 +1848,10 @@ CONTAINS
             ! Add SCCS contribution
             IF (dft_control%do_sccs) THEN
                CALL pw_axpy(v_sccs_rspace, v_rspace_used)
+            END IF
+            ! External electrostatic potential
+            IF (dft_control%apply_external_potential) THEN
+               CALL qmmm_modify_hartree_pot(v_hartree=v_rspace_used, v_qmmm=vee, scale=-1.0_dp)
             END IF
             ! DFT embedding
             IF (dft_control%apply_embed_pot) THEN
@@ -1862,7 +1895,15 @@ CONTAINS
                   CALL inverse_potential(ispin)%create(v_rspace_used%pw_grid)
                   CALL pw_copy(v_rspace_used, inverse_potential(ispin))
                END IF
-               CALL qs_upf_inverse_scf_integrate(ks_env, v_rspace_used, ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin)
+               IF (inverse_coulomb) THEN
+                  CALL qs_upf_inverse_coulomb_xc_integrate(qs_env, v_rspace_used, &
+                                                           ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin, &
+                                                           kinetic_potential=v_tau_rspace)
+               ELSE
+                  CALL qs_upf_inverse_scf_integrate(ks_env, v_rspace_used, &
+                                                    ks_matrix(ispin, 1)%matrix, weighted=.TRUE., spin=ispin, &
+                                                    kinetic_potential=v_tau_rspace)
+               END IF
             ELSE
                rho_ao => my_rho(ispin, :)
                ksmat => ks_matrix(ispin, :)
@@ -1877,8 +1918,10 @@ CONTAINS
          END DO
       END IF ! ASSOCIATED(v_rspace_new)
 
+      IF (inverse_coulomb) CALL qs_upf_inverse_scf_add_coulomb(ks_env)
+
       IF (ALLOCATED(inverse_potential)) THEN
-         CALL qs_upf_inverse_force(qs_env, inverse_potential)
+         CALL qs_upf_inverse_force(qs_env, inverse_potential, v_tau_rspace)
          DO ispin = 1, nspins
             CALL inverse_potential(ispin)%release()
          END DO
@@ -1914,16 +1957,15 @@ CONTAINS
             CPABORT("LRIGPW/RIGPW not implemented for meta-GGAs")
          END IF
          DO ispin = 1, nspins
-            CALL pw_scale(v_tau_rspace(ispin), v_tau_rspace(ispin)%pw_grid%dvol)
-
-            rho_ao => rho_ao_kp(ispin, :)
-            ksmat => ks_matrix(ispin, :)
-            CALL integrate_v_rspace(v_rspace=v_tau_rspace(ispin), &
-                                    pmat_kp=rho_ao, hmat_kp=ksmat, &
-                                    qs_env=qs_env, &
-                                    calculate_forces=calculate_forces, compute_tau=.TRUE., &
-                                    gapw=(gapw .OR. gapw_xc) .AND. &
-                                    .NOT. gapw_composite_direct_ao)
+            IF (.NOT. inverse_scf) THEN
+               CALL pw_scale(v_tau_rspace(ispin), v_tau_rspace(ispin)%pw_grid%dvol)
+               rho_ao => rho_ao_kp(ispin, :)
+               ksmat => ks_matrix(ispin, :)
+               CALL integrate_v_rspace(v_rspace=v_tau_rspace(ispin), &
+                                       pmat_kp=rho_ao, hmat_kp=ksmat, qs_env=qs_env, &
+                                       calculate_forces=calculate_forces, compute_tau=.TRUE., &
+                                       gapw=(gapw .OR. gapw_xc) .AND. .NOT. gapw_composite_direct_ao)
+            END IF
             CALL auxbas_pw_pool%give_back_pw(v_tau_rspace(ispin))
          END DO
          DEALLOCATE (v_tau_rspace)
@@ -1936,6 +1978,7 @@ CONTAINS
                            matrix_ks_aux_fit_dft_kp=matrix_ks_aux_fit_dft)
          CALL qs_rho_get(rho_aux_fit, rho_ao_kp=rho_ao_aux)
          IF (ASSOCIATED(v_rspace_new_aux_fit)) THEN
+            fadm = admm_xc_factors(admm_env)
             DO ispin = 1, nspins
                ! Calculate the xc potential
                CALL pw_scale(v_rspace_new_aux_fit(ispin), v_rspace_new_aux_fit(ispin)%pw_grid%dvol)
@@ -1957,13 +2000,6 @@ CONTAINS
                      task_list => admm_env%admm_gapw_env%task_list
                      basis_type = "AUX_FIT_SOFT"
                   END IF
-                  fadm = 1.0_dp
-                  ! Calculate bare scaling of force according to Merlot, 1. IF: ADMMP, 2. IF: ADMMS,
-                  IF (admm_env%do_admmp) THEN
-                     fadm = admm_env%gsi(ispin)**2
-                  ELSE IF (admm_env%do_admms) THEN
-                     fadm = (admm_env%gsi(ispin))**(2.0_dp/3.0_dp)
-                  END IF
 
                   rho_ao => rho_ao_aux(ispin, :)
                   ksmat => matrix_ks_aux_fit(ispin, :)
@@ -1973,7 +2009,7 @@ CONTAINS
                                           hmat_kp=ksmat, &
                                           qs_env=qs_env, &
                                           calculate_forces=calculate_forces, &
-                                          force_adm=fadm, &
+                                          force_adm=fadm(ispin), &
                                           gapw=.FALSE., & !even if actual GAPW calculation, want to use AUX_FIT_SOFT
                                           basis_type=basis_type, &
                                           task_list_external=task_list)

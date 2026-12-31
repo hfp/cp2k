@@ -15,8 +15,7 @@ PROGRAM kpoint_lattice_fft_unittest
                                               k_grid_to_cell_execute,&
                                               k_grid_to_cell_prepare,&
                                               k_grid_to_cell_release,&
-                                              k_grid_to_cell_work_type,&
-                                              lattice_fft_profile_type
+                                              k_grid_to_cell_work_type
    USE lattice_preconditioner_operator, ONLY: apply_lattice_inverse_dense,&
                                               apply_lattice_state_inverse_dense,&
                                               build_lattice_inverse,&
@@ -67,7 +66,7 @@ PROGRAM kpoint_lattice_fft_unittest
    COMPLEX(KIND=dp), DIMENSION(2, 3, ncell)            :: weighted_reference, weighted_result
    REAL(KIND=dp)                                       :: real_result(2, 3, ncell)
    REAL(KIND=dp)                                       :: inverse_shift(3), inverse_weights(nkp)
-   TYPE(lattice_fft_profile_type)                      :: inverse_profile
+   INTEGER(KIND=int_8)                                 :: n_transforms
 
    CALL mp_world_init(mp_comm)
    ! Select the active offload device before initializing the FFT library.
@@ -190,8 +189,8 @@ PROGRAM kpoint_lattice_fft_unittest
       ERROR STOP "Repeated inverse extraction retained the previous real output"
    END IF
    CALL k_grid_to_cell_execute(inverse_work, transformed(1:0, :, 1:9), values_real=real_result(1:0, :, :), &
-                               used_fft=used_fft)
-   IF (.NOT. used_fft) ERROR STOP "An empty inverse panel did not complete"
+                               used_fft=used_fft, n_transforms=n_transforms)
+   IF (.NOT. used_fft .OR. n_transforms /= 0_int_8) ERROR STOP "An empty inverse panel did not complete"
    CALL k_grid_to_cell_release(inverse_work)
 
    ! Real-output pairing preserves Re(T[A]) even for arbitrary complex input with
@@ -234,14 +233,12 @@ PROGRAM kpoint_lattice_fft_unittest
       END DO
       CALL k_grid_to_cell_prepare(inverse_work, xkp(:, 1:inverse_nkp), nkp_grid, index_to_cell, &
                                   weights=inverse_weights(1:inverse_nkp))
-      inverse_profile = lattice_fft_profile_type()
       CALL k_grid_to_cell_execute(inverse_work, transformed(:, :, 1:inverse_nkp), values_real=real_result, &
-                                  profile=inverse_profile)
+                                  n_transforms=n_transforms)
       IF (MAXVAL(ABS(real_result - REAL(weighted_reference, dp))) > 2.0E-11_dp) THEN
          ERROR STOP "Paired real-output FFT changed the weighted real projection"
       END IF
-      IF (inverse_profile%two_real .NEQV. (inverse_case /= 4)) ERROR STOP "Incorrect real FFT pairing eligibility"
-      IF (inverse_case /= 4 .AND. inverse_profile%transforms /= 3_int_8) ERROR STOP "Real FFT transforms were not halved"
+      IF (n_transforms /= MERGE(6_int_8, 3_int_8, inverse_case == 4)) ERROR STOP "Incorrect real FFT pairing count"
       CALL k_grid_to_cell_execute(inverse_work, transformed(:, :, 1:inverse_nkp), weighted_result)
       IF (MAXVAL(ABS(weighted_result - weighted_reference)) > 2.0E-11_dp) THEN
          ERROR STOP "Real-output pairing changed a subsequent complex inverse transform"
@@ -249,7 +246,8 @@ PROGRAM kpoint_lattice_fft_unittest
       ! Three physical elements in two-element panels exercise a lone packed tail.
       real_result = values_rs
       CALL k_grid_to_cell_execute(inverse_work, transformed(1:1, :, 1:inverse_nkp), values_real=real_result(1:1, :, :), &
-                                  max_workspace_bytes=96_int_8*inverse_nkp)
+                                  max_workspace_bytes=96_int_8*inverse_nkp, n_transforms=n_transforms)
+      IF (n_transforms /= MERGE(3_int_8, 2_int_8, inverse_case == 4)) ERROR STOP "Incorrect odd-panel FFT count"
       IF (MAXVAL(ABS(real_result(1, :, :) - REAL(weighted_reference(1, :, :), dp))) > 3.0E-11_dp) THEN
          ERROR STOP "Paired inverse extraction or odd tail changed the original real field"
       END IF
@@ -371,29 +369,31 @@ CONTAINS
    SUBROUTINE check_image_reconstruction(comm)
       USE cp_dbcsr_api, ONLY: &
          dbcsr_create, dbcsr_distribution_new, dbcsr_distribution_release, dbcsr_distribution_type, &
-         dbcsr_finalize, dbcsr_finalize_lib, dbcsr_init_lib, dbcsr_p_type, dbcsr_put_block, &
-         dbcsr_release, dbcsr_type_antisymmetric, dbcsr_type_symmetric
+         dbcsr_finalize, dbcsr_finalize_lib, dbcsr_get_stored_coordinates, dbcsr_init_lib, &
+         dbcsr_p_type, dbcsr_put_block, dbcsr_release, dbcsr_type_antisymmetric, &
+         dbcsr_type_symmetric
       USE cp_log_handling, ONLY: cp_add_default_logger, cp_logger_create, cp_logger_release, &
                                  cp_logger_type, cp_rm_default_logger
       USE kpoint_k_r_trafo_simple, ONLY: replicate_rs_matrices
       USE kpoint_types, ONLY: kpoint_type
       USE machine, ONLY: default_output_unit
-      USE message_passing, ONLY: mp_para_env_release, mp_para_env_type
+      USE message_passing, ONLY: mp_cart_type, mp_para_env_release, mp_para_env_type
       USE qs_neighbor_list_types, ONLY: add_neighbor_list, add_neighbor_node, &
                                         allocate_neighbor_list_set, deallocate_neighbor_list_set, neighbor_list_p_type
       TYPE(mp_comm_type), INTENT(IN)                     :: comm
 
       CHARACTER                                          :: matrix_type
-      INTEGER                                            :: atom, image(3), img, io, mode, neighbor, &
-                                                            orientation, owner
-      INTEGER, CONTIGUOUS, POINTER                       :: col_dist(:), process_grid(:, :), &
-                                                            row_dist(:), sizes(:)
+      INTEGER                                            :: atom, cart_dims(2), image(3), img, io, &
+                                                            mode, neighbor, orientation, owner, &
+                                                            stored_owner
+      INTEGER, CONTIGUOUS, POINTER                       :: col_dist(:), row_dist(:), sizes(:)
       REAL(dp)                                           :: expanded(1, 5, 5, 3), expected(5, 5, 3), &
                                                             sign, values(2, 3)
       TYPE(cp_logger_type), POINTER                      :: logger
       TYPE(dbcsr_distribution_type)                      :: distribution
       TYPE(dbcsr_p_type), POINTER                        :: source(:, :)
       TYPE(kpoint_type), POINTER                         :: points
+      TYPE(mp_cart_type)                                 :: cart_comm
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(neighbor_list_p_type)                         :: neighbors
 
@@ -406,8 +406,9 @@ CONTAINS
                             close_global_unit_on_dealloc=.FALSE.)
       CALL cp_add_default_logger(logger)
       CALL dbcsr_init_lib(comm%get_handle(), io)
-      ALLOCATE (process_grid(0:comm%num_pe - 1, 0:0), row_dist(2), col_dist(2), sizes(2))
-      process_grid(:, 0) = [(img, img=0, comm%num_pe - 1)]
+      cart_dims = [comm%num_pe, 1]
+      CALL cart_comm%create(comm, 2, cart_dims)
+      ALLOCATE (row_dist(2), col_dist(2), sizes(2))
       col_dist = 0
       sizes = [2, 3]
       ALLOCATE (points, source(1, 3))
@@ -423,20 +424,23 @@ CONTAINS
          DO orientation = 1, 2
             owner = MODULO(orientation - 1, comm%num_pe)
             row_dist = [owner, MODULO(owner + 1, comm%num_pe)]
-            CALL dbcsr_distribution_new(distribution, group=comm%get_handle(), pgrid=process_grid, &
+            CALL dbcsr_distribution_new(distribution, group=cart_comm%get_handle(), &
                                         row_dist=row_dist, col_dist=col_dist)
             atom = orientation
             neighbor = 3 - orientation
             image = [3 - 2*orientation, 0, 0]
-            CALL allocate_neighbor_list_set(points%sab_nl(1)%neighbor_list_set, symmetric=.TRUE.)
-            CALL add_neighbor_list(points%sab_nl(1)%neighbor_list_set, atom, neighbors%neighbor_list)
-            CALL add_neighbor_node(neighbors%neighbor_list, neighbor, image, REAL(image, dp))
             DO img = 1, 3
                CALL dbcsr_create(source(1, img)%matrix, name="Image reconstruction", dist=distribution, &
                                  matrix_type=matrix_type, row_blk_size=sizes, col_blk_size=sizes)
-               IF (comm%mepos == owner .AND. img == image(1) + 2) THEN
-                  CALL dbcsr_put_block(source(1, img)%matrix, 1, 2, values)
-               END IF
+            END DO
+            CALL dbcsr_get_stored_coordinates(source(1, 1)%matrix, 1, 2, stored_owner)
+            CALL allocate_neighbor_list_set(points%sab_nl(1)%neighbor_list_set, symmetric=.TRUE.)
+            IF (cart_comm%mepos == stored_owner) THEN
+               CALL add_neighbor_list(points%sab_nl(1)%neighbor_list_set, atom, neighbors%neighbor_list)
+               CALL add_neighbor_node(neighbors%neighbor_list, neighbor, image, REAL(image, dp))
+               CALL dbcsr_put_block(source(1, image(1) + 2)%matrix, 1, 2, values)
+            END IF
+            DO img = 1, 3
                CALL dbcsr_finalize(source(1, img)%matrix)
             END DO
             expanded = 0.0_dp
@@ -459,7 +463,8 @@ CONTAINS
       END DO
       DEALLOCATE (points%cell_to_index, points%sab_nl)
       DEALLOCATE (points, source)
-      DEALLOCATE (process_grid, row_dist, col_dist, sizes)
+      CALL cart_comm%free()
+      DEALLOCATE (row_dist, col_dist, sizes)
       CALL dbcsr_finalize_lib()
       CALL cp_rm_default_logger()
       CALL cp_logger_release(logger)

@@ -6,8 +6,8 @@
 [ "${BASH_SOURCE[0]}" ] && SCRIPT_NAME="${BASH_SOURCE[0]}" || SCRIPT_NAME=$0
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_NAME")/.." && pwd -P)"
 
-mpich_ver="5.0.2"
-mpich_sha256="928c2f18d350a91443fe8024ad01ce2c6009e9c551e0a73e797fc567f119137d"
+mpich_ver="5.0.3"
+mpich_sha256="918238f0f68360f4b101138fe83f458a2b10851403de45f330b384acdfc6630d"
 mpich_pkg="mpich-${mpich_ver}.tar.gz"
 
 source "${SCRIPT_DIR}"/common_vars.sh
@@ -118,10 +118,14 @@ export MPIFORT="${MPIFORT}"
 export MPIF77="${MPIF77}"
 EOF
   if [ "${with_mpich}" != "__SYSTEM__" ]; then
-    # Using append_path instead of prepend_path for compatibility with Shifter.
-    # See http://github.com/cp2k/cp2k/issues/2058
+    # The MPICH binaries are prepended to PATH, since otherwise the MPI compiler
+    # wrappers and mpiexec of another MPI installation (e.g. Open MPI from Homebrew
+    # or the system) are found first by CMake and the regression tests.
+    # The MPICH libraries are appended to LD_LIBRARY_PATH to allow for replacing
+    # them at runtime with an ABI-compatible host MPI library in containers
+    # (e.g. Shifter), see https://github.com/cp2k/cp2k/issues/2058
     cat << EOF >> "${BUILDDIR}/setup_mpich"
-append_path PATH "${pkg_install_dir}/bin"
+prepend_path PATH "${pkg_install_dir}/bin"
 append_path LD_LIBRARY_PATH "${pkg_install_dir}/lib"
 append_path LD_RUN_PATH "${pkg_install_dir}/lib"
 append_path LIBRARY_PATH "${pkg_install_dir}/lib"

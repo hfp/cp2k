@@ -153,9 +153,12 @@ CONTAINS
                           description="Select the backend for bulk real-space/k-point transforms, including RI-RS GW. "// &
                           "GEMM contracts captured image panels with Bloch phases in k-point batches. "// &
                           "FFT uses supported regular grids; forward transforms also accept subsets. "// &
-                          "Inverse FFT accepts weighted regular-grid subsets "// &
-                          "without spatial rotations. Explicit single-point and property Fourier calls "// &
-                          "are independent of this setting. Unsupported forced FFT configurations abort.", &
+                          "Inverse FFT accepts weighted regular-grid subsets, including symmetry-reduced "// &
+                          "grids with spatial rotations. Symmetry-related k-points are transformed "// &
+                          "together when they share a regular mesh. Otherwise, compatible operation "// &
+                          "groups use separate FFTs and the remaining groups use phase-sum GEMMs. "// &
+                          "Other unsupported forced FFT configurations abort. "// &
+                          "Explicit single-point and property Fourier calls are independent of this setting.", &
                           usage="RSKP_TRANSFORM GEMM", type_of_var=enum_t, &
                           enum_c_vals=s2a("GEMM", "FFT"), &
                           enum_i_vals=[rskp_backend_gemm, rskp_backend_fft], &
@@ -168,6 +171,25 @@ CONTAINS
                           description="Restrict k-point reduction to k-space inversion "// &
                           "(time-reversal) symmetry.", &
                           usage="INVERSION_SYMMETRY_ONLY <LOGICAL>", &
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="PROPER_ROTATIONS_ONLY", &
+                          description="Exclude spatial inversion, reflections and other determinant-negative "// &
+                          "operations from k-point reduction. Scalar time reversal remains independent. "// &
+                          "The retained rotations must also preserve the geometry, integration grids and "// &
+                          "chosen functional. CARTESIAN_HALF_TURNS further restricts this group when enabled.", &
+                          usage="PROPER_ROTATIONS_ONLY <LOGICAL>", &
+                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
+      CALL section_add_keyword(section, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__, name="CARTESIAN_HALF_TURNS", &
+                          description="Restrict spatial symmetry to the identity and proper 180-degree rotations "// &
+                          "about the Cartesian axes that preserve the atomic geometry. Scalar time reversal "// &
+                          "remains available. The chosen functional must admit these operations.", &
+                          usage="CARTESIAN_HALF_TURNS <LOGICAL>", &
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)

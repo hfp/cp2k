@@ -23,10 +23,11 @@ MODULE cp_dbcsr_cp2k_link
                                               cite_reference
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
-        dbcsr_finalize, dbcsr_get_block_p, dbcsr_get_default_config, dbcsr_get_matrix_type, &
-        dbcsr_has_symmetry, dbcsr_reserve_blocks, dbcsr_set, dbcsr_set_config, dbcsr_type, &
-        dbcsr_type_no_symmetry
-   USE cp_dbcsr_operations,             ONLY: max_elements_per_block
+        dbcsr_create, dbcsr_finalize, dbcsr_get_block_p, dbcsr_get_default_config, &
+        dbcsr_has_symmetry, dbcsr_p_type, dbcsr_reserve_blocks, dbcsr_set, dbcsr_set_config, &
+        dbcsr_type
+   USE cp_dbcsr_operations,             ONLY: dbcsr_allocate_matrix_set,&
+                                              max_elements_per_block
    USE input_keyword_types,             ONLY: keyword_create,&
                                               keyword_release,&
                                               keyword_type
@@ -61,10 +62,18 @@ MODULE cp_dbcsr_cp2k_link
 
    PUBLIC :: create_dbcsr_section
    PUBLIC :: cp_dbcsr_config
-   PUBLIC :: cp_dbcsr_alloc_block_from_nbl
+   PUBLIC :: cp_dbcsr_alloc_block_from_nbl, cp_dbcsr_create_set_from_nbl, dbcsr_nbl_pattern_type
    PUBLIC :: cp_dbcsr_to_csr_screening
 
    PRIVATE
+
+   ! Rank-local block coordinates shared by matrices built from the same neighbor list.
+   TYPE dbcsr_nbl_pattern_type
+      PRIVATE
+      INTEGER, ALLOCATABLE :: indices(:, :)
+      INTEGER :: nblocks = 0
+      LOGICAL :: symmetric = .FALSE.
+   END TYPE dbcsr_nbl_pattern_type
 
    ! Possible drivers to use for matrix multiplications
    INTEGER, PARAMETER :: mm_driver_auto = 0
@@ -433,7 +442,8 @@ CONTAINS
 !> \brief allocate the blocks of a dbcsr based on the neighbor list
 !> \param matrix        the matrix
 !> \param sab_orb       the corresponding neighbor list
-!> \param desymmetrize  Allocate all block of a non-symmetric matrix from a symmetric list
+!> \param pattern       reuse only with the same unchanged sab_orb and storage symmetry.
+!>                     Only the symmetry is checked.
 !> \par History
 !>      11.2009 created vw
 !>      01.2014 moved here from cp_dbcsr_operations (Ole Schuett)
@@ -441,105 +451,114 @@ CONTAINS
 !> \note
 ! **************************************************************************************************
 
-   SUBROUTINE cp_dbcsr_alloc_block_from_nbl(matrix, sab_orb, desymmetrize)
-
+   SUBROUTINE cp_dbcsr_alloc_block_from_nbl(matrix, sab_orb, pattern)
       TYPE(dbcsr_type)                                   :: matrix
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
          POINTER                                         :: sab_orb
-      LOGICAL, INTENT(IN), OPTIONAL                      :: desymmetrize
+      TYPE(dbcsr_nbl_pattern_type), INTENT(INOUT), &
+         OPTIONAL, TARGET                                :: pattern
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_dbcsr_alloc_block_from_nbl'
 
-      CHARACTER(LEN=1)                                   :: symmetry
-      INTEGER                                            :: blk_cnt, handle, iatom, icol, inode, &
-                                                            irow, jatom, last_jatom, nadd
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: cols, rows, tmp
-      LOGICAL                                            :: alloc_full, is_symmetric, new_atom_b
-      TYPE(neighbor_list_iterator_p_type), &
-         DIMENSION(:), POINTER                           :: nl_iterator
+      INTEGER                                            :: handle, n
+      TYPE(dbcsr_nbl_pattern_type), POINTER              :: blocks
+      TYPE(dbcsr_nbl_pattern_type), TARGET               :: local
 
       CALL timeset(routineN, handle)
-
-      symmetry = dbcsr_get_matrix_type(matrix)
-
       CPASSERT(ASSOCIATED(sab_orb))
-
-      CALL get_neighbor_list_set_p(neighbor_list_sets=sab_orb, symmetric=is_symmetric)
-      alloc_full = .FALSE.
-      IF (PRESENT(desymmetrize)) THEN
-         IF (desymmetrize .AND. (symmetry == dbcsr_type_no_symmetry)) THEN
-            IF (is_symmetric) alloc_full = .TRUE.
-         END IF
+      CALL dbcsr_finalize(matrix)
+      blocks => local
+      IF (PRESENT(pattern)) blocks => pattern
+      IF (.NOT. ALLOCATED(blocks%indices)) THEN
+         blocks%symmetric = dbcsr_has_symmetry(matrix)
+         CALL collect_nbl_blocks(sab_orb, blocks)
+      ELSE
+         CPASSERT(blocks%symmetric .EQV. dbcsr_has_symmetry(matrix))
       END IF
 
+      n = blocks%nblocks
+      CALL dbcsr_reserve_blocks(matrix, blocks%indices(:n, 1), blocks%indices(:n, 2))
       CALL dbcsr_finalize(matrix)
-      ALLOCATE (rows(3), cols(3))
-      blk_cnt = 0
-      nadd = 1
-      IF (alloc_full) nadd = 2
-
-      CALL neighbor_list_iterator_create(nl_iterator, sab_orb)
-      DO WHILE (neighbor_list_iterate(nl_iterator) == 0)
-         CALL get_iterator_info(nl_iterator, iatom=iatom, jatom=jatom, inode=inode)
-         IF (inode == 1) last_jatom = 0
-         IF (jatom /= last_jatom) THEN
-            new_atom_b = .TRUE.
-            last_jatom = jatom
-         ELSE
-            new_atom_b = .FALSE.
-            CYCLE
-         END IF
-         IF (blk_cnt + nadd > SIZE(rows)) THEN
-            ALLOCATE (tmp(blk_cnt + nadd))
-            tmp(1:blk_cnt) = rows(1:blk_cnt)
-            DEALLOCATE (rows)
-            ALLOCATE (rows((blk_cnt + nadd)*2))
-            rows(1:blk_cnt) = tmp(1:blk_cnt)
-            tmp(1:blk_cnt) = cols(1:blk_cnt)
-            DEALLOCATE (cols)
-            ALLOCATE (cols((blk_cnt + nadd)*2))
-            cols(1:blk_cnt) = tmp(1:blk_cnt)
-            DEALLOCATE (tmp)
-         END IF
-         IF (alloc_full) THEN
-            blk_cnt = blk_cnt + 1
-            rows(blk_cnt) = iatom
-            cols(blk_cnt) = jatom
-            IF (iatom /= jatom) THEN
-               blk_cnt = blk_cnt + 1
-               rows(blk_cnt) = jatom
-               cols(blk_cnt) = iatom
-            END IF
-         ELSE
-            blk_cnt = blk_cnt + 1
-            IF (symmetry == dbcsr_type_no_symmetry) THEN
-               rows(blk_cnt) = iatom
-               cols(blk_cnt) = jatom
-            ELSE
-               IF (iatom <= jatom) THEN
-                  irow = iatom
-                  icol = jatom
-               ELSE
-                  irow = jatom
-                  icol = iatom
-               END IF
-               rows(blk_cnt) = irow
-               cols(blk_cnt) = icol
-            END IF
-         END IF
-
-      END DO
-      CALL neighbor_list_iterator_release(nl_iterator)
-
-      !
-      CALL dbcsr_reserve_blocks(matrix, rows(1:blk_cnt), cols(1:blk_cnt))
-      DEALLOCATE (rows)
-      DEALLOCATE (cols)
-      CALL dbcsr_finalize(matrix)
-
       CALL timestop(handle)
 
    END SUBROUTINE cp_dbcsr_alloc_block_from_nbl
+
+! **************************************************************************************************
+!> \brief Keep one block per run of images of an atom pair, in neighbor-list order.
+!> \param sab_orb Local neighbor list
+!> \param blocks Block coordinates in the matrix storage convention
+! **************************************************************************************************
+   SUBROUTINE collect_nbl_blocks(sab_orb, blocks)
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_orb
+      TYPE(dbcsr_nbl_pattern_type), INTENT(INOUT)        :: blocks
+
+      INTEGER                                            :: iatom, inode, jatom, last_jatom, n
+      INTEGER, ALLOCATABLE                               :: tmp(:, :)
+      TYPE(neighbor_list_iterator_p_type), &
+         DIMENSION(:), POINTER                           :: nl_iterator
+
+      ALLOCATE (blocks%indices(8, 2))
+      n = 0
+      last_jatom = 0
+      CALL neighbor_list_iterator_create(nl_iterator, sab_orb)
+      DO WHILE (neighbor_list_iterate(nl_iterator) == 0)
+         CALL get_iterator_info(nl_iterator, iatom=iatom, jatom=jatom, inode=inode)
+         IF (inode > 1 .AND. jatom == last_jatom) CYCLE
+         last_jatom = jatom
+         IF (n == SIZE(blocks%indices, 1)) THEN
+            ALLOCATE (tmp(2*n, 2))
+            tmp(:n, :) = blocks%indices
+            CALL MOVE_ALLOC(tmp, blocks%indices)
+         END IF
+         n = n + 1
+         IF (blocks%symmetric) THEN
+            blocks%indices(n, :) = [MIN(iatom, jatom), MAX(iatom, jatom)]
+         ELSE
+            blocks%indices(n, :) = [iatom, jatom]
+         END IF
+      END DO
+      CALL neighbor_list_iterator_release(nl_iterator)
+      blocks%nblocks = n
+
+   END SUBROUTINE collect_nbl_blocks
+
+! **************************************************************************************************
+!> \brief Create zero matrices sharing the block pattern of one neighbor list.
+!> \param matrices Matrix set indexed by component and image
+!> \param ncomp Number of components
+!> \param nimages Number of images
+!> \param template Matrix supplying the distribution and block sizes
+!> \param sab_orb Neighbor list defining the local blocks
+!> \param matrix_type Override the storage symmetry of the template
+! **************************************************************************************************
+   SUBROUTINE cp_dbcsr_create_set_from_nbl(matrices, ncomp, nimages, template, sab_orb, matrix_type)
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrices
+      INTEGER, INTENT(IN)                                :: ncomp, nimages
+      TYPE(dbcsr_type), INTENT(IN)                       :: template
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_orb
+      CHARACTER, INTENT(IN), OPTIONAL                    :: matrix_type
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_dbcsr_create_set_from_nbl'
+
+      INTEGER                                            :: comp, handle, img
+      TYPE(dbcsr_nbl_pattern_type)                       :: pattern
+
+      CALL timeset(routineN, handle)
+
+      CALL dbcsr_allocate_matrix_set(matrices, ncomp, nimages)
+      DO img = 1, nimages
+         DO comp = 1, ncomp
+            ALLOCATE (matrices(comp, img)%matrix)
+            CALL dbcsr_create(matrices(comp, img)%matrix, template=template, matrix_type=matrix_type)
+            CALL cp_dbcsr_alloc_block_from_nbl(matrices(comp, img)%matrix, sab_orb, pattern)
+         END DO
+      END DO
+
+      CALL timestop(handle)
+
+   END SUBROUTINE cp_dbcsr_create_set_from_nbl
 
 ! **************************************************************************************************
 !> \brief Apply distance screening to refine sparsity pattern of matrices in CSR

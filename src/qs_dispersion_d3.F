@@ -37,7 +37,8 @@ MODULE qs_dispersion_d3
    USE qs_dispersion_types,             ONLY: dftd3_pp,&
                                               qs_atom_dispersion_type,&
                                               qs_dispersion_type
-   USE qs_dispersion_utils,             ONLY: cellhash
+   USE qs_dispersion_utils,             ONLY: cellhash,&
+                                              dispersion_smooth_cutoff
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
    USE qs_force_types,                  ONLY: qs_force_type
@@ -96,11 +97,11 @@ CONTAINS
          floating_c, ghost_a, ghost_b, ghost_c, is000, use_virial
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: dodisp, exclude
       REAL(KIND=dp) :: a1, a2, alp6, alp8, ang, c6, c8, c9, cc6ab, cc6bc, cc6ca, cnum, dc6a, dc6b, &
-         dc8a, dc8b, dcc6aba, dcc6abb, dcc6bcb, dcc6bcc, dcc6caa, dcc6cac, de6, de8, de91, de921, &
-         de922, dea, dfdab6, dfdab8, dfdabc, dr, drk, e6, e6tot, e8, e8tot, e9, e9tot, elrc6, &
-         elrc8, elrc9, eps_cn, esrb, f0ab, fac, fac0, fdab6, fdab8, fdabc, gsrb, kgc8, nab, nabc, &
-         r0, r0ab, r2ab, r2abc, r2bc, r2ca, r6, r8, rabc, rc2, rcc, rcut, rs6, rs8, s1, s2, s3, &
-         s6, s8, s8i, s9, srbe, ssrb, t1srb, t2srb
+         dc8a, dc8b, dcc6aba, dcc6abb, dcc6bcb, dcc6bcc, dcc6caa, dcc6cac, dcut, de6, de8, de91, &
+         de921, de922, dea, dfdab6, dfdab8, dfdabc, dr, drk, dswdr, e6, e6tot, e8, e8tot, e9, &
+         e9tot, elrc6, elrc8, elrc9, eps_cn, esrb, f0ab, fac, fdab6, fdab8, fdabc, gsrb, kgc8, &
+         nab, nabc, r0, r0ab, r2ab, r2abc, r2bc, r2ca, r6, r8, rabc, rc2, rcc, rcut, rs6, rs8, s1, &
+         s2, s3, s6, s8, s8i, s9, srbe, ssrb, sw, t1srb, t2srb
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: atom2mol, c6d2, cnkind, cnumbers, &
                                                             cnumfix, radd2
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: rcpbc
@@ -376,6 +377,7 @@ CONTAINS
                   END IF
                END IF
                ! damping
+               dcut = 0.0_dp
                IF (idmp == 1) THEN
                   ! zero
                   CALL damping_d3(dr, dispersion_env%r0ab(za, zb), rs6, alp6, rcut, fdab6, dfdab6)
@@ -388,6 +390,12 @@ CONTAINS
                   f0ab = a1*r0ab + a2
                   fdab6 = 1.0_dp/(r6 + f0ab**6)
                   fdab8 = 1.0_dp/(r8 + f0ab**8)
+                  IF (dr > rcut - dispersion_env%d3_bj_cutoff_width) THEN
+                     CALL dispersion_smooth_cutoff(dr, rcut, dispersion_env%d3_bj_cutoff_width, sw, dswdr)
+                     ! E = sw * E_pair. The same weight also scales the CN derivatives below.
+                     dcut = -dswdr*fac*(s6*c6*fdab6 + s8i*c8*fdab8)
+                     fac = fac*sw
+                  END IF
                   e6 = s6*fac*c6*fdab6
                   e8 = s8i*fac*c8*fdab8
                ELSE
@@ -424,7 +432,7 @@ CONTAINS
                   ELSE
                      CPABORT("Unknown DFT-D3 damping function:")
                   END IF
-                  fdij(:) = (de6 + de8)*rij(:)/dr*fac
+                  fdij(:) = ((de6 + de8)*fac + dcut)*rij(:)/dr
                   IF (dispersion_env%srb .AND. dr < 30.0d0) THEN
                      fdij(:) = fdij(:) + srbe*gsrb*dispersion_env%r0ab(za, zb)**t2srb*rij(:)/dr
                   END IF
@@ -496,20 +504,17 @@ CONTAINS
                            IF (is000 .AND. (ALL(cell_c == 0))) THEN
                               ! CASE 1: all atoms in (000), use only ordered triples
                               kstart = MAX(jatom + 1, iatom + 1)
-                              fac0 = 1.0_dp
                            ELSE IF (is000) THEN
                               ! CASE 2: AB in (000), C in other cell
                               !         This case covers also all instances with BC in same
                               !         cell not (000)
                               kstart = 1
-                              fac0 = 1.0_dp
                            ELSE
                               ! These are case 2 again, cycle
                               IF (hashc == hashb) CYCLE
                               IF (ALL(cell_c == 0)) CYCLE
                               ! CASE 3: A in (000) and B and C in different cells
                               kstart = 1
-                              fac0 = 1.0_dp/3.0_dp
                            END IF
                            rc0 = MATMUL(cell%hmat, cell_c)
                            DO katom = kstart, natom
@@ -532,11 +537,16 @@ CONTAINS
                                  kkind = kind_of(katom)
                                  atom_c = atom_of_kind(katom)
                                  zc = atomnumber(kkind)
-                                 ! avoid double counting!
-                                 fac = 1._dp
-                                 IF (iatom == jatom .OR. iatom == katom .OR. jatom == katom) fac = 0.5_dp
-                                 IF (iatom == jatom .AND. iatom == katom) fac = 1._dp/3._dp
-                                 fac = fac*fac0
+                                 IF (is000) THEN
+                                    ! CASE 1 and CASE 2 find every triple once
+                                    fac = 1._dp
+                                 ELSE
+                                    ! CASE 3 finds a triple once from every neighbor list entry of its pairs AB, BC
+                                    ! and CA: two different atoms have one entry, two periodic images of the same
+                                    ! atom have two (A-B and B-A)
+                                    fac = 1._dp/REAL(MERGE(2, 1, iatom == jatom) + MERGE(2, 1, jatom == katom) + &
+                                                     MERGE(2, 1, katom == iatom), KIND=dp)
+                                 END IF
                                  nabc = nabc + 1._dp
                                  IF (dispersion_env%c9cnst) THEN
                                     CALL getc6(maxc, max_elem, dispersion_env%c6ab, dispersion_env%maxci, za, zb, &

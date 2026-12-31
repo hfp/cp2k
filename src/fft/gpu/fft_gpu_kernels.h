@@ -45,6 +45,22 @@ void fft_gpu_launch_scatter(double *c, const double *pwcc, const double scale,
                             const int ngpts, const int nmaps,
                             const int *ghatmap, offloadStream_t stream);
 
+void fft_gpu_launch_half_gather(double *pw, const double *spectrum,
+                                double scale, int ngpts, const int *map, int nx,
+                                offloadStream_t stream);
+void fft_gpu_launch_half_scatter(double *spectrum, const double *pw,
+                                 double scale, int ngpts, const int *map,
+                                 int nx, offloadStream_t stream);
+
+void fft_gpu_launch_full_gather(double *pw, const double *spectrum,
+                                double scale, int ngpts, const int *map,
+                                const int *npts, offloadStream_t stream);
+void fft_gpu_launch_project(double *spectrum, const double *full,
+                            const int *npts, offloadStream_t stream);
+void fft_gpu_launch_derivative(double *out, const double *in, const int *npts,
+                               const double *reciprocal, int dir,
+                               bool divergence, offloadStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

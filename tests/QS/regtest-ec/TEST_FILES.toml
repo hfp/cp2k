@@ -47,7 +47,7 @@
 # STRESS: KS + KG embed  + Harris (TRS4) + AO solver
 "H2_H2O_KSKGeH_AO_an.inp"   = [{matcher = "M031", tol = 1e-05, ref = 1.95042985060E+06}]
 # STRESS: KS + KG embed  + Harris (TRS4) + MO solver
-"H2_H2O_KSKGeH_MO_an.inp"   = [{matcher = "M031", tol = 1e-05, ref = -9060.53292664}]
+"H2_H2O_KSKGeH_MO_an.inp"   = [{matcher = "M031", tol = 1e-05, ref = -9060.69552473}]
 # STRESS: LS + KG atomic + Harris (TRS4) + AO solver
 "H2_H2O_LSKGaH_AO_an.inp"   = [{matcher = "M031", tol = 1e-05, ref = 1.49007996537E+06}]
 # STRESS: LS + KG atomic + Harris (TRS4) + MO solver
@@ -69,4 +69,5 @@
 "EXT5.inp"                  = []
 "EXT6.inp"                  = []
 "EXTerror.inp"              = []
+"H2O_ecprim_split_sets.inp" = [{matcher = "M011", tol = 1e-08, ref = -17.2074914435}]
 #EOF

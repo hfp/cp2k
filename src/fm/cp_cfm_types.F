@@ -38,7 +38,8 @@ MODULE cp_cfm_types
    INTEGER, PARAMETER, PRIVATE :: src_tag = 3, dest_tag = 5, send_tag = 7, recv_tag = 11
 
    PUBLIC :: cp_cfm_type, cp_cfm_p_type, copy_cfm_info_type
-   PUBLIC :: cp_cfm_cleanup_copy_general, &
+   PUBLIC :: cp_cfm_add_fm_block, &
+             cp_cfm_cleanup_copy_general, &
              cp_cfm_copy_general, &
              cp_cfm_create, &
              cp_cfm_finish_copy_general, &
@@ -51,12 +52,18 @@ MODULE cp_cfm_types
              cp_cfm_set_submatrix, &
              cp_cfm_start_copy_general, &
              cp_cfm_to_cfm, &
+             cp_cfm_to_cfm_submat_general, &
              cp_cfm_to_fm, &
              cp_fm_to_cfm
 
+   INTERFACE cp_cfm_release
+      MODULE PROCEDURE cp_cfm_release, cp_cfm_release_aa2
+   END INTERFACE
+
    INTERFACE cp_cfm_to_cfm
       MODULE PROCEDURE cp_cfm_to_cfm_matrix, & ! a full matrix
-         cp_cfm_to_cfm_columns ! just a number of columns
+         cp_cfm_to_cfm_columns, & ! just a number of columns
+         cp_cfm_to_cfm_submat ! a scaled block on the same process grid
    END INTERFACE
 
 ! **************************************************************************************************
@@ -188,6 +195,24 @@ CONTAINS
       matrix%name = ""
       CALL cp_fm_struct_release(matrix%matrix_struct)
    END SUBROUTINE cp_cfm_release
+
+! **************************************************************************************************
+!> \brief Release an allocatable two-dimensional array of complex full matrices.
+!> \param matrices ...
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_release_aa2(matrices)
+      TYPE(cp_cfm_type), ALLOCATABLE, INTENT(INOUT)      :: matrices(:, :)
+
+      INTEGER                                            :: i, j
+
+      IF (.NOT. ALLOCATED(matrices)) RETURN
+      DO j = 1, SIZE(matrices, 2)
+         DO i = 1, SIZE(matrices, 1)
+            CALL cp_cfm_release(matrices(i, j))
+         END DO
+      END DO
+      DEALLOCATE (matrices)
+   END SUBROUTINE cp_cfm_release_aa2
 
 ! **************************************************************************************************
 !> \brief Set all elements of the full matrix to alpha. Besides, set all
@@ -744,6 +769,131 @@ CONTAINS
    END SUBROUTINE cp_cfm_to_cfm_columns
 
 ! **************************************************************************************************
+!> \brief Copy or add a scaled submatrix on one BLACS grid. The blocks may belong to
+!>        the same matrix provided they are disjoint.
+!> \param source Source matrix
+!> \param destination Destination matrix
+!> \param nrows Number of rows to copy
+!> \param ncols Number of columns to copy
+!> \param srow First source row
+!> \param scol First source column
+!> \param drow First destination row
+!> \param dcol First destination column
+!> \param alpha Scale factor applied during the copy, defaults to one
+!> \param beta Scale factor for the old destination block, defaults to zero
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_to_cfm_submat(source, destination, nrows, ncols, srow, scol, drow, dcol, alpha, beta)
+      TYPE(cp_cfm_type), INTENT(IN)                      :: source, destination
+      INTEGER, INTENT(IN)                                :: nrows, ncols, srow, scol, drow, dcol
+      COMPLEX(KIND=dp), INTENT(IN), OPTIONAL             :: alpha, beta
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_cfm_to_cfm_submat'
+
+      COMPLEX(KIND=dp)                                   :: scale, dest_scale
+      INTEGER                                            :: handle
+#if defined(__parallel)
+      INTEGER, DIMENSION(9)                              :: desca, descb
+#else
+      INTEGER                                            :: i, j
+#endif
+
+      CALL timeset(routineN, handle)
+      CPASSERT(MIN(nrows, ncols) >= 0)
+      CPASSERT(MIN(srow, scol, drow, dcol) >= 1)
+      CPASSERT(srow + nrows - 1 <= source%matrix_struct%nrow_global)
+      CPASSERT(scol + ncols - 1 <= source%matrix_struct%ncol_global)
+      CPASSERT(drow + nrows - 1 <= destination%matrix_struct%nrow_global)
+      CPASSERT(dcol + ncols - 1 <= destination%matrix_struct%ncol_global)
+      IF (ASSOCIATED(source%local_data, destination%local_data)) THEN
+         CPASSERT(ABS(srow - drow) >= nrows .OR. ABS(scol - dcol) >= ncols)
+      END IF
+      scale = z_one
+      IF (PRESENT(alpha)) scale = alpha
+      dest_scale = z_zero
+      IF (PRESENT(beta)) dest_scale = beta
+#if defined(__parallel)
+      desca = source%matrix_struct%descriptor
+      descb = destination%matrix_struct%descriptor
+      CPASSERT(desca(2) == descb(2))
+      CALL pzgeadd('N', nrows, ncols, scale, source%local_data(1, 1), srow, scol, desca, &
+                   dest_scale, destination%local_data(1, 1), drow, dcol, descb)
+#else
+      DO j = 0, ncols - 1
+         DO i = 0, nrows - 1
+            IF (dest_scale == z_zero) THEN
+               destination%local_data(drow + i, dcol + j) = scale*source%local_data(srow + i, scol + j)
+            ELSE
+               destination%local_data(drow + i, dcol + j) = scale*source%local_data(srow + i, scol + j) + &
+                                                            dest_scale*destination%local_data(drow + i, dcol + j)
+            END IF
+         END DO
+      END DO
+#endif
+      CALL timestop(handle)
+   END SUBROUTINE cp_cfm_to_cfm_submat
+
+! **************************************************************************************************
+!> \brief Add a real matrix to a complex block on the same BLACS grid.
+!> \param source Real matrix to add
+!> \param destination Complex matrix
+!> \param drow First destination row
+!> \param dcol First destination column
+!> \param alpha Complex factor applied to the real matrix
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_add_fm_block(source, destination, drow, dcol, alpha)
+      TYPE(cp_fm_type), INTENT(IN)                       :: source
+      TYPE(cp_cfm_type), INTENT(IN)                      :: destination
+      INTEGER, INTENT(IN)                                :: drow, dcol
+      COMPLEX(KIND=dp), INTENT(IN)                       :: alpha
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_cfm_add_fm_block'
+
+      INTEGER                                            :: handle, j, ncols, nrows
+#if defined(__parallel)
+      INTEGER                                            :: first, last, local_col, nr
+      INTEGER, DIMENSION(9)                              :: desc
+      REAL(KIND=dp), ALLOCATABLE                         :: column(:)
+#endif
+
+      CALL timeset(routineN, handle)
+      nrows = source%matrix_struct%nrow_global
+      ncols = source%matrix_struct%ncol_global
+      CPASSERT(MIN(drow, dcol) >= 1)
+      CPASSERT(drow + nrows - 1 <= destination%matrix_struct%nrow_global)
+      CPASSERT(dcol + ncols - 1 <= destination%matrix_struct%ncol_global)
+#if defined(__parallel)
+      ! Keep the destination row distribution. Route one real column at a time
+      ! to its destination process column, then apply the complex factor locally.
+      ASSOCIATE (dst => destination%matrix_struct)
+         desc = dst%descriptor
+         CPASSERT(desc(2) == source%matrix_struct%descriptor(2))
+         desc(4) = 1
+         desc(6) = 1
+         ALLOCATE (column(desc(9)))
+         CALL cp_cfm_get_info(destination, nrow_local=nr)
+         first = COUNT(dst%row_indices(1:nr) < drow) + 1
+         last = COUNT(dst%row_indices(1:nr) < drow + nrows)
+         DO j = 1, ncols
+            desc(8) = dst%g2p_col(dcol + j - 1)
+            CALL pdcopy(nrows, source%local_data, 1, j, source%matrix_struct%descriptor, 1, column, drow, 1, desc, 1)
+            IF (desc(8) /= dst%context%mepos(2) .OR. first > last) CYCLE
+            local_col = dst%g2l_col(dcol + j - 1)
+            destination%local_data(first:last, local_col) = destination%local_data(first:last, local_col) + &
+                                                            alpha*column(first:last)
+         END DO
+         DEALLOCATE (column)
+      END ASSOCIATE
+#else
+      DO j = 1, ncols
+         ASSOCIATE (col => destination%local_data(drow:drow + nrows - 1, dcol + j - 1))
+            col = col + alpha*source%local_data(1:nrows, j)
+         END ASSOCIATE
+      END DO
+#endif
+      CALL timestop(handle)
+   END SUBROUTINE cp_cfm_add_fm_block
+
+! **************************************************************************************************
 !> \brief Copy just a triangular matrix.
 !> \param msource source matrix
 !> \param mtarget target matrix
@@ -779,6 +929,72 @@ CONTAINS
 
       CALL timestop(handle)
    END SUBROUTINE cp_cfm_to_cfm_triangular
+
+! **************************************************************************************************
+!> \brief Copies the submatrix source(s_firstrow:s_firstrow+nrows-1, s_firstcol:s_firstcol+ncols-1)
+!>        to destination(d_firstrow:d_firstrow+nrows-1, d_firstcol:d_firstcol+ncols-1).
+!>        The two matrices can have different contexts; complex counterpart of
+!>        cp_fm_to_fm_submat_general. A process that holds only one of the two matrices passes
+!>        the other one without matrix structure.
+!> \param source          input matrix
+!> \param destination     output matrix
+!> \param nrows           number of rows of the submatrix
+!> \param ncols           number of columns of the submatrix
+!> \param s_firstrow      global row index of the first element of the submatrix in source
+!> \param s_firstcol      global column index of the first element of the submatrix in source
+!> \param d_firstrow      global row index of the first element of the submatrix in destination
+!> \param d_firstcol      global column index of the first element of the submatrix in destination
+!> \param global_context  process grid that covers all processes of source and destination
+! **************************************************************************************************
+   SUBROUTINE cp_cfm_to_cfm_submat_general(source, destination, nrows, ncols, s_firstrow, &
+                                           s_firstcol, d_firstrow, d_firstcol, global_context)
+
+      TYPE(cp_cfm_type), INTENT(IN)                      :: source, destination
+      INTEGER, INTENT(IN)                                :: nrows, ncols, s_firstrow, s_firstcol, &
+                                                            d_firstrow, d_firstcol
+      TYPE(cp_blacs_env_type), INTENT(IN)                :: global_context
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'cp_cfm_to_cfm_submat_general'
+
+      INTEGER                                            :: handle
+#if defined(__parallel)
+      COMPLEX(KIND=dp), DIMENSION(1, 1), TARGET          :: dummy
+      COMPLEX(KIND=dp), DIMENSION(:, :), POINTER         :: dmat, smat
+      INTEGER, DIMENSION(9)                              :: desca, descb
+#endif
+
+      CALL timeset(routineN, handle)
+
+#if defined(__parallel)
+      IF (ASSOCIATED(source%matrix_struct)) THEN
+         CPASSERT(s_firstrow + nrows - 1 <= source%matrix_struct%nrow_global)
+         CPASSERT(s_firstcol + ncols - 1 <= source%matrix_struct%ncol_global)
+         desca(:) = source%matrix_struct%descriptor(:)
+         smat => source%local_data
+      ELSE
+         desca(:) = -1
+         smat => dummy
+      END IF
+      IF (ASSOCIATED(destination%matrix_struct)) THEN
+         CPASSERT(d_firstrow + nrows - 1 <= destination%matrix_struct%nrow_global)
+         CPASSERT(d_firstcol + ncols - 1 <= destination%matrix_struct%ncol_global)
+         descb(:) = destination%matrix_struct%descriptor(:)
+         dmat => destination%local_data
+      ELSE
+         descb(:) = -1
+         dmat => dummy
+      END IF
+      CALL pzgemr2d(nrows, ncols, smat, s_firstrow, s_firstcol, desca, &
+                    dmat, d_firstrow, d_firstcol, descb, global_context%get_handle())
+#else
+      MARK_USED(global_context)
+      destination%local_data(d_firstrow:d_firstrow + nrows - 1, d_firstcol:d_firstcol + ncols - 1) = &
+         source%local_data(s_firstrow:s_firstrow + nrows - 1, s_firstcol:s_firstcol + ncols - 1)
+#endif
+
+      CALL timestop(handle)
+
+   END SUBROUTINE cp_cfm_to_cfm_submat_general
 
 ! **************************************************************************************************
 !> \brief Copy real and imaginary parts of a complex full matrix into

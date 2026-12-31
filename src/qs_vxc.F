@@ -52,17 +52,21 @@ MODULE qs_vxc
                                               prepare_nlvdw_density,&
                                               return_nlvdw_potential
    USE qs_dispersion_types,             ONLY: qs_dispersion_type
+   USE qs_energy_types,                 ONLY: qs_energy_type
    USE qs_environment_types,            ONLY: qs_environment_type
    USE qs_ks_types,                     ONLY: get_ks_env,&
                                               qs_ks_env_type
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
+   USE qs_upf_inverse_core,             ONLY: qs_upf_inverse_core_kinetic
+   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active
+   USE qs_upf_inverse_scf_xc,           ONLY: qs_upf_inverse_scf_xc_evaluate
+   USE qs_upf_inverse_types,            ONLY: qs_upf_inverse_scf_type
    USE skala_env_types,                 ONLY: skala_gpw_state_type
-   USE skala_gpw_functional,            ONLY: native_skala_gapw_composite_direct_ao,&
-                                              native_skala_gapw_composite_reference,&
-                                              skala_gpw_eval
-   USE skala_model_selection,           ONLY: get_skala_native_section,&
-                                              xc_section_uses_native_skala_grid
+   USE skala_gpw_functional,            ONLY: skala_gpw_eval
+   USE skala_model_selection,           ONLY: skala_backend_native,&
+                                              skala_model_for_section,&
+                                              skala_model_info_type
    USE virial_types,                    ONLY: virial_type
    USE xc,                              ONLY: calc_xc_density,&
                                               xc_exc_calc,&
@@ -104,6 +108,8 @@ CONTAINS
 !> \param native_gapw_composite_override ...
 !> \param native_skala_defer_to_atom_composite prepare VXC storage while deferring the
 !>        native SKALA evaluation to the atom-centered GAPW composite path
+!> \param exchange_virial_scale spin factors for the auxiliary exchange gradient virial
+!> \param nlcc_spin restrict the partial core to this spin for a single-spin exchange energy
 !> \par History
 !>      - 05.2002 modified to use the mp_allgather function each pe
 !>        computes only part of the grid and this is broadcasted to all
@@ -117,7 +123,8 @@ CONTAINS
    SUBROUTINE qs_vxc_create(ks_env, rho_struct, xc_section, vxc_rho, vxc_tau, exc, &
                             just_energy, edisp, dispersion_env, adiabatic_rescale_factor, &
                             pw_env_external, native_skala_atom_force, qs_env_external, &
-                            native_gapw_composite_override, native_skala_defer_to_atom_composite)
+                            native_gapw_composite_override, native_skala_defer_to_atom_composite, &
+                            exchange_virial_scale, nlcc_spin)
 
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(qs_rho_type), POINTER                         :: rho_struct
@@ -134,15 +141,18 @@ CONTAINS
       TYPE(qs_environment_type), OPTIONAL, POINTER       :: qs_env_external
       LOGICAL, INTENT(IN), OPTIONAL :: native_gapw_composite_override, &
          native_skala_defer_to_atom_composite
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN), OPTIONAL  :: exchange_virial_scale
+      INTEGER, INTENT(IN), OPTIONAL                      :: nlcc_spin
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'qs_vxc_create'
 
       INTEGER                                            :: handle, i, ispin, j, k, mspin, myfun, &
-                                                            nelec_spin(2), np, output_unit, vdw
+                                                            nelec_spin(2), nlcc_first, nlcc_last, &
+                                                            np, output_unit, vdw
       LOGICAL :: compute_virial, defer_native_skala_to_atom_composite, do_adiabatic_rescaling, &
          my_just_energy, native_gapw_composite_direct_ao, native_gapw_composite_reference, &
          native_grid_diagnostics, native_skala_grid, rho_g_valid, sic_scaling_b_zero, tau_g_valid, &
-         tau_r_valid, uf_grid, vdW_nl
+         tau_r_valid, uf_grid, upf_atom_model, upf_atom_xc, vdW_nl
       REAL(KIND=dp) :: composite_hard_integral, composite_rho_max, composite_rho_min, &
          composite_rho_r_integral, composite_soft_integral, composite_tau_max, composite_tau_min, &
          composite_tau_r_integral, delta, direct_rho_integral, direct_tau_integral, exc_m, factor, &
@@ -172,8 +182,10 @@ CONTAINS
       TYPE(pw_r3d_rs_type), POINTER                      :: rho_nlcc, rho_nlcc_use, rho_nlcc_xc, &
                                                             tmp_pw, weights, weights_use, &
                                                             weights_xc
-      TYPE(section_vals_type), POINTER                   :: gauxc_section
+      TYPE(qs_energy_type), POINTER                      :: inverse_energy
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: upf
       TYPE(skala_gpw_state_type), POINTER                :: skala_env_state
+      TYPE(skala_model_info_type)                        :: model_info
       TYPE(virial_type), POINTER                         :: virial
 
       CALL timeset(routineN, handle)
@@ -188,7 +200,7 @@ CONTAINS
                weights_use, weights_xc, particle_set, rho_ao_kp, rho_direct_g, rho_direct_r, &
                rho_hard_g, rho_hard_r, rho_smooth_g, rho_smooth_model_g, rho_smooth_model_r, &
                rho_smooth_r, tau_direct_g, tau_direct_r, tau_hard_g, tau_hard_r, tau_smooth_g, &
-               tau_smooth_model_g, tau_smooth_model_r, tau_smooth_r, gauxc_section)
+               tau_smooth_model_g, tau_smooth_model_r, tau_smooth_r)
 
       exc = 0.0_dp
       my_just_energy = .FALSE.
@@ -246,14 +258,24 @@ CONTAINS
          vdW_nl = .FALSE.
       END IF
       IF (PRESENT(edisp)) edisp = 0.0_dp
-      native_skala_grid = xc_section_uses_native_skala_grid(xc_section)
+      model_info = skala_model_for_section(xc_section, skala_env_state)
+      native_skala_grid = model_info%kind == skala_backend_native
       defer_native_skala_to_atom_composite = .FALSE.
       IF (PRESENT(native_skala_defer_to_atom_composite)) THEN
          defer_native_skala_to_atom_composite = native_skala_defer_to_atom_composite
       END IF
+      upf_atom_model = .FALSE.
+      upf_atom_xc = .FALSE.
+      IF (qs_upf_inverse_scf_active(ks_env)) THEN
+         CALL get_ks_env(ks_env, upf_inverse=upf)
+         IF (native_skala_grid) upf_atom_model = model_info%uses_atom_composite_grid
+         upf_atom_xc = dft_control%qs_control%gapw_xc .OR. dft_control%qs_control%gapw .OR. &
+                       upf_atom_model .OR. (native_skala_grid .AND. ALLOCATED(upf%paw))
+         IF (upf_atom_model) defer_native_skala_to_atom_composite = .TRUE.
+      END IF
       CPASSERT(.NOT. defer_native_skala_to_atom_composite .OR. native_skala_grid)
       native_gapw_composite_reference = native_skala_grid .AND. &
-                                        native_skala_gapw_composite_reference(xc_section) .AND. &
+                                        model_info%gapw_composite_reference .AND. &
                                         (dft_control%qs_control%gapw .OR. &
                                          dft_control%qs_control%gapw_xc)
       IF (PRESENT(native_gapw_composite_override)) THEN
@@ -263,14 +285,8 @@ CONTAINS
                                             dft_control%qs_control%gapw_xc)
       END IF
       native_gapw_composite_direct_ao = native_gapw_composite_reference .AND. &
-                                        native_skala_gapw_composite_direct_ao(xc_section)
-      native_grid_diagnostics = .FALSE.
-      IF (native_gapw_composite_reference) THEN
-         gauxc_section => get_skala_native_section(xc_section)
-         CPASSERT(ASSOCIATED(gauxc_section))
-         CALL section_vals_val_get(gauxc_section, "DIAGNOSTICS", &
-                                   l_val=native_grid_diagnostics)
-      END IF
+                                        model_info%gapw_composite_direct_ao
+      native_grid_diagnostics = model_info%diagnostics
       IF (native_gapw_composite_reference) NULLIFY (weights_use)
 
       IF (myfun /= xc_none .OR. vdW_nl) THEN
@@ -544,7 +560,7 @@ CONTAINS
             ALLOCATE (rho_g(mspin))
             DO ispin = 1, mspin
                CALL xc_pw_pool%create_pw(rho_g(ispin))
-               CALL pw_transfer(rho_struct_g(ispin), rho_g(ispin))
+               CALL pw_copy(rho_struct_g(ispin), rho_g(ispin))
             END DO
             DO ispin = 1, mspin
                CALL xc_pw_pool%create_pw(rho_r(ispin))
@@ -558,11 +574,11 @@ CONTAINS
                      TYPE(pw_c1d_gs_type) :: tau_g_aux, tau_g_xc
                      CALL xc_pw_pool%create_pw(tau_g_xc)
                      IF (tau_g_valid) THEN
-                        CALL pw_transfer(tau_struct_g(ispin), tau_g_xc)
+                        CALL pw_copy(tau_struct_g(ispin), tau_g_xc)
                      ELSE
                         CALL auxbas_pw_pool%create_pw(tau_g_aux)
                         CALL pw_transfer(tau_struct_r(ispin), tau_g_aux)
-                        CALL pw_transfer(tau_g_aux, tau_g_xc)
+                        CALL pw_copy(tau_g_aux, tau_g_xc)
                         CALL auxbas_pw_pool%give_back_pw(tau_g_aux)
                      END IF
                      CALL pw_transfer(tau_g_xc, tau(ispin))
@@ -578,7 +594,7 @@ CONTAINS
                   CALL auxbas_pw_pool%create_pw(weights_g_aux)
                   CALL xc_pw_pool%create_pw(weights_g_xc)
                   CALL pw_transfer(weights, weights_g_aux)
-                  CALL pw_transfer(weights_g_aux, weights_g_xc)
+                  CALL pw_copy(weights_g_aux, weights_g_xc)
                   CALL pw_transfer(weights_g_xc, weights_xc)
                   CALL xc_pw_pool%give_back_pw(weights_g_xc)
                   CALL auxbas_pw_pool%give_back_pw(weights_g_aux)
@@ -590,7 +606,7 @@ CONTAINS
                ALLOCATE (rho_nlcc_g_xc, rho_nlcc_xc)
                CALL xc_pw_pool%create_pw(rho_nlcc_g_xc)
                CALL xc_pw_pool%create_pw(rho_nlcc_xc)
-               CALL pw_transfer(rho_nlcc_g, rho_nlcc_g_xc)
+               CALL pw_copy(rho_nlcc_g, rho_nlcc_g_xc)
                CALL pw_transfer(rho_nlcc_g_xc, rho_nlcc_xc)
                rho_nlcc_use => rho_nlcc_xc
                rho_nlcc_g_use => rho_nlcc_g_xc
@@ -617,10 +633,17 @@ CONTAINS
             END IF
          END IF
 
-         ! NLCC augments rho and grad(rho); tau remains valence-only.
+         ! Add the fixed partial core fields only during XC evaluation.
+         IF (ASSOCIATED(tau)) CALL qs_upf_inverse_core_kinetic(ks_env, tau, 1.0_dp)
          IF (ASSOCIATED(rho_nlcc_use)) THEN
+            nlcc_first = 1
+            nlcc_last = mspin
+            IF (PRESENT(nlcc_spin)) THEN
+               nlcc_first = nlcc_spin
+               nlcc_last = nlcc_spin
+            END IF
             factor = 1.0_dp
-            DO ispin = 1, mspin
+            DO ispin = nlcc_first, nlcc_last
                CALL pw_axpy(rho_nlcc_use, rho_r(ispin), factor)
                CALL pw_axpy(rho_nlcc_g_use, rho_g(ispin), factor)
             END DO
@@ -660,7 +683,21 @@ CONTAINS
                                   xc_section=xc_section, &
                                   weights=weights_use, pw_pool=xc_pw_pool, &
                                   compute_virial=compute_virial, &
-                                  virial_xc=virial%pv_xc)
+                                  virial_xc=virial%pv_xc, exchange_virial_scale=exchange_virial_scale)
+         END IF
+
+         IF (upf_atom_xc) THEN
+            IF (do_adiabatic_rescaling .OR. my_scaling /= 1.0_dp) THEN
+               CPABORT("Inverse atom XC functional rescaling is not implemented")
+            END IF
+            ! Only the PW contribution to exc carries a volume derivative.
+            ! Keep the Cartesian atom quadrature in exc1.
+            CALL get_ks_env(ks_env, energy=inverse_energy)
+            IF (my_just_energy) THEN
+               CALL qs_upf_inverse_scf_xc_evaluate(ks_env, rho_r, xc_section, inverse_energy%exc1, kinetic=tau)
+            ELSE
+               CALL qs_upf_inverse_scf_xc_evaluate(ks_env, rho_r, xc_section, inverse_energy%exc1, my_vxc_rho, tau, my_vxc_tau)
+            END IF
          END IF
 
          ! The composite density is assembled through an R-to-G-to-R projection. Apply the
@@ -698,19 +735,19 @@ CONTAINS
                CALL diagnostics_pw_pool%create_pw(tau_smooth_model_r(ispin))
                IF (uf_grid) THEN
                   IF (rho_g_valid) THEN
-                     CALL pw_transfer(rho_smooth_g(ispin), rho_smooth_model_g(ispin))
+                     CALL pw_copy(rho_smooth_g(ispin), rho_smooth_model_g(ispin))
                   ELSE
                      CALL auxbas_pw_pool%create_pw(tmp_g)
                      CALL pw_transfer(rho_smooth_r(ispin), tmp_g)
-                     CALL pw_transfer(tmp_g, rho_smooth_model_g(ispin))
+                     CALL pw_copy(tmp_g, rho_smooth_model_g(ispin))
                      CALL auxbas_pw_pool%give_back_pw(tmp_g)
                   END IF
                   IF (tau_g_valid) THEN
-                     CALL pw_transfer(tau_smooth_g(ispin), tau_smooth_model_g(ispin))
+                     CALL pw_copy(tau_smooth_g(ispin), tau_smooth_model_g(ispin))
                   ELSE
                      CALL auxbas_pw_pool%create_pw(tmp_g)
                      CALL pw_transfer(tau_smooth_r(ispin), tmp_g)
-                     CALL pw_transfer(tmp_g, tau_smooth_model_g(ispin))
+                     CALL pw_copy(tmp_g, tau_smooth_model_g(ispin))
                      CALL auxbas_pw_pool%give_back_pw(tmp_g)
                   END IF
                ELSE
@@ -732,6 +769,9 @@ CONTAINS
                   CALL pw_axpy(rho_nlcc_g_use, rho_smooth_model_g(ispin), 1.0_dp)
                END IF
             END DO
+            IF (.NOT. qs_upf_inverse_scf_active(ks_env)) THEN
+               CALL qs_upf_inverse_core_kinetic(ks_env, tau_smooth_model_r, 1.0_dp)
+            END IF
             CALL diagnose_gapw_composite_direction( &
                rho_r, rho_g, tau, rho_smooth_model_r, rho_smooth_model_g, &
                tau_smooth_model_r, my_vxc_rho, my_vxc_tau, xc_section, weights_use, &
@@ -757,9 +797,9 @@ CONTAINS
             CPASSERT(dft_control%sic_method_id == sic_none)
             !
             CALL pw_env_get(pw_env, vdw_pw_pool=vdw_pw_pool)
-            np = vdw_pw_pool%pw_grid%ngpts_local
+            np = PRODUCT(vdw_pw_pool%pw_grid%npts_local)
             ALLOCATE (rhonl(np), drhonl(np, 3))
-            CALL prepare_nlvdw_density(rho_r, rhonl, drhonl, vdw_pw_pool, xc_pw_pool)
+            CALL prepare_nlvdw_density(rho_r, rhonl, drhonl, vdw_pw_pool, xc_pw_pool, rho_g=rho_g)
             IF (my_just_energy) THEN
                CALL calculate_vxc_nlvdw(vxcnl, rhonl, drhonl, edisp, dispersion_env, &
                                         my_just_energy, vdw_pw_pool, para_env)
@@ -773,10 +813,11 @@ CONTAINS
             DEALLOCATE (rhonl, drhonl)
          END IF
 
-         ! remove the nlcc densities (keep stuff in original state)
+         ! Restore the valence fields.
+         IF (ASSOCIATED(tau)) CALL qs_upf_inverse_core_kinetic(ks_env, tau, -1.0_dp)
          IF (ASSOCIATED(rho_nlcc_use)) THEN
             factor = -1.0_dp
-            DO ispin = 1, mspin
+            DO ispin = nlcc_first, nlcc_last
                CALL pw_axpy(rho_nlcc_use, rho_r(ispin), factor)
                CALL pw_axpy(rho_nlcc_g_use, rho_g(ispin), factor)
             END DO
@@ -835,10 +876,8 @@ CONTAINS
             ALLOCATE (rho_m_rspace(2), rho_m_gspace(2))
             CALL xc_pw_pool%create_pw(rho_m_gspace(1))
             CALL xc_pw_pool%create_pw(rho_m_rspace(1))
-            CALL pw_copy(rho_struct_r(1), rho_m_rspace(1))
-            CALL pw_axpy(rho_struct_r(2), rho_m_rspace(1), alpha=-1._dp)
-            CALL pw_copy(rho_struct_g(1), rho_m_gspace(1))
-            CALL pw_axpy(rho_struct_g(2), rho_m_gspace(1), alpha=-1._dp)
+            CALL pw_axpy(rho_m_rspace(1), rho_struct_r(1), rho_struct_r(2), alpha=-1._dp)
+            CALL pw_axpy(rho_m_gspace(1), rho_struct_g(1), rho_struct_g(2), alpha=-1._dp)
             ! bit sad, these will be just zero...
             CALL xc_pw_pool%create_pw(rho_m_gspace(2))
             CALL xc_pw_pool%create_pw(rho_m_rspace(2))
@@ -994,7 +1033,7 @@ CONTAINS
                   DO ispin = 1, SIZE(vxc_rho)
                      CALL auxbas_pw_pool%create_pw(tmp_pw)
                      CALL pw_transfer(vxc_rho(ispin), tmp_g)
-                     CALL pw_transfer(tmp_g, tmp_g2)
+                     CALL pw_copy(tmp_g, tmp_g2)
                      CALL pw_transfer(tmp_g2, tmp_pw)
                      CALL xc_pw_pool%give_back_pw(vxc_rho(ispin))
                      vxc_rho(ispin) = tmp_pw
@@ -1004,7 +1043,7 @@ CONTAINS
                   DO ispin = 1, SIZE(vxc_tau)
                      CALL auxbas_pw_pool%create_pw(tmp_pw)
                      CALL pw_transfer(vxc_tau(ispin), tmp_g)
-                     CALL pw_transfer(tmp_g, tmp_g2)
+                     CALL pw_copy(tmp_g, tmp_g2)
                      CALL pw_transfer(tmp_g2, tmp_pw)
                      CALL xc_pw_pool%give_back_pw(vxc_tau(ispin))
                      vxc_tau(ispin) = tmp_pw
@@ -1115,12 +1154,9 @@ CONTAINS
          CALL pw_pool%create_pw(tau_test_g(ispin))
          CALL pw_pool%create_pw(vxc_rho_g(ispin))
          CALL pw_pool%create_pw(vxc_tau_g(ispin))
-         CALL pw_copy(rho_combined_g(ispin), rho_test_g(ispin))
-         CALL pw_axpy(rho_smooth_g(ispin), rho_test_g(ispin), -1.0_dp)
-         CALL pw_copy(rho_combined_r(ispin), rho_test_r(ispin))
-         CALL pw_axpy(rho_smooth_r(ispin), rho_test_r(ispin), -1.0_dp)
-         CALL pw_copy(tau_combined(ispin), tau_test(ispin))
-         CALL pw_axpy(tau_smooth(ispin), tau_test(ispin), -1.0_dp)
+         CALL pw_axpy(rho_test_g(ispin), rho_combined_g(ispin), rho_smooth_g(ispin), -1.0_dp)
+         CALL pw_axpy(rho_test_r(ispin), rho_combined_r(ispin), rho_smooth_r(ispin), -1.0_dp)
+         CALL pw_axpy(tau_test(ispin), tau_combined(ispin), tau_smooth(ispin), -1.0_dp)
          CALL pw_transfer(tau_test(ispin), tau_test_g(ispin))
          CALL pw_transfer(vxc_rho(ispin), vxc_rho_g(ispin))
          CALL pw_transfer(vxc_tau(ispin), vxc_tau_g(ispin))
@@ -1140,14 +1176,11 @@ CONTAINS
       DO istep = 1, SIZE(fd_steps)
          fd_step = fd_steps(istep)
          DO ispin = 1, nspin
-            CALL pw_copy(rho_combined_g(ispin), rho_test_g(ispin))
-            CALL pw_axpy(rho_combined_g(ispin), rho_test_g(ispin), fd_step)
+            CALL pw_axpy(rho_test_g(ispin), rho_combined_g(ispin), rho_combined_g(ispin), fd_step)
             CALL pw_axpy(rho_smooth_g(ispin), rho_test_g(ispin), -fd_step)
-            CALL pw_copy(rho_combined_r(ispin), rho_test_r(ispin))
-            CALL pw_axpy(rho_combined_r(ispin), rho_test_r(ispin), fd_step)
+            CALL pw_axpy(rho_test_r(ispin), rho_combined_r(ispin), rho_combined_r(ispin), fd_step)
             CALL pw_axpy(rho_smooth_r(ispin), rho_test_r(ispin), -fd_step)
-            CALL pw_copy(tau_combined(ispin), tau_test(ispin))
-            CALL pw_axpy(tau_combined(ispin), tau_test(ispin), fd_step)
+            CALL pw_axpy(tau_test(ispin), tau_combined(ispin), tau_combined(ispin), fd_step)
             CALL pw_axpy(tau_smooth(ispin), tau_test(ispin), -fd_step)
          END DO
          CALL skala_gpw_eval( &
@@ -1159,14 +1192,11 @@ CONTAINS
          CPASSERT(.NOT. ASSOCIATED(vxc_dummy_tau))
 
          DO ispin = 1, nspin
-            CALL pw_copy(rho_combined_g(ispin), rho_test_g(ispin))
-            CALL pw_axpy(rho_combined_g(ispin), rho_test_g(ispin), -fd_step)
+            CALL pw_axpy(rho_test_g(ispin), rho_combined_g(ispin), rho_combined_g(ispin), -fd_step)
             CALL pw_axpy(rho_smooth_g(ispin), rho_test_g(ispin), fd_step)
-            CALL pw_copy(rho_combined_r(ispin), rho_test_r(ispin))
-            CALL pw_axpy(rho_combined_r(ispin), rho_test_r(ispin), -fd_step)
+            CALL pw_axpy(rho_test_r(ispin), rho_combined_r(ispin), rho_combined_r(ispin), -fd_step)
             CALL pw_axpy(rho_smooth_r(ispin), rho_test_r(ispin), fd_step)
-            CALL pw_copy(tau_combined(ispin), tau_test(ispin))
-            CALL pw_axpy(tau_combined(ispin), tau_test(ispin), -fd_step)
+            CALL pw_axpy(tau_test(ispin), tau_combined(ispin), tau_combined(ispin), -fd_step)
             CALL pw_axpy(tau_smooth(ispin), tau_test(ispin), fd_step)
          END DO
          CALL skala_gpw_eval( &
@@ -1370,7 +1400,7 @@ CONTAINS
                ALLOCATE (rho_nlcc_g_xc, rho_nlcc_xc)
                CALL xc_pw_pool%create_pw(rho_nlcc_g_xc)
                CALL xc_pw_pool%create_pw(rho_nlcc_xc)
-               CALL pw_transfer(rho_nlcc_g, rho_nlcc_g_xc)
+               CALL pw_copy(rho_nlcc_g, rho_nlcc_g_xc)
                CALL pw_transfer(rho_nlcc_g_xc, rho_nlcc_xc)
                rho_nlcc_use => rho_nlcc_xc
                rho_nlcc_g_use => rho_nlcc_g_xc
@@ -1386,6 +1416,9 @@ CONTAINS
             END DO
          END IF
          NULLIFY (vxc_rho, vxc_tau)
+         IF (ASSOCIATED(tau_r) .AND. .NOT. qs_upf_inverse_scf_active(ks_env)) THEN
+            CALL qs_upf_inverse_core_kinetic(ks_env, tau_r, 1.0_dp)
+         END IF
          CALL xc_vxc_pw_create(vxc_rho=vxc_rho, vxc_tau=vxc_tau, rho_r=rho_r, &
                                rho_g=rho_g, tau=tau_r, exc=excint, &
                                xc_section=xc_section, &
@@ -1393,6 +1426,9 @@ CONTAINS
                                compute_virial=.FALSE., &
                                virial_xc=vdum, &
                                exc_r=exc_r)
+         IF (ASSOCIATED(tau_r) .AND. .NOT. qs_upf_inverse_scf_active(ks_env)) THEN
+            CALL qs_upf_inverse_core_kinetic(ks_env, tau_r, -1.0_dp)
+         END IF
          ! calclulate non-local vdW functional
          ! only if this XC_SECTION has it
          ! if yes, we use the dispersion_env from ks_env
@@ -1403,9 +1439,13 @@ CONTAINS
             CPASSERT(dft_control%sic_method_id == sic_none)
             !
             CALL pw_env_get(pw_env, vdw_pw_pool=vdw_pw_pool)
-            np = vdw_pw_pool%pw_grid%ngpts_local
+            np = PRODUCT(vdw_pw_pool%pw_grid%npts_local)
             ALLOCATE (rhonl(np), drhonl(np, 3))
-            CALL prepare_nlvdw_density(rho_r, rhonl, drhonl, vdw_pw_pool, xc_pw_pool)
+            IF (rho_g_valid .OR. uf_grid) THEN
+               CALL prepare_nlvdw_density(rho_r, rhonl, drhonl, vdw_pw_pool, xc_pw_pool, rho_g=rho_g)
+            ELSE
+               CALL prepare_nlvdw_density(rho_r, rhonl, drhonl, vdw_pw_pool, xc_pw_pool)
+            END IF
             CALL vdw_pw_pool%create_pw(vxcnl)
             CALL calculate_vxc_nlvdw(vxcnl, rhonl, drhonl, edisp, dispersion_env, &
                                      .FALSE., vdw_pw_pool, para_env)
@@ -1542,7 +1582,7 @@ CONTAINS
          CALL source_pw_pool%create_pw(source_g)
          CALL target_pw_pool%create_pw(target_g)
          CALL pw_transfer(source, source_g)
-         CALL pw_transfer(source_g, target_g)
+         CALL pw_copy(source_g, target_g)
          CALL pw_transfer(target_g, TARGET)
          CALL target_pw_pool%give_back_pw(target_g)
          CALL source_pw_pool%give_back_pw(source_g)
@@ -1573,7 +1613,7 @@ CONTAINS
       DO ispin = 1, nspins
          CALL pw_pool%create_pw(rho_g_out(ispin))
          CALL pw_pool%create_pw(rho_r_out(ispin))
-         CALL pw_transfer(rho_g_in(ispin), rho_g_out(ispin))
+         CALL pw_copy(rho_g_in(ispin), rho_g_out(ispin))
          CALL pw_transfer(rho_g_out(ispin), rho_r_out(ispin))
       END DO
 
@@ -1606,7 +1646,7 @@ CONTAINS
          CALL target_pw_pool%create_pw(rho_g_out(ispin))
          CALL target_pw_pool%create_pw(rho_r_out(ispin))
          CALL pw_transfer(rho_r_in(ispin), rho_g_in)
-         CALL pw_transfer(rho_g_in, rho_g_out(ispin))
+         CALL pw_copy(rho_g_in, rho_g_out(ispin))
          CALL pw_transfer(rho_g_out(ispin), rho_r_out(ispin))
          CALL source_pw_pool%give_back_pw(rho_g_in)
       END DO

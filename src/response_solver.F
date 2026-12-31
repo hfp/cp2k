@@ -18,6 +18,7 @@ MODULE response_solver
    USE accint_weights_forces,           ONLY: accint_weight_force
    USE admm_methods,                    ONLY: admm_projection_derivative
    USE admm_types,                      ONLY: admm_type,&
+                                              check_admm_response,&
                                               get_admm_env
    USE atomic_kind_types,               ONLY: atomic_kind_type,&
                                               get_atomic_kind
@@ -979,6 +980,7 @@ CONTAINS
       IF (use_virial .AND. do_ex) THEN
          CALL cp_abort(__LOCATION__, "Stress Tensor not available for TDDFT calculations.")
       END IF
+      CALL check_admm_response(dft_control)
 
       fconv = 1.0E-9_dp*pascal/cell%deth
       IF (debug_stress .AND. use_virial) THEN
@@ -1250,9 +1252,9 @@ CONTAINS
          DO ispin = 1, nspins
             CALL pw_zero(vhxc_rspace)
             IF (gapw) THEN
-               CALL pw_transfer(v_hartree_rspace_gs, vhxc_rspace)
+               CALL pw_copy(v_hartree_rspace_gs, vhxc_rspace)
             ELSE IF (gapw_xc) THEN
-               CALL pw_transfer(vh_rspace, vhxc_rspace)
+               CALL pw_copy(vh_rspace, vhxc_rspace)
             END IF
             CALL integrate_v_rspace(v_rspace=vhxc_rspace, &
                                     hmat=scrm(ispin), pmat=mpa(ispin), &
@@ -1271,8 +1273,7 @@ CONTAINS
          END IF
       ELSE ! original GPW with Standard Hartree as Potential
          DO ispin = 1, nspins
-            CALL pw_transfer(vh_rspace, vhxc_rspace)
-            CALL pw_axpy(vxc_rspace(ispin), vhxc_rspace)
+            CALL pw_axpy(vhxc_rspace, vh_rspace, vxc_rspace(ispin))
             CALL integrate_v_rspace(v_rspace=vhxc_rspace, &
                                     hmat=scrm(ispin), pmat=mpa(ispin), &
                                     qs_env=qs_env, gapw=gapw, calculate_forces=.TRUE.)

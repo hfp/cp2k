@@ -85,20 +85,22 @@ grid_cab_alpha(const int la_max, const int lb_max, const double ra[3],
 
 /*******************************************************************************
  * \brief Transforms C_ab into C_xyz (collocate), adding to cxyz[lzp][lyp][lxp]
- *        of size (lp + 1)**3. Scratch: tx of size lp + 1, txy of size
- *        (lp + 1)**2, where lp = la_max + lb_max.
+ *        of size (lp + 1)**3. C_ab[jco][ico] has the row stride cab_stride
+ *        (a primitive subblock of the full Cartesian matrix). Scratch: tx of
+ *        size lp + 1, txy of size (lp + 1)**2, where lp = la_max + lb_max.
  ******************************************************************************/
 GRID_CAB_CXYZ_DEVICE static inline void
-grid_cab_to_cxyz(const int la_max, const int la_min, const int lb_max,
-                 const int lb_min, const double prefactor,
-                 const GRID_ALPHA_QUAL double *alpha,
-                 const GRID_CAB_QUAL double *cab, GRID_CXYZ_QUAL double *cxyz,
-                 GRID_SCRATCH_QUAL double *tx, GRID_SCRATCH_QUAL double *txy) {
+grid_cab_to_cxyz_stride(const int la_max, const int la_min, const int lb_max,
+                        const int lb_min, const double prefactor,
+                        const GRID_ALPHA_QUAL double *alpha,
+                        const int cab_stride, const GRID_CAB_QUAL double *cab,
+                        GRID_CXYZ_QUAL double *cxyz,
+                        GRID_SCRATCH_QUAL double *tx,
+                        GRID_SCRATCH_QUAL double *txy) {
 #define GRID_ALPHA(I, LXB, LXA, K)                                             \
   alpha[grid_alpha_index(la_max, lb_max, I, LXB, LXA, K)]
   const int lp = la_max + lb_max;
   const int lp1 = lp + 1;
-  const int ncoset_a = ncoset(la_max);
   for (int lzb = 0; lzb <= lb_max; lzb++) {
     for (int lza = 0; lza <= la_max; lza++) {
       const int lz_max = lza + lzb;
@@ -121,7 +123,7 @@ grid_cab_to_cxyz(const int la_max, const int la_min, const int lb_max,
             const int jco = coset(lxb, lyb, lzb);
             for (int lxa = lxa_min; lxa <= lxa_max; lxa++) {
               const int ico = coset(lxa, lya, lza);
-              const int cab_index = jco * ncoset_a + ico; // [jco, ico]
+              const int cab_index = jco * cab_stride + ico; // [jco, ico]
               const double cab_val = cab[cab_index] * prefactor;
               for (int lxp = 0; lxp <= lxa + lxb; lxp++) {
                 tx[lxp] += cab_val * GRID_ALPHA(0, lxb, lxa, lxp);
@@ -154,20 +156,21 @@ grid_cab_to_cxyz(const int la_max, const int la_min, const int lb_max,
 }
 
 /*******************************************************************************
- * \brief Transforms C_xyz into C_ab (integrate), adding to cab[jco][ico].
- *        Scratch as for grid_cab_to_cxyz.
+ * \brief Transforms C_xyz into C_ab (integrate), adding to cab[jco][ico]
+ *        (row stride cab_stride). Scratch as for grid_cab_to_cxyz_stride.
  ******************************************************************************/
 GRID_CAB_CXYZ_DEVICE static inline void
-grid_cxyz_to_cab(const int la_max, const int la_min, const int lb_max,
-                 const int lb_min, const double prefactor,
-                 const GRID_ALPHA_QUAL double *alpha,
-                 const GRID_CXYZ_QUAL double *cxyz, GRID_CAB_QUAL double *cab,
-                 GRID_SCRATCH_QUAL double *tx, GRID_SCRATCH_QUAL double *txy) {
+grid_cxyz_to_cab_stride(const int la_max, const int la_min, const int lb_max,
+                        const int lb_min, const double prefactor,
+                        const GRID_ALPHA_QUAL double *alpha,
+                        const int cab_stride, const GRID_CXYZ_QUAL double *cxyz,
+                        GRID_CAB_QUAL double *cab,
+                        GRID_SCRATCH_QUAL double *tx,
+                        GRID_SCRATCH_QUAL double *txy) {
 #define GRID_ALPHA(I, LXB, LXA, K)                                             \
   alpha[grid_alpha_index(la_max, lb_max, I, LXB, LXA, K)]
   const int lp = la_max + lb_max;
   const int lp1 = lp + 1;
-  const int ncoset_a = ncoset(la_max);
   for (int lzb = 0; lzb <= lb_max; lzb++) {
     for (int lza = 0; lza <= la_max; lza++) {
       const int lz_max = lza + lzb;
@@ -208,7 +211,7 @@ grid_cxyz_to_cab(const int la_max, const int la_min, const int lb_max,
             const int jco = coset(lxb, lyb, lzb);
             for (int lxa = lxa_min; lxa <= lxa_max; lxa++) {
               const int ico = coset(lxa, lya, lza);
-              const int cab_index = jco * ncoset_a + ico; // [jco, ico]
+              const int cab_index = jco * cab_stride + ico; // [jco, ico]
               double sum_x = 0.0;
               for (int lxp = 0; lxp <= lxa + lxb; lxp++) {
                 sum_x += tx[lxp] * GRID_ALPHA(0, lxb, lxa, lxp);
@@ -221,6 +224,32 @@ grid_cxyz_to_cab(const int la_max, const int la_min, const int lb_max,
     }
   }
 #undef GRID_ALPHA
+}
+
+/*******************************************************************************
+ * \brief grid_cab_to_cxyz_stride with C_ab stored densely (stride ncoset).
+ ******************************************************************************/
+GRID_CAB_CXYZ_DEVICE static inline void
+grid_cab_to_cxyz(const int la_max, const int la_min, const int lb_max,
+                 const int lb_min, const double prefactor,
+                 const GRID_ALPHA_QUAL double *alpha,
+                 const GRID_CAB_QUAL double *cab, GRID_CXYZ_QUAL double *cxyz,
+                 GRID_SCRATCH_QUAL double *tx, GRID_SCRATCH_QUAL double *txy) {
+  grid_cab_to_cxyz_stride(la_max, la_min, lb_max, lb_min, prefactor, alpha,
+                          ncoset(la_max), cab, cxyz, tx, txy);
+}
+
+/*******************************************************************************
+ * \brief grid_cxyz_to_cab_stride with C_ab stored densely (stride ncoset).
+ ******************************************************************************/
+GRID_CAB_CXYZ_DEVICE static inline void
+grid_cxyz_to_cab(const int la_max, const int la_min, const int lb_max,
+                 const int lb_min, const double prefactor,
+                 const GRID_ALPHA_QUAL double *alpha,
+                 const GRID_CXYZ_QUAL double *cxyz, GRID_CAB_QUAL double *cab,
+                 GRID_SCRATCH_QUAL double *tx, GRID_SCRATCH_QUAL double *txy) {
+  grid_cxyz_to_cab_stride(la_max, la_min, lb_max, lb_min, prefactor, alpha,
+                          ncoset(la_max), cxyz, cab, tx, txy);
 }
 
 #endif // GRID_CAB_CXYZ_H

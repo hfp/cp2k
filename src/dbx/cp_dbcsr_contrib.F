@@ -13,8 +13,8 @@ MODULE cp_dbcsr_contrib
         dbcsr_get_occupation, dbcsr_get_readonly_block_p, dbcsr_get_stored_coordinates, &
         dbcsr_has_symmetry, dbcsr_iterator_blocks_left, dbcsr_iterator_next_block, &
         dbcsr_iterator_readonly_start, dbcsr_iterator_start, dbcsr_iterator_stop, &
-        dbcsr_iterator_type, dbcsr_p_type, dbcsr_put_block, dbcsr_reserve_blocks, dbcsr_type, &
-        dbcsr_work_create
+        dbcsr_iterator_type, dbcsr_multiply, dbcsr_p_type, dbcsr_put_block, dbcsr_release, &
+        dbcsr_reserve_blocks, dbcsr_type, dbcsr_work_create
    USE dbm_tests,                       ONLY: generate_larnv_seed
    USE kinds,                           ONLY: default_string_length,&
                                               dp
@@ -26,6 +26,8 @@ MODULE cp_dbcsr_contrib
    PRIVATE
 
    PUBLIC :: dbcsr_hadamard_product
+   PUBLIC :: dbcsr_hadamard_product_inplace
+   PUBLIC :: dbcsr_contract_ABA
    PUBLIC :: dbcsr_maxabs
    PUBLIC :: dbcsr_frobenius_norm
    PUBLIC :: dbcsr_gershgorin_norm
@@ -36,16 +38,29 @@ MODULE cp_dbcsr_contrib
    PUBLIC :: dbcsr_dot, dbcsr_dot_batch
    PUBLIC :: dbcsr_trace
    PUBLIC :: dbcsr_get_block_diag
+   PUBLIC :: dbcsr_block_diag_type, dbcsr_block_diag_create, dbcsr_block_diag_sum_add, &
+             dbcsr_block_diag_release
    PUBLIC :: dbcsr_scale_by_vector
    PUBLIC :: dbcsr_get_diag
    PUBLIC :: dbcsr_set_diag
    PUBLIC :: dbcsr_checksum
    PUBLIC :: dbcsr_print
 
+   TYPE dbcsr_diag_block_type
+      REAL(KIND=dp), DIMENSION(:, :), POINTER :: block => NULL()
+   END TYPE dbcsr_diag_block_type
+
+   TYPE dbcsr_block_diag_type
+      TYPE(dbcsr_diag_block_type), ALLOCATABLE, DIMENSION(:) :: blocks
+      REAL(KIND=dp), CONTIGUOUS, DIMENSION(:), POINTER       :: data => NULL()
+      TYPE(mp_comm_type)                                     :: group = mp_comm_type()
+   END TYPE dbcsr_block_diag_type
+
 CONTAINS
 
 ! **************************************************************************************************
-!> \brief Hadamard product: C = A . B (C needs to be different from A and B)
+!> \brief Hadamard product: C = A . B (C needs to be different from A and B). C gets the blocks present
+!>        in both A and B; see dbcsr_hadamard_product_inplace for the in-place product A = factor A . B.
 !> \param matrix_a ...
 !> \param matrix_b ...
 !> \param matrix_c ...
@@ -89,6 +104,98 @@ CONTAINS
       CALL dbcsr_finalize(matrix_c)
       CALL timestop(handle)
    END SUBROUTINE dbcsr_hadamard_product
+
+! **************************************************************************************************
+!> \brief Form A = factor * (A element-wise B) in place, without changing A's block structure: blocks of A
+!>        without a partner in B are set to zero. Unlike dbcsr_hadamard_product, no third matrix C.
+!> \param matrix_A First factor, overwritten by the product.
+!> \param matrix_B Second factor; a missing block represents zero.
+!> \param factor Product scale factor.
+! **************************************************************************************************
+   SUBROUTINE dbcsr_hadamard_product_inplace(matrix_A, matrix_B, factor)
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_A
+      TYPE(dbcsr_type), INTENT(IN)                       :: matrix_B
+      REAL(KIND=dp), INTENT(IN)                          :: factor
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_hadamard_product_inplace'
+
+      INTEGER                                            :: handle, icol, irow
+      LOGICAL                                            :: found
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block_A, block_B
+      TYPE(dbcsr_iterator_type)                          :: iterator
+
+      CALL timeset(routineN, handle)
+      CPASSERT(omp_get_num_threads() == 1)
+
+!$OMP PARALLEL DEFAULT(NONE) SHARED(matrix_A, matrix_B, factor) &
+!$OMP PRIVATE(iterator, irow, icol, block_A, block_B, found)
+      CALL dbcsr_iterator_start(iterator, matrix_A)
+      DO WHILE (dbcsr_iterator_blocks_left(iterator))
+         CALL dbcsr_iterator_next_block(iterator, irow, icol, block_A)
+         CALL dbcsr_get_readonly_block_p(matrix_B, irow, icol, block_B, found)
+         IF (found) THEN
+            block_A(:, :) = factor*block_A(:, :)*block_B(:, :)
+         ELSE
+            block_A(:, :) = 0.0_dp
+         END IF
+      END DO
+      CALL dbcsr_iterator_stop(iterator)
+!$OMP END PARALLEL
+
+      CALL timestop(handle)
+   END SUBROUTINE dbcsr_hadamard_product_inplace
+
+! **************************************************************************************************
+!> \brief Computes C = op(A) B op(A)^T for DBCSR matrices, with op(A) = A or op(A) = A^T.
+!> \param trans_A "N": op(A) = A, C = A B A^T; "T": op(A) = A^T, C = A^T B A
+!> \param matrix_A left and right matrix A
+!> \param matrix_B input matrix B
+!> \param matrix_C output matrix C
+!> \param eps_filter filtering threshold for both matrix multiplications
+!> \param retain_sparsity if true, only existing blocks of C are filled
+! **************************************************************************************************
+   SUBROUTINE dbcsr_contract_ABA(trans_A, matrix_A, matrix_B, matrix_C, eps_filter, retain_sparsity)
+      CHARACTER(LEN=1), INTENT(IN)                       :: trans_A
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix_A, matrix_B, matrix_C
+      REAL(KIND=dp), INTENT(IN)                          :: eps_filter
+      LOGICAL, INTENT(IN), OPTIONAL                      :: retain_sparsity
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_contract_ABA'
+
+      INTEGER                                            :: handle
+      LOGICAL                                            :: my_retain_sparsity
+      TYPE(dbcsr_type)                                   :: work
+
+      CALL timeset(routineN, handle)
+
+      my_retain_sparsity = .FALSE.
+      IF (PRESENT(retain_sparsity)) my_retain_sparsity = retain_sparsity
+
+      CALL dbcsr_create(work, template=matrix_A)
+
+      SELECT CASE (trans_A)
+      CASE ("N")
+         ! C = A B A^T
+         CALL dbcsr_multiply("N", "N", 1.0_dp, matrix_A, matrix_B, &
+                             0.0_dp, work, filter_eps=eps_filter)
+         CALL dbcsr_multiply("N", "T", 1.0_dp, work, matrix_A, &
+                             0.0_dp, matrix_C, filter_eps=eps_filter, &
+                             retain_sparsity=my_retain_sparsity)
+      CASE ("T")
+         ! C = A^T B A
+         CALL dbcsr_multiply("N", "N", 1.0_dp, matrix_B, matrix_A, &
+                             0.0_dp, work, filter_eps=eps_filter)
+         CALL dbcsr_multiply("T", "N", 1.0_dp, matrix_A, work, &
+                             0.0_dp, matrix_C, filter_eps=eps_filter, &
+                             retain_sparsity=my_retain_sparsity)
+      CASE DEFAULT
+         CPABORT("trans_A of dbcsr_contract_ABA must be N or T")
+      END SELECT
+      CALL dbcsr_release(work)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE dbcsr_contract_ABA
 
 ! **************************************************************************************************
 !> \brief Compute the maxabs norm of a dbcsr matrix
@@ -546,6 +653,113 @@ CONTAINS
 
       CALL timestop(handle)
    END SUBROUTINE dbcsr_get_block_diag
+
+! **************************************************************************************************
+!> \brief Creates a replicated array of all diagonal blocks of matrix.
+!> \param diag ...
+!> \param matrix ...
+!> \param copy_data If .TRUE. (default), copies and replicates matrix's diagonal blocks;
+!>                  if .FALSE., initializes all diagonal blocks to zero.
+! **************************************************************************************************
+   SUBROUTINE dbcsr_block_diag_create(diag, matrix, copy_data)
+      TYPE(dbcsr_block_diag_type), INTENT(OUT)           :: diag
+      TYPE(dbcsr_type), INTENT(IN)                       :: matrix
+      LOGICAL, INTENT(IN), OPTIONAL                      :: copy_data
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_block_diag_create'
+
+      INTEGER                                            :: col, handle, i, nblk, nze, off, row
+      INTEGER, DIMENSION(:), POINTER                     :: col_blk_size, row_blk_size
+      LOGICAL                                            :: my_copy_data
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block
+      TYPE(dbcsr_iterator_type)                          :: iter
+
+      CALL timeset(routineN, handle)
+      CPASSERT(omp_get_num_threads() == 1)
+
+      my_copy_data = .TRUE.
+      IF (PRESENT(copy_data)) my_copy_data = copy_data
+
+      CALL dbcsr_get_info(matrix, row_blk_size=row_blk_size, col_blk_size=col_blk_size, &
+                          group=diag%group)
+      nblk = MIN(SIZE(row_blk_size), SIZE(col_blk_size))
+      nze = SUM(row_blk_size(1:nblk)*col_blk_size(1:nblk))
+
+      ALLOCATE (diag%data(MAX(1, nze)))
+      diag%data(:) = 0.0_dp
+      ALLOCATE (diag%blocks(nblk))
+      off = 0
+      DO i = 1, nblk
+         IF (row_blk_size(i) > 0 .AND. col_blk_size(i) > 0) THEN
+            diag%blocks(i)%block(1:row_blk_size(i), 1:col_blk_size(i)) => &
+               diag%data(off + 1:off + row_blk_size(i)*col_blk_size(i))
+            off = off + row_blk_size(i)*col_blk_size(i)
+         ELSE
+            diag%blocks(i)%block(1:row_blk_size(i), 1:col_blk_size(i)) => diag%data(1:0)
+         END IF
+      END DO
+
+      IF (my_copy_data) THEN
+!$OMP PARALLEL DEFAULT(NONE) SHARED(matrix, diag) PRIVATE(iter, row, col, block)
+         CALL dbcsr_iterator_readonly_start(iter, matrix)
+         DO WHILE (dbcsr_iterator_blocks_left(iter))
+            CALL dbcsr_iterator_next_block(iter, row, col, block)
+            IF (row == col) THEN
+               diag%blocks(row)%block(:, :) = block(:, :)
+            END IF
+         END DO
+         CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+         IF (nze > 0) CALL diag%group%sum(diag%data(1:nze))
+      END IF
+
+      CALL timestop(handle)
+   END SUBROUTINE dbcsr_block_diag_create
+
+! **************************************************************************************************
+!> \brief Sums replicated diagonal blocks across ranks and adds them to matrix's diagonal blocks.
+!> \param diag ...
+!> \param matrix ...
+! **************************************************************************************************
+   SUBROUTINE dbcsr_block_diag_sum_add(diag, matrix)
+      TYPE(dbcsr_block_diag_type), INTENT(INOUT)         :: diag
+      TYPE(dbcsr_type), INTENT(INOUT)                    :: matrix
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'dbcsr_block_diag_sum_add'
+
+      INTEGER                                            :: col, handle, row
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: block
+      TYPE(dbcsr_iterator_type)                          :: iter
+
+      CALL timeset(routineN, handle)
+      CPASSERT(omp_get_num_threads() == 1)
+
+      CALL diag%group%sum(diag%data)
+
+!$OMP PARALLEL DEFAULT(NONE) SHARED(matrix, diag) PRIVATE(iter, row, col, block)
+      CALL dbcsr_iterator_start(iter, matrix)
+      DO WHILE (dbcsr_iterator_blocks_left(iter))
+         CALL dbcsr_iterator_next_block(iter, row, col, block)
+         IF (row == col) THEN
+            block(:, :) = block(:, :) + diag%blocks(row)%block(:, :)
+         END IF
+      END DO
+      CALL dbcsr_iterator_stop(iter)
+!$OMP END PARALLEL
+
+      CALL timestop(handle)
+   END SUBROUTINE dbcsr_block_diag_sum_add
+
+! **************************************************************************************************
+!> \brief Releases a replicated block-diagonal container.
+!> \param diag ...
+! **************************************************************************************************
+   SUBROUTINE dbcsr_block_diag_release(diag)
+      TYPE(dbcsr_block_diag_type), INTENT(INOUT)         :: diag
+
+      IF (ALLOCATED(diag%blocks)) DEALLOCATE (diag%blocks)
+      IF (ASSOCIATED(diag%data)) DEALLOCATE (diag%data)
+   END SUBROUTINE dbcsr_block_diag_release
 
 ! **************************************************************************************************
 !> \brief Scales the rows/columns of given matrix.

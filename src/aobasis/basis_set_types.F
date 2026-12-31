@@ -16,6 +16,7 @@ MODULE basis_set_types
 
    USE ai_coulomb,                      ONLY: coulomb2
    USE bibliography,                    ONLY: VandeVondele2007,&
+                                              Ye2022,&
                                               cite_reference
    USE cp_linked_list_input,            ONLY: cp_sll_val_next,&
                                               cp_sll_val_type
@@ -334,6 +335,7 @@ CONTAINS
             IF (ABS(zet0 - zet(i, l)) > 1.e-6_dp) THEN
                ip = ip + 1
                zeta(ip, l + 1) = zet(i, l)
+               zet0 = zet(i, l)
             END IF
          END DO
          nprim(l) = ip
@@ -1257,6 +1259,7 @@ CONTAINS
          tmp = basis_set_file_name
          CALL uppercase(tmp)
          IF (INDEX(tmp, "MOLOPT") /= 0) CALL cite_reference(VandeVondele2007)
+         IF (INDEX(tmp, "CCGTH") /= 0) CALL cite_reference(Ye2022)
       END DO
 
       ! Search for the requested basis set in the basis set file
@@ -1275,6 +1278,9 @@ CONTAINS
          tmp = basis_set_name
          CALL uppercase(tmp)
          IF (INDEX(tmp, "MOLOPT") /= 0) CALL cite_reference(VandeVondele2007)
+         IF (INDEX(tmp, "CC-PVDZ-GTH-HF") /= 0 .OR. &
+             INDEX(tmp, "CC-PVTZ-GTH-HF") /= 0 .OR. &
+             INDEX(tmp, "CC-PVQZ-GTH-HF") /= 0) CALL cite_reference(Ye2022)
 
          nset = 0
          maxshell = 0

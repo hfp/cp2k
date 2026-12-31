@@ -27,7 +27,8 @@ MODULE ps_implicit_methods
    USE dielectric_types,                ONLY: dielectric_type
    USE dirichlet_bc_methods,            ONLY: dirichlet_boundary_region_setup
    USE dirichlet_bc_types,              ONLY: dbc_tile_release
-   USE kahan_sum,                       ONLY: accurate_sum
+   USE kahan_sum,                       ONLY: accurate_dot_product,&
+                                              accurate_sum
    USE kinds,                           ONLY: dp,&
                                               int_8
    USE mathconstants,                   ONLY: fourpi,&
@@ -248,14 +249,12 @@ CONTAINS
 
 ! v_new = v_old + \omega * QAinvxres_old
          CALL pw_scale(QAinvxres, omega)
-         CALL pw_copy(QAinvxres, v_new)
-         CALL pw_axpy(v_old, v_new)
+         CALL pw_axpy(v_new, QAinvxres, v_old)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) )
 !         = (1 - \omega) * res_old - \omega * PxQAinvxres
          CALL apply_P_operator(pw_pool, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_copy(PxQAinvxres, res_new)
-         CALL pw_scale(res_new, -1.0_dp)
+         CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
          CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
 
 ! compute the error
@@ -415,14 +414,12 @@ CONTAINS
 
 ! v_new = v_old + \omega * QAinvxres_old
          CALL pw_scale(QAinvxres, omega)
-         CALL pw_copy(QAinvxres, v_new_xpndd)
-         CALL pw_axpy(v_old, v_new_xpndd)
+         CALL pw_axpy(v_new_xpndd, QAinvxres, v_old)
 
 ! res_new = res_old - \omega * ( \Delta(QAinvxres_old) + P(QAinvxres_old) )
 !         = (1 - \omega) * res_old - \omega * PxQAinvxres
          CALL apply_P_operator(pw_pool_xpndd, dielectric, QAinvxres, PxQAinvxres)
-         CALL pw_copy(PxQAinvxres, res_new)
-         CALL pw_scale(res_new, -1.0_dp)
+         CALL pw_axpy(PxQAinvxres, res_new, alpha=-1.0_dp, beta=0.0_dp)
          CALL pw_axpy(res_old, res_new, 1.0_dp - omega)
 
 ! compute the error
@@ -631,8 +628,7 @@ CONTAINS
 
 ! v_new (v_bar) = v_old + \omega * QAinvxres_old
          CALL pw_scale(QAinvxres, omega)
-         CALL pw_copy(QAinvxres, v_new)
-         CALL pw_axpy(v_old, v_new)
+         CALL pw_axpy(v_new, QAinvxres, v_old)
 
 ! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
 !        = 1^t * (g - P(\bar{v}))
@@ -643,8 +639,12 @@ CONTAINS
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, QS, n_tiles_tot, lambda_old, 1, 0.0_dp, QSxlambda, 1)
-         v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
-         CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         IF (data_size /= 0) THEN
+            v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
+            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         ELSE
+            Bxv_bar = 0.0_dp
+         END IF
          CALL pw_grid%para%group%sum(Bxv_bar)
 ! solve R [\lambda; \eta] = [Q_S * \lambda + v_D - B * \bar{v}; 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))]
          w = 0.0_dp
@@ -686,8 +686,12 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
-            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            IF (data_size /= 0) THEN
+               v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new%array, [data_size])
+               CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            ELSE
+               Bxv_new = 0.0_dp
+            END IF
             CALL pw_grid%para%group%sum(Bxv_new)
             IF (outp_unit > 0) THEN
                WRITE (outp_unit, '(T3,A,A)') "======== verbose ", REPEAT('=', 61)
@@ -920,8 +924,7 @@ CONTAINS
 
 ! v_new (v_bar) = v_old + \omega * QAinvxres_old
          CALL pw_scale(QAinvxres, omega)
-         CALL pw_copy(QAinvxres, v_new_xpndd)
-         CALL pw_axpy(v_old, v_new_xpndd)
+         CALL pw_axpy(v_new_xpndd, QAinvxres, v_old)
 
 ! evaluate 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))
 !        = 1^t * (g - P(\bar{v}))
@@ -932,8 +935,12 @@ CONTAINS
 
 ! evaluate Q_S * \lambda + v_D - B * \bar{v}
          CALL DGEMV('N', n_tiles_tot, n_tiles_tot, 1.0_dp, QS, n_tiles_tot, lambda_old, 1, 0.0_dp, QSxlambda, 1)
-         v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
-         CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         IF (data_size /= 0) THEN
+            v_bar1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
+            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_bar1D, 1, 0.0_dp, Bxv_bar, 1)
+         ELSE
+            Bxv_bar = 0.0_dp
+         END IF
          CALL dct_pw_grid%para%group%sum(Bxv_bar)
 ! solve R [\lambda; \eta] = [Q_S * \lambda + v_D - B * \bar{v}; 1^t * (g - \Delta(\bar{v}) - P(\bar{v}))]
          w = 0.0_dp
@@ -976,8 +983,12 @@ CONTAINS
 
 ! verbose output
          IF (poisson_env%parameters%dbc_params%verbose_output) THEN
-            v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
-            CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            IF (data_size /= 0) THEN
+               v_new1D(ps_implicit_env%idx_1dto3d) = RESHAPE(v_new_xpndd%array, [data_size])
+               CALL DGEMV('N', n_tiles_tot, data_size, 1.0_dp, B, n_tiles_tot, v_new1D, 1, 0.0_dp, Bxv_new, 1)
+            ELSE
+               Bxv_new = 0.0_dp
+            END IF
             CALL pw_grid%para%group%sum(Bxv_new)
             IF (outp_unit > 0) THEN
                WRITE (outp_unit, '(T3,A)') "======== verbose "//REPEAT('=', 61)
@@ -1097,12 +1108,13 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'ps_implicit_prepare_blocks'
 
-      INTEGER :: data_size, handle, i, indx1, indx2, info, j, k, l, lb1, lb2, lb3, n_contacts, &
-         n_tiles, n_tiles_tot, neumann_directions, ngpts_local, ub1, ub2, ub3, unit_nr
+      INTEGER                                            :: data_size, handle, i, indx1, indx2, &
+                                                            info, j, l, n_contacts, n_tiles, &
+                                                            n_tiles_tot, neumann_directions, &
+                                                            ngpts_local, unit_nr
       INTEGER(KIND=int_8)                                :: ngpts
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: ipiv
-      INTEGER, DIMENSION(2, 3)                           :: bounds, bounds_local
-      INTEGER, DIMENSION(3)                              :: npts, npts_local
+      INTEGER, DIMENSION(3)                              :: npts_local
       LOGICAL                                            :: done_preparing
       REAL(dp)                                           :: tile_volume, vol_scfac
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: Bxunit_vec, test_vec, work_arr
@@ -1130,9 +1142,6 @@ CONTAINS
          ngpts_local = dct_pw_grid%ngpts_local
          ngpts = dct_pw_grid%ngpts
          npts_local = dct_pw_grid%npts_local
-         npts = dct_pw_grid%npts
-         bounds_local = dct_pw_grid%bounds_local
-         bounds = dct_pw_grid%bounds
          dct_env => ps_implicit_env%dct_env
 
          neumann_directions = poisson_params%ps_implicit_params%neumann_directions
@@ -1146,11 +1155,6 @@ CONTAINS
             vol_scfac = 2.0_dp
          END SELECT
 
-! evaluate indices for converting 3D arrays into 1D arrays
-         lb1 = bounds_local(1, 1); ub1 = bounds_local(2, 1)
-         lb2 = bounds_local(1, 2); ub2 = bounds_local(2, 2)
-         lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
-
          IF (dct_pw_grid%para%blocked) THEN
             data_size = PRODUCT(npts_local)
          ELSE IF (dct_pw_grid%para%ray_distribution) THEN
@@ -1160,19 +1164,9 @@ CONTAINS
          END IF
 
          ALLOCATE (ps_implicit_env%idx_1dto3d(data_size))
-         l = 1
-         ! Give up on OpenMP for now (at least the Intel compiler has an issue here)
-         ! An automatic OpenMP parallelization of this loop might be tricky
-         ! because of the l incrementation
-         DO k = lb3, ub3
-            DO j = lb2, ub2
-               DO i = lb1, ub1
-                  ps_implicit_env%idx_1dto3d(l) = (i - lb1 + 1) + &
-                                                  (j - lb2)*npts_local(1) + &
-                                                  (k - lb3)*npts_local(1)*npts_local(2)
-                  l = l + 1
-               END DO
-            END DO
+         ! Flattening the local grid in Fortran array order gives consecutive indices.
+         DO l = 1, data_size
+            ps_implicit_env%idx_1dto3d(l) = l
          END DO
 
          n_contacts = SIZE(ps_implicit_env%contacts)
@@ -1237,6 +1231,8 @@ CONTAINS
             CALL DGEMM('N', 'N', n_tiles_tot, n_tiles_tot, data_size, &
                        -1.0_dp, ps_implicit_env%B, n_tiles_tot, QAinvxBt, &
                        data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
+         ELSE
+            ps_implicit_env%QS = 0.0_dp
          END IF
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
 
@@ -1275,15 +1271,7 @@ CONTAINS
          ngpts_local = pw_grid_orig%ngpts_local
          ngpts = pw_grid_orig%ngpts
          npts_local = pw_grid_orig%npts_local
-         npts = pw_grid_orig%npts
-         bounds_local = pw_grid_orig%bounds_local
-         bounds = pw_grid_orig%bounds
          dct_env => ps_implicit_env%dct_env
-
-! evaluate indices for converting 3D arrays into 1D arrays
-         lb1 = bounds_local(1, 1); ub1 = bounds_local(2, 1)
-         lb2 = bounds_local(1, 2); ub2 = bounds_local(2, 2)
-         lb3 = bounds_local(1, 3); ub3 = bounds_local(2, 3)
 
          IF (pw_grid_orig%para%blocked) THEN
             data_size = PRODUCT(npts_local)
@@ -1294,19 +1282,9 @@ CONTAINS
          END IF
 
          ALLOCATE (ps_implicit_env%idx_1dto3d(data_size))
-         l = 1
-         ! Give up on OpenMP for now (at least the Intel compiler has an issue here)
-         ! An automatic OpenMP parallelization of this loop might be tricky
-         ! because of the l incrementation
-         DO k = lb3, ub3
-            DO j = lb2, ub2
-               DO i = lb1, ub1
-                  ps_implicit_env%idx_1dto3d(l) = (i - lb1 + 1) + &
-                                                  (j - lb2)*npts_local(1) + &
-                                                  (k - lb3)*npts_local(1)*npts_local(2)
-                  l = l + 1
-               END DO
-            END DO
+         ! Flattening the local grid in Fortran array order gives consecutive indices.
+         DO l = 1, data_size
+            ps_implicit_env%idx_1dto3d(l) = l
          END DO
 
          n_contacts = SIZE(ps_implicit_env%contacts)
@@ -1364,6 +1342,8 @@ CONTAINS
             CALL DGEMM('N', 'N', n_tiles_tot, n_tiles_tot, data_size, &
                        -1.0_dp, ps_implicit_env%B, n_tiles_tot, QAinvxBt, &
                        data_size, 0.0_dp, ps_implicit_env%QS, n_tiles_tot)
+         ELSE
+            ps_implicit_env%QS = 0.0_dp
          END IF
          CALL pw_grid_orig%para%group%sum(ps_implicit_env%QS)
 
@@ -1867,7 +1847,7 @@ CONTAINS
 ! E_H = \frac{1}{2} * \int \rho * v dr + \frac{1}{8 \pi} * \int Btxlambda * v dr
 ! the sign of the second term depends on the sign chosen for the Lagrange multiplier
 ! term in the variational form
-      ehartree_rho = accurate_sum(density%array*v%array)
+      ehartree_rho = accurate_dot_product(density%array, v%array)
       ehartree_rho_cstr = accurate_sum(dielectric%eps%array*Btxlambda*v%array/fourpi)
       ehartree_rho = 0.5_dp*ehartree_rho*dvol
       ehartree_rho_cstr = 0.5_dp*ehartree_rho_cstr*dvol
@@ -1916,7 +1896,7 @@ CONTAINS
 ! evaluate \Delta^-1(res) = \Delta^-1 (g - \Delta(v_new) - P(v_new) + Bt \lambda)
       CALL apply_inv_laplace_operator_fft(pw_pool, green, res_new, QAinvxres_new)
 ! (normalized) preconditioned residual norm error :
-      pres_error = accurate_sum(QAinvxres_new%array(:, :, :)**2)
+      pres_error = accurate_dot_product(QAinvxres_new%array, QAinvxres_new%array)
       CALL pw_pool%pw_grid%para%group%sum(pres_error)
       pres_error = SQRT(pres_error)/vol
 
@@ -1967,7 +1947,7 @@ CONTAINS
 ! evaluate \Delta^-1(res) = \Delta^-1 (g - \Delta(v_new) - P(v_new) + Bt \lambda)
       CALL apply_inv_laplace_operator_dct(pw_pool, green, res_new, QAinvxres_new)
 ! (normalized) preconditioned residual norm error :
-      pres_error = accurate_sum(QAinvxres_new%array(:, :, :)**2)
+      pres_error = accurate_dot_product(QAinvxres_new%array, QAinvxres_new%array)
       CALL pw_pool%pw_grid%para%group%sum(pres_error)
       pres_error = SQRT(pres_error)/vol
 

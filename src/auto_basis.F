@@ -50,15 +50,23 @@ CONTAINS
 !> \param basis_cntrl ...
 !> \param basis_type ...
 !> \param basis_sort ...
+!> \param orb_basis orbital basis from which the RI_AUX basis is made, instead of the basis_type of
+!>        qs_kind
+!> \param lmax_ri_aux largest angular momentum of the RI_AUX basis; the exponents stay those of the
+!>        basis without this limit
 !> \date    01.11.2017
 !> \author  JGH
 ! **************************************************************************************************
-   SUBROUTINE create_ri_aux_basis_set(ri_aux_basis_set, qs_kind, basis_cntrl, basis_type, basis_sort)
+   SUBROUTINE create_ri_aux_basis_set(ri_aux_basis_set, qs_kind, basis_cntrl, basis_type, &
+                                      basis_sort, &
+                                      orb_basis, lmax_ri_aux)
       TYPE(gto_basis_set_type), POINTER                  :: ri_aux_basis_set
       TYPE(qs_kind_type), INTENT(IN)                     :: qs_kind
       INTEGER, INTENT(IN)                                :: basis_cntrl
       CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: basis_type
       INTEGER, INTENT(IN), OPTIONAL                      :: basis_sort
+      TYPE(gto_basis_set_type), OPTIONAL, POINTER        :: orb_basis
+      INTEGER, INTENT(IN), OPTIONAL                      :: lmax_ri_aux
 
       CHARACTER(LEN=2)                                   :: element_symbol
       CHARACTER(LEN=default_string_length)               :: bsname, kname
@@ -85,7 +93,9 @@ CONTAINS
       !
       CPASSERT(.NOT. ASSOCIATED(ri_aux_basis_set))
       NULLIFY (orb_basis_set, econf)
-      IF (.NOT. PRESENT(basis_type)) THEN
+      IF (PRESENT(orb_basis)) THEN
+         orb_basis_set => orb_basis
+      ELSE IF (.NOT. PRESENT(basis_type)) THEN
          CALL get_qs_kind(qs_kind, basis_set=orb_basis_set, basis_type="ORB")
       ELSE
          CALL get_qs_kind(qs_kind, basis_set=orb_basis_set, basis_type=basis_type)
@@ -201,6 +211,11 @@ CONTAINS
             xv = LOG(amax(i)/amin(i))/LOG(bmin(i)) + 1.e-10_dp
             npgf(i) = MAX(CEILING(xv), 0)
          END DO
+         ! sets above lmax_ri_aux are left out (ls1 is ascending), the exponents of the other sets stay the same
+         IF (PRESENT(lmax_ri_aux)) THEN
+            nsets = COUNT(ls1(1:nsets) <= lmax_ri_aux)
+            ls2(1:nsets) = MIN(ls2(1:nsets), lmax_ri_aux)
+         END IF
          nx = MAXVAL(npgf(1:nsets))
          ALLOCATE (zet(nx, nsets))
          zet = 0.0_dp
@@ -578,7 +593,8 @@ CONTAINS
          DO l2 = l1, lmax
             DO la = l2 - l1, l2 + l1
                pmax(la) = MAX(pmax(la), zmax(l1) + zmax(l2))
-               pmin(la) = MIN(pmin(la), zmin(l1) + zmin(l2))
+               ! zmin(l) is HUGE for an l missing in the basis, and HUGE + HUGE would overflow
+               IF (MAX(zmin(l1), zmin(l2)) < HUGE(0.0_dp)) pmin(la) = MIN(pmin(la), zmin(l1) + zmin(l2))
                peff(la) = MAX(peff(la), zeff(l1) + zeff(l2))
             END DO
          END DO

@@ -75,6 +75,7 @@ MODULE f77_interface
                                               globenv_release
    USE grid_api,                        ONLY: grid_library_finalize,&
                                               grid_library_init
+   USE hfx_ace_methods,                 ONLY: hfx_ace_release
    USE input_constants,                 ONLY: &
         do_eip, do_embed, do_fist, do_ipi, do_mixed, do_nnp, do_qmmm, do_qmmmx, do_qs, do_sirius
    USE input_cp2k_check,                ONLY: check_cp2k_input
@@ -126,6 +127,7 @@ MODULE f77_interface
                                               offload_init,&
                                               offload_set_chosen_device
    USE periodic_table,                  ONLY: init_periodic_table
+   USE prokyon_control_methods,         ONLY: prokyon_env_init
    USE pwdft_environment,               ONLY: pwdft_init
    USE pwdft_environment_types,         ONLY: pwdft_env_create,&
                                               pwdft_environment_type
@@ -382,6 +384,7 @@ CONTAINS
          ! Release the cached LibXC workers, because their device buffers are
          ! owned by the offload memory pool which is cleared below
          CALL libxc_release_workers()
+         CALL hfx_ace_release()
 
          ! Finalize libraries (Offload)
          CALL dbt_library_finalize()
@@ -427,6 +430,7 @@ CONTAINS
       INTEGER                                            :: ierr
 
       CPASSERT(ASSOCIATED(f_env))
+      CALL hfx_ace_release()
       CALL force_env_release(f_env%force_env)
       CALL cp_logger_release(f_env%logger)
       CALL timer_env_release(f_env%timer_env)
@@ -861,6 +865,7 @@ CONTAINS
                          subsys_section=subsys_section, use_motion_section=use_motion_section)
             CALL force_env_create(my_force_env, root_section, qs_env=qs_env, para_env=my_para_env, globenv=globenv, &
                                   force_env_section=force_env_section)
+            CALL prokyon_env_init(my_force_env%prokyon_env, qs_env, force_env_section, my_para_env)
 
          CASE (do_qmmm)
             qmmm_section => section_vals_get_subs_vals(force_env_section, "QMMM")

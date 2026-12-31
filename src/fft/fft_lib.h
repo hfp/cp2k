@@ -26,7 +26,7 @@ int fft_init_lib(const fft_lib lib, const int fftw_planning_flag,
  * \brief Finalize the FFT library (if not done externally).
  * \author Frederick Stein
  ******************************************************************************/
-void fft_finalize_lib(const char *wisdom_file);
+void fft_finalize_lib(const char *wisdom_file, const cp_mpi_comm_t comm);
 
 /*******************************************************************************
  * \brief Get the default library (GPU if offloading was enabled, else FFTW3).
@@ -45,6 +45,11 @@ int fft_lib_backend_in_use();
  * \author Frederick Stein
  ******************************************************************************/
 bool fft_lib_has_guru_interface();
+
+/*******************************************************************************
+ * \brief Whether the library in use can export and import FFTW wisdom.
+ ******************************************************************************/
+bool fft_lib_has_wisdom();
 
 /*******************************************************************************
  * \brief Allocate buffer of type double.

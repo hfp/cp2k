@@ -105,7 +105,7 @@ if(CP2K_ENABLE_CONSISTENCY_CHECKS)
     "${CP2K_SRCS_F};${CP2K_OFFLOAD_SRCS_F};${CP2K_PROGS_F}" "*.F"
     "${CP2K_EXCLUDED_SRCS_F}")
   cp2k_compare_src_with_list(
-    "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_FFT_SRCS_GPU};${CP2K_NNP_SRCS_GPU}"
+    "${CP2K_GRID_SRCS_GPU};${CP2K_GRID_SRCS_HIP};${CP2K_DBM_SRCS_GPU};${CP2K_FFT_SRCS_GPU};${CP2K_NNP_SRCS_GPU};${CP2K_ECP_SRCS_GPU}"
     "*.cu"
     "")
   cp2k_compare_src_with_list("${CP2K_SRCS_CPP}" "*.cpp" "")
@@ -120,18 +120,21 @@ endif()
 if(CP2K_USE_CUDA)
   add_library(cp2k_cuda_libs INTERFACE)
   if(CP2K_USE_NVHPC)
+    set(cusolver_target NVHPC::CUSOLVER)
     target_link_libraries(cp2k_cuda_libs INTERFACE NVHPC::MATH NVHPC::CUDA)
   else()
+    set(cusolver_target CUDA::cusolver)
     target_link_libraries(
-      cp2k_cuda_libs
-      INTERFACE
-        $<$<BOOL:${CP2K_USE_CUSOLVER_MP}>:cp2k::CUSOLVER_MP::cusolver_mp>
-        $<$<BOOL:${CP2K_USE_CUSOLVER_MP}>:CUDA::cusolver>
-        CUDA::cufft
-        CUDA::cufftw
-        CUDA::cublas
-        CUDA::cudart
-        CUDA::cuda_driver)
+      cp2k_cuda_libs INTERFACE CUDA::cufft CUDA::cufftw CUDA::cublas
+                               CUDA::cudart CUDA::cuda_driver)
+  endif()
+  if(CP2K_USE_CUSOLVER_MP)
+    target_link_libraries(cp2k_cuda_libs
+                          INTERFACE cp2k::CUSOLVER_MP::cusolver_mp)
+  endif()
+  if(TARGET ${cusolver_target} OR CP2K_USE_CUSOLVER_MP)
+    target_link_libraries(cp2k_cuda_libs INTERFACE ${cusolver_target})
+    target_compile_definitions(cp2k_cuda_libs INTERFACE __CUSOLVER)
   endif()
   if(CP2K_WITH_GPU_PROFILING)
     target_link_libraries(cp2k_cuda_libs INTERFACE CUDA::nvtx3)
@@ -225,6 +228,26 @@ else()
               "${CP2K_SRCS};${CP2K_SRCS_C};${CP2K_SRCS_GPU};${CP2K_SRCS_CPP}")
 endif()
 
+# Current CUB and rocPRIM require C++17. Keep other kernels unchanged.
+if(CP2K_ENABLE_ECP_GPU)
+  if(CP2K_USE_HIP)
+    set_source_files_properties(${CP2K_ECP_SRCS_GPU} PROPERTIES LANGUAGE HIP)
+  endif()
+  add_library(cp2k_ecp_gpu OBJECT ${CP2K_ECP_SRCS_GPU})
+  target_compile_definitions(cp2k_ecp_gpu PRIVATE ${CP2K_GPU_DFLAGS})
+  set_property(TARGET cp2k_ecp_gpu PROPERTY POSITION_INDEPENDENT_CODE ON)
+  if(CP2K_USE_CUDA)
+    target_link_libraries(cp2k_ecp_gpu PRIVATE cp2k_cuda_libs)
+    target_compile_features(cp2k_ecp_gpu PRIVATE cuda_std_17)
+  else()
+    target_link_libraries(cp2k_ecp_gpu PRIVATE cp2k_hip_libs)
+    if(CMAKE_HIP_STANDARD LESS 17)
+      set_property(TARGET cp2k_ecp_gpu PROPERTY HIP_STANDARD 17)
+    endif()
+  endif()
+  target_sources(cp2k PRIVATE $<TARGET_OBJECTS:cp2k_ecp_gpu>)
+endif()
+
 target_compile_features(cp2k PUBLIC cuda_std_11)
 target_include_directories(cp2k PUBLIC $<INSTALL_INTERFACE:include/cp2k>)
 
@@ -286,6 +309,7 @@ target_link_libraries(
             DeePMD::deepmd_c>
             $<$<BOOL:${CP2K_USE_PEXSI}>:PEXSI::PEXSI>
             $<$<BOOL:${CP2K_USE_ACE}>:pace::pace>
+            $<$<BOOL:${CP2K_USE_PROKYON}>:prokyon::prokyon_omp>
             $<$<BOOL:${CP2K_USE_TBLITE}>:cp2k::tblite>
             $<$<BOOL:${CP2K_USE_TBLITE}>:s-dftd3::s-dftd3>
             $<$<BOOL:${CP2K_USE_SIRIUS}>:sirius::sirius>
@@ -374,6 +398,7 @@ target_compile_definitions(
     $<$<BOOL:${CP2K_USE_DEEPMD}>:__DEEPMD>
     $<$<BOOL:${CP2K_USE_PEXSI}>:__PEXSI>
     $<$<BOOL:${CP2K_USE_ACE}>:__ACE>
+    $<$<BOOL:${CP2K_USE_PROKYON}>:__PROKYON>
     $<$<BOOL:${CP2K_USE_SIRIUS}>:__SIRIUS>
     $<$<BOOL:${CP2K_USE_LIBVDWXC}>:__LIBVDWXC>
     $<$<BOOL:${CP2K_USE_GAUXC}>:__GAUXC>
@@ -399,6 +424,7 @@ target_compile_definitions(
     $<$<BOOL:${CP2K_USE_LIBINT2}>:__LIBINT>
     $<$<BOOL:${CP2K_USE_LIBGINT}>:__LIBGINT>
     $<$<BOOL:${CP2K_USE_LIBFCI}>:__LIBFCI>
+    $<$<AND:$<BOOL:${CP2K_USE_LIBFCI}>,$<BOOL:${libfci_ENSEMBLE_FOUND}>>:__LIBFCI_ENSEMBLE>
     $<$<BOOL:${CP2K_USE_LIBTORCH}>:__LIBTORCH>
     $<$<BOOL:${CP2K_USE_LIBTORCH_CUDA}>:__LIBTORCH_CUDA>
     $<$<BOOL:${CP2K_USE_COSMA}>:__COSMA>
@@ -412,9 +438,8 @@ target_compile_definitions(
     $<$<BOOL:${CP2K_USE_SIRIUS_VCSQNM}>:__SIRIUS_VCSQNM>
     $<$<BOOL:${CP2K_USE_MIMIC}>:__MIMIC>
     $<$<STREQUAL:"${CP2K_BLAS_VENDOR}","MKL">:__MKL>
-    $<$<STREQUAL:"${CP2K_BLAS_VENDOR}","Apple">:__ACCELERATE>
     $<$<BOOL:${CP2K_USE_CUSOLVER_MP}>:__CUSOLVERMP>
-    $<$<BOOL:${CP2K_CUSOLVERMP_USE_NCCL}>:__CUSOLVERMP_NCCL>
+    $<$<AND:$<BOOL:${CP2K_USE_CUSOLVER_MP}>,$<BOOL:${CP2K_CUSOLVERMP_USE_NCCL}>>:__CUSOLVERMP_NCCL>
     $<$<AND:$<STREQUAL:"${CP2K_BLAS_VENDOR}","OpenBLAS">,$<STREQUAL:"${CP2K_BLAS_INTERFACE}","32bits">>:__OPENBLAS>
     $<$<BOOL:${CP2K_USE_CRAY_PM_ENERGY}>:__CRAY_PM_ENERGY>
     $<$<BOOL:${CP2K_USE_CRAY_PM_ACCEL_ENERGY}>:__CRAY_PM_ACCEL_ENERGY>
@@ -431,7 +456,9 @@ if(CP2K_USE_CUDA
            $<$<NOT:$<BOOL:${CP2K_ENABLE_GRID_GPU}>>:__NO_OFFLOAD_GRID>
            $<$<NOT:$<BOOL:${CP2K_ENABLE_DBM_GPU}>>:__NO_OFFLOAD_DBM>
            $<$<NOT:$<BOOL:${CP2K_ENABLE_FFT_GPU}>>:__NO_OFFLOAD_FFT>
+           $<$<NOT:$<BOOL:${CP2K_ENABLE_ECP_GPU}>>:__NO_OFFLOAD_ECP>
            $<$<NOT:$<BOOL:${CP2K_ENABLE_NNP_GPU}>>:__NO_OFFLOAD_NNP>
+           $<$<NOT:$<BOOL:${CP2K_ENABLE_EWALD_GPU}>>:__NO_OFFLOAD_EWALD>
            $<$<NOT:$<BOOL:${CP2K_ENABLE_LIBXC_GPU}>>:__NO_OFFLOAD_LIBXC>)
 endif()
 
@@ -455,116 +482,140 @@ if(CP2K_USE_LIBXS)
 endif()
 
 # ##############################################################################
+# unittests
+# ##############################################################################
+
+if(CP2K_INSTALL_UNITTESTS)
+  list(
+    APPEND
+    __CP2K_APPS
+    "orbital_transformation_matrices_unittest"
+    "gemm_square_unittest"
+    "memory_utilities_unittest"
+    "cell_opt_utils_unittest"
+    "parallel_rng_types_unittest"
+    "upf_inverse_unittest"
+    "cp_cfm_diag_unittest"
+    "atom_upf_unittest"
+    "xc_semilocal_unittest"
+    "skala_periodic_partition_unittest"
+    "upf_projector_integrals_unittest"
+    "semilocal_ecp_unittest"
+    "upf_local_integrals_unittest"
+    "gapw_unittest"
+    "kpoint_lattice_fft_unittest"
+    "fft_api_unittest"
+    "kpoint_smearing_unittest"
+    "qs_wf_topology_unittest"
+    "kubo_unittest"
+    "qs_localization_complex_unittest"
+    "spectral_localizer_unittest"
+    "quadratic_pseudospectrum_unittest"
+    "pw_unittest"
+    "kpsym_unittest"
+    "qs_ot_minimizer_unittest"
+    "optbas_frontier_orbitals_utils_unittest"
+    "low_rank_preconditioner_unittest"
+    "ot_covariant_preconditioner_unittest"
+    "qs_charge_mixing_unittest"
+    "qs_fod_unittest"
+    "qs_ot_complex_ref_unittest"
+    "wannier90_projections_unittest"
+    "cell_types_unittest"
+    "hfx_pair_list_methods_unittest"
+    "libcp2k_unittest"
+    "dbt_unittest"
+    "dbt_tas_unittest")
+
+  # unfortunately, unittests are scattered across individual modules that using
+  # a for loop would not make it simpler
+  add_executable(orbital_transformation_matrices_unittest
+                 aobasis/orbital_transformation_matrices_unittest.F)
+  add_executable(gemm_square_unittest common/gemm_square_unittest.F)
+  add_executable(memory_utilities_unittest common/memory_utilities_unittest.F)
+  add_executable(parallel_rng_types_unittest
+                 common/parallel_rng_types_unittest.F)
+  add_executable(upf_inverse_unittest pseudopotentials/upf_inverse_unittest.F)
+  add_executable(cp_cfm_diag_unittest fm/cp_cfm_diag_unittest.F)
+  add_executable(atom_upf_unittest pseudopotentials/atom_upf_unittest.F)
+  add_executable(xc_semilocal_unittest xc/xc_semilocal_unittest.F)
+  add_executable(skala_periodic_partition_unittest
+                 xc/skala/skala_periodic_partition_unittest.F)
+  add_executable(upf_projector_integrals_unittest
+                 pseudopotentials/upf_projector_integrals_unittest.F)
+  add_executable(semilocal_ecp_unittest
+                 pseudopotentials/semilocal_ecp_unittest.F)
+  add_executable(upf_local_integrals_unittest
+                 pseudopotentials/upf_local_integrals_unittest.F)
+  add_executable(gapw_unittest gapw_unittest.F)
+  add_executable(kpoint_lattice_fft_unittest kpoint_lattice_fft_unittest.F)
+  add_executable(fft_api_unittest fft/fft_api_unittest.F)
+  add_executable(kpoint_smearing_unittest kpoint_smearing_unittest.F)
+  add_executable(qs_wf_topology_unittest qs_wf_topology_unittest.F)
+  add_executable(kubo_unittest kubo_unittest.F)
+  add_executable(qs_localization_complex_unittest
+                 qs_localization_complex_unittest.F)
+  add_executable(spectral_localizer_unittest spectral_localizer_unittest.F)
+  add_executable(quadratic_pseudospectrum_unittest
+                 quadratic_pseudospectrum_unittest.F)
+  add_executable(pw_unittest pw/pw_unittest.F)
+  add_executable(kpsym_unittest kpsym_unittest.F)
+  add_executable(qs_ot_minimizer_unittest qs_ot_minimizer_unittest.F)
+  add_executable(optbas_frontier_orbitals_utils_unittest
+                 optbas_frontier_orbitals_utils_unittest.F)
+  add_executable(low_rank_preconditioner_unittest
+                 low_rank_preconditioner_unittest.F)
+  add_executable(ot_covariant_preconditioner_unittest
+                 ot_covariant_preconditioner_unittest.F)
+  add_executable(qs_charge_mixing_unittest qs_charge_mixing_unittest.F)
+  add_executable(qs_fod_unittest qs_fod_unittest.F)
+  add_executable(qs_ot_complex_ref_unittest qs_ot_complex_ref_unittest.F)
+  add_executable(wannier90_projections_unittest
+                 wannier90_projections_unittest.F)
+  add_executable(cell_types_unittest subsys/cell_types_unittest.F)
+  add_executable(hfx_pair_list_methods_unittest
+                 hfx_pair_list_methods_unittest.F)
+  add_executable(cell_opt_utils_unittest motion/cell_opt_utils_unittest.F)
+  add_executable(libcp2k_unittest start/libcp2k_unittest.c)
+  add_executable(dbt_unittest dbt/dbt_unittest.F)
+  add_executable(dbt_tas_unittest dbt/tas/dbt_tas_unittest.F)
+
+  # unit tests with dependency
+  if(CP2K_USE_GREENX)
+    list(APPEND __CP2K_APPS "gx_ac_unittest")
+    add_executable(gx_ac_unittest gx_ac_unittest.F)
+  endif()
+
+  if(CP2K_USE_LIBTORCH)
+    list(APPEND __CP2K_APPS "nequip_unittest")
+    add_executable(nequip_unittest nequip_unittest.F)
+  endif()
+
+  if(CP2K_USE_MPI)
+    list(APPEND __CP2K_APPS "message_passing_thread_unittest"
+         "cp_fm_diag_utils_unittest")
+    add_executable(message_passing_thread_unittest
+                   mpiwrap/message_passing_thread_unittest.F)
+    add_executable(cp_fm_diag_utils_unittest fm/cp_fm_diag_utils_unittest.F)
+  endif()
+endif()
+
+# ##############################################################################
 # applications
 # ##############################################################################
 
-list(
-  APPEND
-  __CP2K_APPS
-  "orbital_transformation_matrices_unittest"
-  "gemm_square_unittest"
-  "memory_utilities_unittest"
-  "cell_opt_utils_unittest"
-  "parallel_rng_types_unittest"
-  "upf_inverse_unittest"
-  "cp_cfm_diag_unittest"
-  "atom_upf_unittest"
-  "xc_semilocal_unittest"
-  "skala_periodic_partition_unittest"
-  "upf_projector_integrals_unittest"
-  "upf_local_integrals_unittest"
-  "gapw_unittest"
-  "kpoint_lattice_fft_unittest"
-  "fft_api_unittest"
-  "kpoint_smearing_unittest"
-  "qs_wf_topology_unittest"
-  "kubo_unittest"
-  "spectral_localizer_unittest"
-  "quadratic_pseudospectrum_unittest"
-  "pw_unittest"
-  "qs_wf_topology_phasons"
-  "kpsym_unittest"
-  "qs_ot_minimizer_unittest"
-  "optbas_frontier_orbitals_utils_unittest"
-  "low_rank_preconditioner_unittest"
-  "ot_covariant_preconditioner_unittest"
-  "qs_charge_mixing_unittest"
-  "qs_fod_unittest"
-  "qs_ot_complex_ref_unittest"
-  "wannier90_projections_unittest"
-  "cell_types_unittest"
-  "hfx_pair_list_methods_unittest"
-  "graph"
-  "dumpdcd"
-  "xyz2dcd"
-  "libcp2k_unittest"
-  "nequip_unittest"
-  "dbt_unittest"
-  "dbt_tas_unittest"
-  "gx_ac_unittest")
+list(APPEND __CP2K_APPS "graph" "dumpdcd" "xyz2dcd" "qs_wf_topology_phasons")
 
-if(CP2K_USE_MPI)
-  list(APPEND __CP2K_APPS "message_passing_thread_unittest"
-       "cp_fm_diag_utils_unittest")
-endif()
-
+# the main cp2k-bin is handled outside of the loop for __CP2K_APPS
 add_executable(cp2k-bin start/cp2k.F)
-# for linking
-
-add_executable(orbital_transformation_matrices_unittest
-               aobasis/orbital_transformation_matrices_unittest.F)
-add_executable(gemm_square_unittest common/gemm_square_unittest.F)
-add_executable(memory_utilities_unittest common/memory_utilities_unittest.F)
-add_executable(parallel_rng_types_unittest common/parallel_rng_types_unittest.F)
-add_executable(upf_inverse_unittest pseudopotentials/upf_inverse_unittest.F)
-add_executable(cp_cfm_diag_unittest fm/cp_cfm_diag_unittest.F)
-add_executable(atom_upf_unittest pseudopotentials/atom_upf_unittest.F)
-add_executable(xc_semilocal_unittest xc/xc_semilocal_unittest.F)
-add_executable(skala_periodic_partition_unittest
-               xc/skala_periodic_partition_unittest.F)
-add_executable(upf_projector_integrals_unittest
-               pseudopotentials/upf_projector_integrals_unittest.F)
-add_executable(upf_local_integrals_unittest
-               pseudopotentials/upf_local_integrals_unittest.F)
-add_executable(gapw_unittest gapw_unittest.F)
-add_executable(kpoint_lattice_fft_unittest kpoint_lattice_fft_unittest.F)
-add_executable(fft_api_unittest fft/fft_api_unittest.F)
-add_executable(kpoint_smearing_unittest kpoint_smearing_unittest.F)
-add_executable(qs_wf_topology_unittest qs_wf_topology_unittest.F)
-add_executable(kubo_unittest kubo_unittest.F)
-add_executable(spectral_localizer_unittest spectral_localizer_unittest.F)
-add_executable(quadratic_pseudospectrum_unittest
-               quadratic_pseudospectrum_unittest.F)
-add_executable(pw_unittest pw/pw_unittest.F)
-add_executable(qs_wf_topology_phasons qs_wf_topology_phasons.F)
-add_executable(kpsym_unittest kpsym_unittest.F)
-add_executable(qs_ot_minimizer_unittest qs_ot_minimizer_unittest.F)
-add_executable(optbas_frontier_orbitals_utils_unittest
-               optbas_frontier_orbitals_utils_unittest.F)
-add_executable(low_rank_preconditioner_unittest
-               low_rank_preconditioner_unittest.F)
-add_executable(ot_covariant_preconditioner_unittest
-               ot_covariant_preconditioner_unittest.F)
-add_executable(qs_charge_mixing_unittest qs_charge_mixing_unittest.F)
-add_executable(qs_fod_unittest qs_fod_unittest.F)
-add_executable(qs_ot_complex_ref_unittest qs_ot_complex_ref_unittest.F)
-add_executable(wannier90_projections_unittest wannier90_projections_unittest.F)
-add_executable(cell_types_unittest subsys/cell_types_unittest.F)
-add_executable(hfx_pair_list_methods_unittest hfx_pair_list_methods_unittest.F)
-add_executable(cell_opt_utils_unittest motion/cell_opt_utils_unittest.F)
 add_executable(graph metadyn_tools/graph.F)
 add_executable(dumpdcd motion/dumpdcd.F)
 add_executable(xyz2dcd motion/xyz2dcd.F)
-add_executable(libcp2k_unittest start/libcp2k_unittest.c)
-add_executable(nequip_unittest nequip_unittest.F)
-add_executable(dbt_unittest dbt/dbt_unittest.F)
-add_executable(dbt_tas_unittest dbt/tas/dbt_tas_unittest.F)
-add_executable(gx_ac_unittest gx_ac_unittest.F)
-if(CP2K_USE_MPI)
-  add_executable(message_passing_thread_unittest
-                 mpiwrap/message_passing_thread_unittest.F)
-  add_executable(cp_fm_diag_utils_unittest fm/cp_fm_diag_utils_unittest.F)
-endif()
+add_executable(qs_wf_topology_phasons qs_wf_topology_phasons.F)
+
+# ##############################################################################
+# target properties
+# ##############################################################################
 
 set_target_properties(
   cp2k-bin
@@ -639,7 +690,11 @@ if(CP2K_ENABLE_GRID_GPU AND (CP2K_USE_CUDA OR CP2K_USE_HIP))
     list(APPEND __grid_srcs_gpu ${CP2K_GRID_SRCS_HIP})
   endif()
 endif()
-foreach(__app grid_miniapp grid_unittest)
+set(__grid_apps grid_miniapp)
+if(CP2K_INSTALL_UNITTESTS)
+  list(APPEND __grid_apps grid_unittest)
+endif()
+foreach(__app ${__grid_apps})
   add_executable(
     ${__app} "grid/${__app}.c" ${CP2K_GRID_SRCS_C} ${__grid_srcs_gpu}
              ${CP2K_MPIWRAP_SRCS_C} ${CP2K_OFFLOAD_SRCS_C})
@@ -660,40 +715,43 @@ foreach(__app grid_miniapp grid_unittest)
   endif()
 endforeach()
 unset(__grid_srcs_gpu)
+unset(__grid_apps)
 
-foreach(__app fft_unittest)
-  add_executable(
-    ${__app}
-    "fft/${__app}.c"
-    ${CP2K_FFT_SRCS_C}
-    $<$<OR:$<BOOL:${CP2K_USE_CUDA}>,$<BOOL:${CP2K_USE_HIP}>>:${CP2K_FFT_SRCS_GPU}>
-    $<$<BOOL:${CP2K_USE_HIP}>:${CP2K_FFT_SRCS_HIP}>
-    ${CP2K_MPIWRAP_SRCS_C}
-    ${CP2K_OFFLOAD_SRCS_C})
-  target_compile_definitions(
-    ${__app}
-    PRIVATE
-      $<$<BOOL:${CP2K_USE_MPI}>:__parallel>
-      $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:__FFTW3>
-      $<$<STREQUAL:"${CP2K_BLAS_VENDOR}","MKL">:__MKL>)
+if(CP2K_INSTALL_UNITTESTS)
+  foreach(__app fft_unittest)
+    add_executable(
+      ${__app}
+      "fft/${__app}.c"
+      ${CP2K_FFT_SRCS_C}
+      $<$<OR:$<BOOL:${CP2K_USE_CUDA}>,$<BOOL:${CP2K_USE_HIP}>>:${CP2K_FFT_SRCS_GPU}>
+      $<$<BOOL:${CP2K_USE_HIP}>:${CP2K_FFT_SRCS_HIP}>
+      ${CP2K_MPIWRAP_SRCS_C}
+      ${CP2K_OFFLOAD_SRCS_C})
+    target_compile_definitions(
+      ${__app}
+      PRIVATE
+        $<$<BOOL:${CP2K_USE_MPI}>:__parallel>
+        $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:__FFTW3>
+        $<$<STREQUAL:"${CP2K_BLAS_VENDOR}","MKL">:__MKL>)
 
-  if(NOT CP2K_ENABLE_FFT_GPU)
-    target_compile_definitions(${__app} PUBLIC __NO_OFFLOAD_FFT)
-  else()
-    target_compile_definitions(${__app} PUBLIC ${CP2K_GPU_DFLAGS})
-  endif()
+    if(NOT CP2K_ENABLE_FFT_GPU)
+      target_compile_definitions(${__app} PUBLIC __NO_OFFLOAD_FFT)
+    else()
+      target_compile_definitions(${__app} PUBLIC ${CP2K_GPU_DFLAGS})
+    endif()
 
-  target_include_directories(
-    ${__app}
-    PRIVATE
-      $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:${CP2K_FFTW3_INCLUDE_DIRS}>
-  )
-  target_link_libraries(
-    ${__app}
-    PRIVATE
-      $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:${CP2K_FFTW3_LINK_LIBRARIES}>
-  )
-endforeach()
+    target_include_directories(
+      ${__app}
+      PRIVATE
+        $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:${CP2K_FFTW3_INCLUDE_DIRS}>
+    )
+    target_link_libraries(
+      ${__app}
+      PRIVATE
+        $<$<OR:$<BOOL:${CP2K_USE_FFTW3_}>,$<BOOL:${CP2K_USE_FFTW3_MKL_}>>:${CP2K_FFTW3_LINK_LIBRARIES}>
+    )
+  endforeach()
+endif()
 
 # ##############################################################################
 # common to all c executables
@@ -702,7 +760,12 @@ endforeach()
 # list of all targets that share the same properties. simplify code as most
 # cmake function can work on list of targets
 
-foreach(__app grid_miniapp grid_unittest dbm_miniapp fft_unittest)
+list(APPEND __CP2K_C_EXEC "grid_miniapp" "dbm_miniapp")
+if(CP2K_INSTALL_UNITTESTS)
+  list(APPEND __CP2K_C_EXEC "grid_unittest" "fft_unittest")
+endif()
+
+foreach(__app ${__CP2K_C_EXEC})
   set_target_properties(
     ${__app}
     PROPERTIES POSITION_INDEPENDENT_CODE ON
@@ -735,14 +798,40 @@ foreach(__app grid_miniapp grid_unittest dbm_miniapp fft_unittest)
 endforeach()
 
 # ##############################################################################
+# generate or remove list of unittests
+# ##############################################################################
+
+set(CP2K_UNIT_TESTS_LIST
+    "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/unit_tests_${__cp2k_ext}.txt")
+
+if(CP2K_INSTALL_UNITTESTS)
+  message(STATUS "Generating list of unit tests")
+  list(APPEND __CP2K_APPS grid_unittest fft_unittest)
+  set(__CP2K_UNITTESTS ${__CP2K_APPS})
+  list(FILTER __CP2K_UNITTESTS INCLUDE REGEX "_unittest$")
+  list(JOIN __CP2K_UNITTESTS "\n" __CP2K_UNITTESTS_LIST)
+  file(
+    GENERATE
+    OUTPUT "${CP2K_UNIT_TESTS_LIST}"
+    CONTENT
+      "# This is a list of unittest binaries generated by CMake for
+# do_regtest.py use as part of cp2k's regression testing.
+
+${__CP2K_UNITTESTS_LIST}
+
+#EOF
+")
+else()
+  if(EXISTS "${CP2K_UNIT_TESTS_LIST}")
+    file(REMOVE "${CP2K_UNIT_TESTS_LIST}")
+  endif()
+endif()
+
+# ##############################################################################
 # installation
 # ##############################################################################
 
-set(__CP2K_INSTALL_APPS ${__CP2K_APPS} cp2k-bin grid_miniapp grid_unittest
-                        dbm_miniapp fft_unittest)
-if(NOT CP2K_INSTALL_UNITTESTS)
-  list(FILTER __CP2K_INSTALL_APPS EXCLUDE REGEX "_unittest$")
-endif()
+set(__CP2K_INSTALL_APPS ${__CP2K_APPS} cp2k-bin grid_miniapp dbm_miniapp)
 install(TARGETS ${__CP2K_INSTALL_APPS})
 
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/data/"

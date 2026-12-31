@@ -82,6 +82,7 @@ MODULE qs_environment_types
    USE particle_types,                  ONLY: particle_type
    USE post_scf_bandstructure_types,    ONLY: bs_env_release,&
                                               post_scf_bandstructure_type
+   ! not via bandstructure_api: it depends on qs_environment_types, a module cycle
    USE pw_env_types,                    ONLY: pw_env_type
    USE pw_types,                        ONLY: pw_c1d_gs_type,&
                                               pw_r3d_rs_type
@@ -153,6 +154,8 @@ MODULE qs_environment_types
                                               semi_empirical_si_type
    USE semi_empirical_types,            ONLY: se_taper_release,&
                                               se_taper_type
+   USE semilocal_ecp,                   ONLY: ecp_cache,&
+                                              ecp_rule_cache
    USE skala_env_types,                 ONLY: skala_env_create,&
                                               skala_env_finalize,&
                                               skala_env_release,&
@@ -169,6 +172,8 @@ MODULE qs_environment_types
                                               xas_environment_type
    USE xc_gauxc_cache,                  ONLY: cp_gauxc_cache_type,&
                                               gauxc_cache_release
+   USE xtb_ewald,                       ONLY: release_xtb_ewald,&
+                                              xtb_ewald_type
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -336,8 +341,11 @@ MODULE qs_environment_types
       TYPE(mo_set_type), DIMENSION(:), POINTER              :: mos_last_converged => NULL()
       ! tblite
       TYPE(tblite_type), POINTER                            :: tb_tblite => Null()
+      TYPE(ecp_cache), ALLOCATABLE :: ecp_projections(:)
+      TYPE(ecp_rule_cache), ALLOCATABLE :: ecp_rules(:)
       TYPE(cp_gauxc_cache_type), POINTER                    :: gauxc_cache => NULL()
       TYPE(skala_gpw_state_type), POINTER                   :: skala => NULL()
+      TYPE(xtb_ewald_type)                                  :: xtb_ewald_cache
    END TYPE qs_environment_type
 
 CONTAINS
@@ -1726,6 +1734,7 @@ CONTAINS
 
       CALL skala_gpw_release_caches(qs_env%skala)
       CALL skala_env_finalize(qs_env%skala)
+      CALL release_xtb_ewald(qs_env%xtb_ewald_cache)
 
    END SUBROUTINE qs_env_release
 
@@ -1960,6 +1969,7 @@ CONTAINS
 
       CALL skala_gpw_release_caches(qs_env%skala)
       CALL skala_env_release(qs_env%skala)
+      CALL release_xtb_ewald(qs_env%xtb_ewald_cache)
 
    END SUBROUTINE qs_env_part_release
 

@@ -1,7 +1,7 @@
 &GLOBAL
   PRINT_LEVEL MEDIUM
   PROJECT H2_inverse_GPW_kpoints
-  RUN_TYPE ENERGY_FORCE
+  RUN_TYPE ${RUN-ENERGY_FORCE}
 &END GLOBAL
 
 &FORCE_EVAL
@@ -22,14 +22,36 @@
       CUTOFF 6
       REL_CUTOFF 10
     &END MGRID
+    @IF ${SOLVER-DIAG} == DIAG
+    &PRINT
+      &BAND_STRUCTURE
+        SAMPLE_IN_SCF
+        &KPOINT_SET
+          NPOINTS 1
+          SPECIAL_POINT 0.17 0.09 -0.03
+          SPECIAL_POINT 0.40 0.04 0.09
+        &END KPOINT_SET
+      &END BAND_STRUCTURE
+    &END PRINT
+    @ENDIF
     &QS
       EPS_DEFAULT 1.E-10
       METHOD GPW
     &END QS
     &SCF
-      EPS_DIIS 1.E-3
       EPS_SCF 1.E-12
       MAX_SCF 120
+      @IF ${SOLVER-DIAG} == OT
+      SCF_GUESS CORE
+      &OT
+        LINESEARCH NONE
+        MINIMIZER LBFGS
+        PRECONDITIONER FULL_S_INVERSE
+        STEPSIZE 1.0
+      &END OT
+      @ENDIF
+      @IF ${SOLVER-DIAG} == DIAG
+      EPS_DIIS 1.E-3
       &ADIIS
         VERBOSE T
       &END ADIIS
@@ -38,8 +60,9 @@
       &END DIAGONALIZATION
       &MIXING
         ALPHA 0.4
-        METHOD DIRECT_P_MIXING
+        METHOD BROYDEN_MIXING
       &END MIXING
+      @ENDIF
     &END SCF
     &XC
       &XC_FUNCTIONAL PBE

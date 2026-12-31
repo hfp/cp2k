@@ -173,6 +173,9 @@ CONTAINS
 #if defined(__ACE)
       flags = TRIM(flags)//" ace"
 #endif
+#if defined(__PROKYON)
+      flags = TRIM(flags)//" prokyon"
+#endif
 #if defined(__DEEPMD)
       flags = TRIM(flags)//" deepmd"
 #endif
@@ -224,9 +227,6 @@ CONTAINS
 #endif
 #if defined(__SPGLIB)
       flags = TRIM(flags)//" spglib"
-#endif
-#if defined(__ACCELERATE)
-      flags = TRIM(flags)//" accelerate"
 #endif
 #if defined(__MKL)
       flags = TRIM(flags)//" mkl"
@@ -302,14 +302,23 @@ CONTAINS
 #if defined(__NO_OFFLOAD_FFT)
       flags = TRIM(flags)//" no_offload_fft"
 #endif
+#if defined(__NO_OFFLOAD_ECP)
+      flags = TRIM(flags)//" no_offload_ecp"
+#endif
 #if defined(__NO_OFFLOAD_NNP)
       flags = TRIM(flags)//" no_offload_nnp"
+#endif
+#if defined(__NO_OFFLOAD_EWALD)
+      flags = TRIM(flags)//" no_offload_ewald"
 #endif
 #if defined(__OFFLOAD_PROFILING)
       flags = TRIM(flags)//" offload_profiling"
 #endif
 #if defined(__SPLA) && defined(__OFFLOAD_GEMM)
       flags = TRIM(flags)//" spla_gemm_offloading"
+#endif
+#if defined(__CUSOLVER) || defined(__CUSOLVERMP)
+      flags = TRIM(flags)//" cusolver"
 #endif
 #if defined(__CUSOLVERMP)
       flags = TRIM(flags)//" cusolvermp"
@@ -331,6 +340,9 @@ CONTAINS
 #endif
 #if defined(__LIBFCI)
       flags = TRIM(flags)//" libfci"
+#endif
+#if defined(__LIBFCI_ENSEMBLE)
+      flags = TRIM(flags)//" libfci_ensemble"
 #endif
 #if defined(__OFFLOAD_UNIFIED_MEMORY)
       flags = TRIM(flags)//" offload_unified_memory"

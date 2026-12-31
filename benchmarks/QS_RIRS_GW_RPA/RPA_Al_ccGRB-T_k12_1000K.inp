@@ -39,9 +39,9 @@
     &XC
       &WF_CORRELATION
         &RI_RS_RPA
-          &AUTO_RI
-          &END AUTO_RI
           &RI_RS
+            &AUTO_RI
+            &END AUTO_RI
             &GRID_OPTIMIZATION
             &END GRID_OPTIMIZATION
           &END RI_RS

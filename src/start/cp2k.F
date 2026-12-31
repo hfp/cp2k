@@ -41,8 +41,7 @@
 ! **************************************************************************************************
 PROGRAM cp2k
 
-   USE OMP_LIB,                         ONLY: omp_get_max_threads,&
-                                              omp_set_num_threads
+   USE OMP_LIB,                         ONLY: omp_set_num_threads
    USE cp2k_info,                       ONLY: compile_revision,&
                                               cp2k_flags,&
                                               cp2k_version,&
@@ -67,6 +66,9 @@ PROGRAM cp2k
                                               m_cpuid_name,&
                                               m_cpuid_static,&
                                               m_cpuid_vlen
+   USE message_passing,                 ONLY: mp_comm_type,&
+                                              mp_world_finalize,&
+                                              mp_world_init
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -78,8 +80,9 @@ PROGRAM cp2k
    CHARACTER(LEN=:), ALLOCATABLE        :: compiler_options_string
    INTEGER                              :: cpuid, cpuid_static, output_unit, l, i, var_set_sep, inp_var_idx
    INTEGER                              :: ierr, i_arg
-   LOGICAL                              :: check, usage, echo_input, command_line_error
+   LOGICAL                              :: check, usage, echo_input, command_line_error, info_only, is_source
    LOGICAL                              :: run_it, force_run, has_input, xml, print_version, print_license, shell_mode
+   TYPE(mp_comm_type)                   :: info_comm
    TYPE(section_type), POINTER          :: input_declaration
 
    NULLIFY (input_declaration)
@@ -167,26 +170,6 @@ PROGRAM cp2k
          CALL omp_set_num_threads(1)
       END IF
    END IF
-
-#ifdef __ACCELERATE
-   IF (omp_get_max_threads() > 1) THEN
-      BLOCK
-         CHARACTER(LEN=default_path_length) :: env_var
-         INTEGER :: veclib_max_threads, ierr
-         CALL get_environment_variable("VECLIB_MAXIMUM_THREADS", env_var, status=ierr)
-         veclib_max_threads = 0
-         IF (ierr == 0) THEN
-            READ (env_var, *) veclib_max_threads
-         END IF
-         IF (ierr == 1 .OR. (ierr == 0 .AND. veclib_max_threads > 1)) THEN
-            CALL cp_warn(__LOCATION__, &
-                         "macOS' Accelerate framework has its own threading enabled which may interfere"// &
-                         " with the OpenMP threading. You can disable the Accelerate threading by setting"// &
-                         " the environment variable VECLIB_MAXIMUM_THREADS=1")
-         END IF
-      END BLOCK
-   END IF
-#endif
 
    i_arg = 0
    arg_loop: DO WHILE (i_arg < COMMAND_ARGUMENT_COUNT())
@@ -293,13 +276,23 @@ PROGRAM cp2k
       command_line_error = .TRUE.
    END IF
 
-   CALL init_cp2k(init_mpi=.TRUE., ierr=ierr)
+   ! Help and version queries only need MPI to select a single output rank.
+   info_only = (usage .OR. print_version) .AND. .NOT. (command_line_error .OR. force_run .OR. &
+                                                       shell_mode .OR. check .OR. xml .OR. print_license)
+   IF (info_only) THEN
+      CALL mp_world_init(info_comm)
+      is_source = info_comm%is_source()
+      ierr = 0
+   ELSE
+      CALL init_cp2k(init_mpi=.TRUE., ierr=ierr)
+      IF (ierr == 0) is_source = default_para_env%is_source()
+   END IF
 
    IF (ierr == 0) THEN
       ! some first info concerning how to run CP2K
 
       IF (usage .OR. command_line_error) THEN
-         IF (default_para_env%is_source()) THEN
+         IF (is_source) THEN
             l = LEN_TRIM(command)
             WRITE (UNIT=output_unit, FMT="(/,(T2,A))") &
                TRIM(command)//" [-c|--check] [-e|--echo] [-h|--help]", &
@@ -336,7 +329,7 @@ PROGRAM cp2k
 
          ! write the version string
          IF (print_version) THEN
-            IF (default_para_env%is_source()) THEN
+            IF (is_source) THEN
                WRITE (output_unit, "(T2,A)") cp2k_version, &
                   "Source code revision "//TRIM(compile_revision), &
                   TRIM(cp2k_flags())
@@ -372,6 +365,9 @@ PROGRAM cp2k
             END IF
          END IF
 
+      END IF
+
+      IF (.NOT. command_line_error .AND. .NOT. info_only) THEN
          ! write the license
          IF (print_license) THEN
             IF (default_para_env%is_source()) THEN
@@ -419,7 +415,11 @@ PROGRAM cp2k
    END IF
 
    ! and the final cleanup
-   CALL finalize_cp2k(finalize_mpi=.TRUE., ierr=ierr)
+   IF (info_only) THEN
+      CALL mp_world_finalize()
+   ELSE
+      CALL finalize_cp2k(finalize_mpi=.TRUE., ierr=ierr)
+   END IF
    DEALLOCATE (initial_variables)
    CPASSERT(ierr == 0)
 

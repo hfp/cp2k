@@ -42,7 +42,7 @@ void cp_mpi_finalize(void);
 cp_mpi_comm_t cp_mpi_get_comm_world(void);
 
 /*******************************************************************************
- * \brief Returns MPI_COMM_WORLD.
+ * \brief Returns MPI_COMM_NULL.
  * \author Ole Schuett
  ******************************************************************************/
 cp_mpi_comm_t cp_mpi_get_comm_null(void);
@@ -109,6 +109,12 @@ int cp_mpi_cart_rank(const cp_mpi_comm_t comm, const int coords[]);
  ******************************************************************************/
 cp_mpi_comm_t cp_mpi_cart_sub(const cp_mpi_comm_t comm,
                               const int remain_dims[]);
+
+/*******************************************************************************
+ * \brief Wrapper around MPI_Comm_dup.
+ * \author Ole Schuett
+ ******************************************************************************/
+cp_mpi_comm_t cp_mpi_comm_dup(const cp_mpi_comm_t comm);
 
 /*******************************************************************************
  * \brief Wrapper around MPI_Comm_free.

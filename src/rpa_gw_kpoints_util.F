@@ -17,7 +17,6 @@ MODULE rpa_gw_kpoints_util
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_cfm_basic_linalg,             ONLY: cp_cfm_add_on_diag,&
                                               cp_cfm_get_diag,&
-                                              cp_cfm_scale_and_add_fm,&
                                               cp_cfm_uplo_to_full
    USE cp_cfm_cholesky,                 ONLY: cp_cfm_cholesky_decompose,&
                                               cp_cfm_cholesky_invert
@@ -30,8 +29,7 @@ MODULE rpa_gw_kpoints_util
                                               cp_cfm_release,&
                                               cp_cfm_set_all,&
                                               cp_cfm_to_cfm,&
-                                              cp_cfm_type,&
-                                              cp_fm_to_cfm
+                                              cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
         dbcsr_copy, dbcsr_create, dbcsr_deallocate_matrix, dbcsr_desymmetrize, dbcsr_filter, &
@@ -39,7 +37,7 @@ MODULE rpa_gw_kpoints_util
         dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_p_type, &
         dbcsr_release, dbcsr_set, dbcsr_transposed, dbcsr_type, dbcsr_type_no_symmetry
    USE cp_dbcsr_contrib,                ONLY: dbcsr_reserve_all_blocks
-   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
+   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_cfm,&
                                               copy_fm_to_dbcsr,&
                                               dbcsr_allocate_matrix_set
    USE cp_fm_basic_linalg,              ONLY: cp_fm_scale_and_add
@@ -49,7 +47,6 @@ MODULE rpa_gw_kpoints_util
                                               cp_fm_release,&
                                               cp_fm_set_all,&
                                               cp_fm_type
-   USE gw_utils_fm,                     ONLY: cfm_contract_ABA
    USE hfx_types,                       ONLY: hfx_release
    USE input_constants,                 ONLY: cholesky_off,&
                                               kp_weights_W_auto,&
@@ -63,13 +60,13 @@ MODULE rpa_gw_kpoints_util
                                               kpoint_env_type,&
                                               kpoint_type
    USE machine,                         ONLY: m_walltime
-   USE mathconstants,                   ONLY: gaussi,&
-                                              twopi,&
+   USE mathconstants,                   ONLY: twopi,&
                                               z_one,&
                                               z_zero
    USE mathlib,                         ONLY: invmat
    USE message_passing,                 ONLY: mp_para_env_type
-   USE parallel_gemm_api,               ONLY: parallel_gemm
+   USE parallel_gemm_api,               ONLY: cfm_contract_ABA,&
+                                              parallel_gemm
    USE particle_types,                  ONLY: particle_type
    USE qs_band_structure,               ONLY: calculate_kpoints_for_bs
    USE qs_environment_types,            ONLY: get_qs_env,&
@@ -355,25 +352,14 @@ CONTAINS
 
       INTEGER                                            :: handle, jkp
       TYPE(cp_cfm_type)                                  :: cfm_dummy
-      TYPE(cp_fm_type)                                   :: fm_mat_work
-      TYPE(dbcsr_type), POINTER                          :: mat_P_omega_im, mat_P_omega_re
 
       CALL timeset(routineN, handle)
-
-      CALL cp_fm_create(fm_mat_work, cfm_mat_RI_global_work%matrix_struct)
 
       DO jkp = 1, nkp
          IF (ikp_local == -1 .AND. jkp /= ikp) CYCLE
 
-         mat_P_omega_re => mat_P_omega_kp(1, jkp)%matrix
-         CALL cp_fm_set_all(fm_mat_work, 0.0_dp)
-         CALL copy_dbcsr_to_fm(mat_P_omega_re, fm_mat_work)
-         CALL cp_fm_to_cfm(msourcer=fm_mat_work, mtarget=cfm_mat_RI_global_work)
-
-         mat_P_omega_im => mat_P_omega_kp(2, jkp)%matrix
-         CALL cp_fm_set_all(fm_mat_work, 0.0_dp)
-         CALL copy_dbcsr_to_fm(mat_P_omega_im, fm_mat_work)
-         CALL cp_cfm_scale_and_add_fm(z_one, cfm_mat_RI_global_work, gaussi, fm_mat_work)
+         CALL copy_dbcsr_to_cfm(mat_P_omega_kp(1, jkp)%matrix, mat_P_omega_kp(2, jkp)%matrix, &
+                                cfm_mat_RI_global_work)
 
          IF (ikp_local /= -1) CALL para_env%sync()
 
@@ -386,7 +372,6 @@ CONTAINS
          IF (ikp_local /= -1) CALL para_env%sync()
       END DO
 
-      CALL cp_fm_release(fm_mat_work)
       CALL para_env%sync()
 
       CALL timestop(handle)
@@ -533,8 +518,9 @@ CONTAINS
       CALL dbcsr_iterator_start(iter, mat_P_omega(1)%matrix)
       DO WHILE (dbcsr_iterator_blocks_left(iter))
          CALL dbcsr_iterator_next_block(iter, row, col, data_block)
+         ! Keep the same images as compute_v_transl and compute_weight_re_im.
          CALL minimum_image_weights(particle_set(row)%r, particle_set(col)%r, &
-                                    cell, index_to_cell_P, weights)
+                                    cell, index_to_cell_P, weights, use_stable_pbc=.FALSE.)
          ! Keep the Gamma block unchanged until its contributions to all other images are copied.
          DO i_cell = num_cells_P, 1, -1
             CALL dbcsr_get_block_p(matrix=mat_P_omega(i_cell)%matrix, row=row, col=col, &
@@ -1174,7 +1160,7 @@ CONTAINS
 
             DO ispin = 1, nspins
 
-               ev => kpoints_Sigma%kp_env(ikp)%kpoint_env%mos(ispin)%eigenvalues
+               ev => kpoints_Sigma%kp_env(ikp)%mos(ispin)%eigenvalues
 
                Eigenval_kp(:, ikp, ispin) = ev(:)
 
@@ -1242,7 +1228,6 @@ CONTAINS
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_cfm_type)                                  :: cksmat, cmos, csmat, cwork
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct
-      TYPE(cp_fm_type)                                   :: fm_work
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_s, matrix_s_desymm
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: mat_ks_kp, mat_s_kp
       TYPE(dft_control_type), POINTER                    :: dft_control
@@ -1294,13 +1279,12 @@ CONTAINS
 
       CALL get_kpoint_info(kpoints, nkp=nkp)
 
-      matrix_struct => kpoints%kp_env(1)%kpoint_env%wmat(1, 1)%matrix_struct
+      matrix_struct => kpoints%kp_env(1)%density_struct
 
       CALL cp_cfm_create(cksmat, matrix_struct)
       CALL cp_cfm_create(csmat, matrix_struct)
       CALL cp_cfm_create(cmos, matrix_struct)
       CALL cp_cfm_create(cwork, matrix_struct)
-      CALL cp_fm_create(fm_work, matrix_struct)
 
       nspins = dft_control%nspins
 
@@ -1316,20 +1300,12 @@ CONTAINS
 
          DO ikp = 1, nkp
 
-            CALL copy_dbcsr_to_fm(mat_ks_kp(ikp, 1)%matrix, kpoints%kp_env(ikp)%kpoint_env%wmat(1, ispin))
-            CALL cp_cfm_scale_and_add_fm(z_zero, cksmat, z_one, kpoints%kp_env(ikp)%kpoint_env%wmat(1, ispin))
+            CALL copy_dbcsr_to_cfm(mat_ks_kp(ikp, 1)%matrix, mat_ks_kp(ikp, 2)%matrix, cksmat)
+            CALL copy_dbcsr_to_cfm(mat_s_kp(ikp, 1)%matrix, mat_s_kp(ikp, 2)%matrix, csmat)
 
-            CALL copy_dbcsr_to_fm(mat_ks_kp(ikp, 2)%matrix, kpoints%kp_env(ikp)%kpoint_env%wmat(2, ispin))
-            CALL cp_cfm_scale_and_add_fm(z_one, cksmat, gaussi, kpoints%kp_env(ikp)%kpoint_env%wmat(2, ispin))
-
-            CALL copy_dbcsr_to_fm(mat_s_kp(ikp, 1)%matrix, fm_work)
-            CALL cp_cfm_scale_and_add_fm(z_zero, csmat, z_one, fm_work)
-
-            CALL copy_dbcsr_to_fm(mat_s_kp(ikp, 2)%matrix, fm_work)
-            CALL cp_cfm_scale_and_add_fm(z_one, csmat, gaussi, fm_work)
-
-            kp => kpoints%kp_env(ikp)%kpoint_env
-
+            kp => kpoints%kp_env(ikp)
+            ! Keep the operator for the self-energy projection before the eigensolver overwrites it.
+            CALL cp_cfm_to_cfm(cksmat, kp%cwmat(ispin))
             CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues)
 
             IF (scf_env%cholesky_method == cholesky_off .OR. &
@@ -1368,7 +1344,6 @@ CONTAINS
       CALL cp_cfm_release(csmat)
       CALL cp_cfm_release(cwork)
       CALL cp_cfm_release(cmos)
-      CALL cp_fm_release(fm_work)
 
       CALL timestop(handle)
 

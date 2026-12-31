@@ -36,8 +36,9 @@ MODULE qs_force
    USE hfx_exx,                         ONLY: calculate_exx
    USE input_constants,                 ONLY: &
         do_method_gapw, do_method_gapw_xc, do_method_gpw, do_method_lrigpw, do_method_ofgpw, &
-        do_method_rigpw, plus_u_lowdin, plus_u_tensorial, ri_mp2_laplace, ri_mp2_method_gpw, &
-        ri_rpa_method_gpw, smeagol_runtype_emtransport
+        do_method_rigpw, mp2_method_direct, mp2_method_gpw, mp2_ri_optimize_basis, plus_u_lowdin, &
+        plus_u_tensorial, ri_mp2_laplace, ri_mp2_method_gpw, ri_rpa_method_gpw, ri_rs_rpa_method, &
+        smeagol_runtype_emtransport
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
                                               section_vals_type,&
@@ -65,13 +66,15 @@ MODULE qs_force
                                               replicate_qs_force,&
                                               zero_qs_force
    USE qs_ks_methods,                   ONLY: qs_ks_update_qs_env
-   USE qs_ks_types,                     ONLY: qs_ks_env_type,&
+   USE qs_ks_types,                     ONLY: get_ks_env,&
+                                              qs_ks_env_type,&
                                               set_ks_env
    USE qs_rho_types,                    ONLY: qs_rho_get,&
                                               qs_rho_type
    USE qs_scf_post_scf,                 ONLY: qs_scf_compute_properties
    USE qs_subsys_types,                 ONLY: qs_subsys_set,&
                                               qs_subsys_type
+   USE qs_upf_inverse_types,            ONLY: qs_upf_inverse_scf_type
    USE ri_environment_methods,          ONLY: build_ri_matrices
    USE rt_propagation_forces,           ONLY: calc_c_mat_force,&
                                               rt_admm_force
@@ -143,7 +146,8 @@ CONTAINS
       INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_of_kind, kind_of, natom_of_kind
       LOGICAL :: do_admm, do_exx, do_gw, do_im_time, do_kpoints, has_unit_metric, &
          kp_hubbard_forces, omit_headers, perform_ec, reuse_hfx
-      REAL(dp)                                           :: dummy_real, dummy_real2(2)
+      REAL(dp)                                           :: dummy_real, dummy_real2(2), &
+                                                            hartree_measure
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
       TYPE(cell_type), POINTER                           :: cell
       TYPE(cp_logger_type), POINTER                      :: logger
@@ -159,6 +163,7 @@ CONTAINS
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(qs_rho_type), POINTER                         :: rho
       TYPE(qs_subsys_type), POINTER                      :: subsys
+      TYPE(qs_upf_inverse_scf_type), POINTER             :: inverse
       TYPE(section_vals_type), POINTER                   :: hfx_sections, print_section
       TYPE(virial_type), POINTER                         :: virial
 
@@ -353,9 +358,23 @@ CONTAINS
       IF (ASSOCIATED(qs_env%mp2_env)) THEN
          NULLIFY (energy)
          CALL get_qs_env(qs_env, energy=energy)
-         CALL qs_scf_compute_properties(qs_env, wf_type='MP2   ', do_mp2=.TRUE.)
-         CALL qs_ks_update_qs_env(qs_env, just_energy=.TRUE.)
-         energy%total = energy%total + energy%mp2
+         SELECT CASE (qs_env%mp2_env%method)
+         CASE (mp2_method_direct, mp2_method_gpw, mp2_ri_optimize_basis, ri_mp2_laplace, &
+               ri_mp2_method_gpw, ri_rpa_method_gpw)
+            CALL qs_scf_compute_properties(qs_env, wf_type='MP2   ', do_mp2=.TRUE.)
+            CALL qs_ks_update_qs_env(qs_env, just_energy=.TRUE.)
+            energy%total = energy%total + energy%mp2
+         CASE (ri_rs_rpa_method)
+            ! forces and stress of E^DFT; qs_energies added those of E^EXX + E_c^RPA - E^xc
+            CALL qs_ks_update_qs_env(qs_env, calculate_forces=.TRUE.)
+            ! the RPA total energy does not contain E^xc (nor its diagonal term of the stress);
+            ! with GAPW, E^xc includes the one-centre xc energy exc1
+            energy%total = energy%total - energy%exc - energy%exc1 + energy%mp2
+            energy%exc = 0.0_dp
+            energy%exc1 = 0.0_dp
+         CASE DEFAULT
+            CPABORT("Unknown MP2 method")
+         END SELECT
 
          IF ((qs_env%mp2_env%method == ri_mp2_method_gpw .OR. qs_env%mp2_env%method == ri_mp2_laplace .OR. &
               qs_env%mp2_env%method == ri_rpa_method_gpw) &
@@ -457,11 +476,18 @@ CONTAINS
                   energy%exc_aux_fit = ec_env%exc_aux_fit
                END IF
             END IF
+            hartree_measure = 2.0_dp*(energy%hartree + energy%sccs_pol)
+            CALL get_qs_env(qs_env, ks_env=ks_env)
+            CALL get_ks_env(ks_env, upf_inverse=inverse)
+            IF (ASSOCIATED(inverse)) THEN
+               ! The complete inverse Coulomb response already differentiates its Fourier measure.
+               IF (ASSOCIATED(inverse%coulomb)) hartree_measure = 0.0_dp
+            END IF
             DO i = 1, 3
                virial%pv_ehartree(i, i) = virial%pv_ehartree(i, i) &
-                                          - 2.0_dp*(energy%hartree + energy%sccs_pol)
+                                          - hartree_measure
                virial%pv_virial(i, i) = virial%pv_virial(i, i) - energy%exc &
-                                        - 2.0_dp*(energy%hartree + energy%sccs_pol)
+                                        - hartree_measure
                virial%pv_exc(i, i) = virial%pv_exc(i, i) - energy%exc
                IF (dft_control%do_admm) THEN
                   virial%pv_exc(i, i) = virial%pv_exc(i, i) - energy%exc_aux_fit
@@ -622,7 +648,6 @@ CONTAINS
                   iatom, ikind, "        efield", qs_force(ikind)%efield(1:3, i), &
                   iatom, ikind, "           eev", qs_force(ikind)%eev(1:3, i), &
                   iatom, ikind, "   mp2_non_sep", qs_force(ikind)%mp2_non_sep(1:3, i), &
-                  iatom, ikind, "   tensorial_u", qs_force(ikind)%tensorial_u(1:3, i), &
                   iatom, ikind, "         total", qs_force(ikind)%total(1:3, i)
                grand_total(1:3) = grand_total(1:3) + qs_force(ikind)%total(1:3, i)
             END DO
@@ -654,7 +679,6 @@ CONTAINS
                   iatom, ikind, "        efield", qs_force(ikind)%efield(1:3, i), &
                   iatom, ikind, "           eev", qs_force(ikind)%eev(1:3, i), &
                   iatom, ikind, "   mp2_non_sep", qs_force(ikind)%mp2_non_sep(1:3, i), &
-                  iatom, ikind, "   tensorial_u", qs_force(ikind)%tensorial_u(1:3, i), &
                   iatom, ikind, "         total", qs_force(ikind)%total(1:3, i)
                grand_total(1:3) = grand_total(1:3) + qs_force(ikind)%total(1:3, i)
             END DO
@@ -685,7 +709,6 @@ CONTAINS
                   iatom, ikind, "       ch_pulay", qs_force(ikind)%ch_pulay(1:3, i), &
                   iatom, ikind, "        fock_4c", qs_force(ikind)%fock_4c(1:3, i), &
                   iatom, ikind, "   mp2_non_sep", qs_force(ikind)%mp2_non_sep(1:3, i), &
-                  iatom, ikind, "   tensorial_u", qs_force(ikind)%tensorial_u(1:3, i), &
                   iatom, ikind, "          total", qs_force(ikind)%total(1:3, i)
                grand_total(1:3) = grand_total(1:3) + qs_force(ikind)%total(1:3, i)
             END DO

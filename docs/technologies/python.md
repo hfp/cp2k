@@ -1,6 +1,8 @@
 # Python interface
 
-![pycp2k](../_static/pycp2k_logo_400.png)
+![pycp2k](../_static/pycp2k_logo_400.png){align=center}
+
+[![pypi][pypi-badge]][pypi-link] [![conda-forge][conda-badge]][conda-link]
 
 This package calls the C API of `libcp2k` in the Python process using `ctypes`. It does not start
 `cp2k` or `cp2k_shell`, parse energy/force output, or require Cython. NumPy is the only required
@@ -13,6 +15,13 @@ implementations. The default `CP2K` class remains fully in-process.
 
 The optional AiiDA workflow helper described below is a separate job-management layer: it uses the
 existing AiiDA CP2K executable plugin, not the in-process calculator.
+
+```{contents} Table of Contents
+---
+depth: 1
+local:
+---
+```
 
 ## Migrating from the original pycp2k
 
@@ -686,3 +695,8 @@ python /path/to/cp2k/python/examples/compare_ase.py \
 For typical DFT jobs, electronic-structure work can dominate interface overhead. The direct
 interface primarily adds embedding and communicator control; the shell backend remains useful when
 process isolation and executable-based deployment are preferred.
+
+[conda-badge]: https://img.shields.io/conda/v/conda-forge/pycp2k
+[conda-link]: https://anaconda.org/channels/conda-forge/packages/pycp2k/overview
+[pypi-badge]: https://img.shields.io/pypi/v/pycp2k
+[pypi-link]: https://pypi.org/project/pycp2k/

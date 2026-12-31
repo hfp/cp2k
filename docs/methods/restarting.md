@@ -14,6 +14,13 @@ new calculations. This guide explains how to produce and utilize two major types
 Other specialized functionalities may also define their custom restart files, which are not covered
 by this guide. Refer to the dedicated documentation and input section for those cases.
 
+```{contents} Table of Contents
+---
+depth: 3
+local:
+---
+```
+
 ## Prerequisites
 
 ### File forms
@@ -40,7 +47,14 @@ $ file ./project-RESTART.wfn
 /path/to/project-RESTART.wfn: SIMH tape data
 ```
 
-### Iteration levels in CP2K
+### Printkey and iteration levels
+
+A section of the [first calculation](../getting-started/first-calculation.md#printing-information)
+page introduces the concept of **printkeys**, which is revisited to explain **iteration levels**. To
+control the output of information or properties, often printkeys are used; recall that a printkey is
+a section that has a default value that says at which print level to start printing the
+corresponding values, and keywords to control their output. Normally printkeys are kept together in
+a `PRINT` section.
 
 Many methods use an iterative procedure to obtain the results, which may be nested into layers; for
 example, when using Quickstep KS-DFT for a geometry optimization task, the optimizer refreshes the
@@ -48,23 +62,37 @@ geometry with the energy and gradient (force) information in a step-by-step mann
 evaluating energy and gradient with KS-DFT requires several SCF cycles of updating the wavefunction.
 
 In CP2K, **iteration levels** are used to manage layers of iterative procedures and control the
-frequency of printing output files. The names and descriptions of iteration levels can be found in
-the input reference under any section named `EACH`, such as `QS_SCF` for the SCF cycles in Quickstep
-module, `GEO_OPT` for the steps of fixed-cell geometry optimization, `CELL_OPT` for those of cell
-optimization, `MD` for timesteps of molecular dynamics, etc. So for `GEO_OPT`, a value of 1 set in
-the `EACH` section means printing once every 1 step of geometry optimization, 5 means once every 5
-steps, and a non-positive integer means no printing at all. Different `EACH` sections can have
-different default values for each iteration level, as can be checked in the input reference.
+frequency of printing output files for printkeys. During the calculations CP2K keeps a global stack
+of iteration levels consisting of a set of integers that keep track which iteration one is doing at
+that moment. The names and descriptions of iteration levels can be found in the input reference for
+any printkey under a section named `EACH`, such as `QS_SCF` for the SCF cycles in Quickstep module,
+`GEO_OPT` for the steps of fixed-cell geometry optimization, `CELL_OPT` for those of cell-relaxed
+optimization, `MD` for timesteps of molecular dynamics, etc.
 
-The presence of iteration levels depends primarily, but not solely, on the type of current task as
-specified by [GLOBAL/RUN_TYPE](#CP2K_INPUT.GLOBAL.RUN_TYPE); for instance, a `GEO_OPT` task may
-target a local minimum or a saddle point, the latter of which has the `ROT_OPT` iteration level as
-defined by the dimer method in addition to the `GEO_OPT` level. To understand what iteration levels
-are involved, adjust [ITER_LEVEL_VERBOSITY](#CP2K_INPUT.GLOBAL.ITER_LEVEL_VERBOSITY). The `EACH`
-sections will ignore iteration levels not present in the current task even if specified. Also, while
-the control of output files uses input sections with the `EACH` section, non-default settings of
-`EACH` are only meaningful when the output is actually available *during* iterations; some like the
-[FINAL_STRUCTURE](#CP2K_INPUT.MOTION.PRINT.FINAL_STRUCTURE) are only meant for a finished iteration.
+The exact meaning of each iteration level depends on the [RUN_TYPE](#CP2K_INPUT.GLOBAL.RUN_TYPE).
+For example, when doing an MD with the QS method, an iteration level of 1_4_5 means that the program
+is doing the 5th SCF step of the 4th MD step, whereas 1_9 means the we are at the 9th MD step
+(outside the SCF loop). The first 1 is a root iteration level that stays always 1 during a normal
+run. The iteration level will be used in the output filename of the printkeys. To understand what
+iteration levels are involved in a certain task, set `NOTICE` or `STACK` for the keyword
+[GLOBAL/ITER_LEVEL_VERBOSITY](#CP2K_INPUT.GLOBAL.ITER_LEVEL_VERBOSITY).
+
+With these in mind, some crucial settings in a printkey can be explained.
+
+- The `EACH` section: How often this proprety is printed. A value of 1 set for an iteration level
+  means printing once every 1 step, 5 means once every 5 steps, and a non-positive integer means no
+  printing at all. It will ignore iteration levels not present in the current task even if specified
+  such as `GEO_OPT` in a MD task; different printkeys can have different default `EACH` values as
+  can be checked in the input reference. Also, note that non-default settings of `EACH` are only
+  meaningful when the output is actually available *during* iterations; some information or property
+  are only meant for an iteration level that is about to start or has just finished.
+- The `COMMON_ITERATION_LEVELS` keyword: How many iterations levels should be written in the same
+  file (no extra information about the actual iteration level is written to the file). If it is 0
+  then all iterations go to different files. If it is 1 then an iteration goes to the same file: for
+  example, when doing an MD task and the printkey in question controls an SCF property, then each MD
+  step goes to a separate file but different SCF steps are in the same file.
+- The `ADD_LAST` keyword: How to handle the last iteration. This is treated separately, meaning that
+  setting 0 to an iteration level in `EACH` might still print the last iteration.
 
 ## Motion restart
 
@@ -198,6 +226,24 @@ If a restarted run keeps the original `PROJECT_NAME` and is under the same direc
 original output files in place, be careful that new outputs may either be appended to the end of the
 existing files, or overwriting the files from the start; manual backups in other directories can
 prevent accidental data loss or unintentional concatenation.
+
+### Notes about centered coordinates
+
+If [CENTER_COORDINATES](#CP2K_INPUT.FORCE_EVAL.SUBSYS.TOPOLOGY.CENTER_COORDINATES) is active, the
+system is shifted when the coordinates are read at program start. The shift is obtained from the
+bounding box of the atomic coordinates: the midpoint between the smallest and the largest coordinate
+along each axis is moved to the centering point. It therefore changes whenever the outermost atoms
+move. The motion restart file stores the centered coordinates with the centering switched off, so a
+restarted run continues at exactly the same position. Be careful when a run is continued in another
+way, e.g. from a new input with coordinates taken from a trajectory: centering again places the
+system at a slightly different position.
+
+With GPW and GAPW the total energy depends slightly on the position of the atoms relative to the
+real-space grid. A run that is centered again therefore gives a different energy than the original
+run. For the same reason, structures that are centered independently, e.g. the intermediates of a
+reaction on a slab, are shifted differently with respect to the grid and their energies are not
+strictly comparable. Keep the same origin for all calculations whose energies are compared. The size
+of the effect decreases with increasing [CUTOFF](#CP2K_INPUT.FORCE_EVAL.DFT.MGRID.CUTOFF).
 
 ## Wavefunction restart
 
@@ -390,15 +436,43 @@ The CP2K test suite includes k-point restart tests in `tests/QS/regtest-kp-1/`.
 
 ### Harris Chain
 
-The Harris functional converts a k-point wavefunction into a gamma-point wavefunction, enabling
-k-point-converged densities to seed gamma-point calculations. The three-step chain is: `k-point SCF`
-→ `k-point Harris functional` → `gamma-point DFT`.
+The Harris functional approximates the energy of an expensive SCF calculation from the density of a
+cheaper one. The SCF iterations are done only in the cheap calculation, and the expensive settings
+are used just once afterwards. There are two uses, which can be combined:
 
-**Step 1: K-point SCF** — generates `{PROJECT}-1_0.kp`:
+| Purpose          | SCF calculation  | Harris functional (one evaluation) |
+| ---------------- | ---------------- | ---------------------------------- |
+| Dense k-points   | Gamma point only | dense k-point mesh                 |
+| Larger basis set | small basis set  | large basis set                    |
+
+In these two examples, the energy error becomes much smaller:
+
+| Example (PBE)                                     | SCF only            | With the Harris functional |
+| ------------------------------------------------- | ------------------- | -------------------------- |
+| Diamond, 64 atoms: Gamma point → `3x3x3` k-points | 86 meV per atom     | 0.2 meV per atom           |
+| Water, 32 molecules: DZVP → TZV2P basis set       | 43 meV per molecule | 0.5 meV per molecule       |
+
+The table shows absolute errors against an SCF calculation with the dense k-point mesh or the large
+basis set; the Harris energy can also be too low. The error is small only if the density of the
+cheap SCF calculation is already close to the density of the expensive one. For the k-points, use a
+large cell. For the basis set, start from DZVP rather than from a minimal basis set such as SZV.
+
+The example below shows the use for k-points. There are three steps:
+
+| Step         | Calculation type  | k-points         | SCF iterations                   | Result                               |
+| ------------ | ----------------- | ---------------- | -------------------------------- | ------------------------------------ |
+| 1            | SCF               | Gamma point only | many, but each is cheap          | electron density                     |
+| 2            | Harris functional | dense mesh       | none, uses the density of step 1 | energy with k-points                 |
+| 3 (optional) | SCF               | dense mesh       | often fewer, starts from step 2  | self-consistent energy with k-points |
+
+If the accuracy of step 2 is sufficient, step 3 is not needed. For the 64 atoms of diamond on 8 MPI
+ranks, steps 1 and 2 take 7 s, and an SCF calculation with k-points takes 26 s.
+
+**Step 1: Gamma-point SCF** (much cheaper than an SCF with a dense k-point mesh):
 
 ```none
 &GLOBAL
-  PROJECT Carbon
+  PROJECT Carbon_gamma
   RUN_TYPE ENERGY
 &END GLOBAL
 
@@ -406,11 +480,6 @@ k-point-converged densities to seed gamma-point calculations. The three-step cha
   &DFT
     BASIS_SET_FILE_NAME BASIS_SET
     POTENTIAL_FILE_NAME GTH_POTENTIALS
-    &KPOINTS
-      FULL_GRID ON
-      SCHEME MONKHORST-PACK 2 2 2
-      SYMMETRY ON
-    &END KPOINTS
     &SCF
       SCF_GUESS ATOMIC
       &PRINT
@@ -419,7 +488,7 @@ k-point-converged densities to seed gamma-point calculations. The three-step cha
       &END PRINT
     &END SCF
     &XC
-      &XC_FUNCTIONAL PADE
+      &XC_FUNCTIONAL PBE
       &END XC_FUNCTIONAL
     &END XC
   &END DFT
@@ -436,14 +505,13 @@ k-point-converged densities to seed gamma-point calculations. The three-step cha
 &END FORCE_EVAL
 ```
 
-This generates `Carbon-1_0.kp`.
+This generates `Carbon_gamma-RESTART.wfn`.
 
-**Step 2: Harris functional with k-points** — reads the `.kp` file and writes a gamma-point
-wavefunction to `{PROJECT}-Harris-1_0.kp` via `HARRIS_OUTPUT_WFN`:
+**Step 2: Harris functional with k-points** (one evaluation, no SCF iterations with k-points):
 
 ```none
 &GLOBAL
-  PROJECT Carbon
+  PROJECT Carbon_harris
   RUN_TYPE ENERGY
 &END GLOBAL
 
@@ -451,10 +519,10 @@ wavefunction to `{PROJECT}-Harris-1_0.kp` via `HARRIS_OUTPUT_WFN`:
   &DFT
     BASIS_SET_FILE_NAME BASIS_SET
     POTENTIAL_FILE_NAME GTH_POTENTIALS
-    WFN_RESTART_FILE_NAME ./Carbon-1_0.kp
+    WFN_RESTART_FILE_NAME ./Carbon_gamma-RESTART.wfn
     &ENERGY_CORRECTION
       ENERGY_FUNCTIONAL HARRIS
-      HARRIS_BASIS HARRIS
+      HARRIS_BASIS ORBITAL
       &KPOINTS
         FULL_GRID ON
         SCHEME MONKHORST-PACK 2 2 2
@@ -473,38 +541,33 @@ wavefunction to `{PROJECT}-Harris-1_0.kp` via `HARRIS_OUTPUT_WFN`:
       SCF_GUESS RESTART
       &PRINT
         &RESTART OFF
-      &END RESTART
-    &END PRINT
+        &END RESTART
+      &END PRINT
+    &END SCF
     &XC
-      &XC_FUNCTIONAL PADE
+      &XC_FUNCTIONAL PBE
       &END XC_FUNCTIONAL
     &END XC
   &END DFT
   &SUBSYS
     &KIND C
       BASIS_SET ORB DZVP-GTH-PADE
-      BASIS_SET HARRIS SZV-GTH-PADE
       POTENTIAL GTH-PADE-q4
     &END KIND
   &END SUBSYS
 &END FORCE_EVAL
 ```
 
-Key points:
+- The `KPOINTS` section is inside `ENERGY_CORRECTION`, not directly in `DFT`.
+- The energy with k-points is printed as `Etotal Harris Functional`.
+- `HARRIS_OUTPUT_WFN` writes `Carbon_harris-Harris-1_0.kp`. It is only needed for step 3.
+- Steps 1 and 2 can also be one run: use `SCF_GUESS ATOMIC` in this input and skip step 1.
 
-- `ENERGY_CORRECTION` + `ENERGY_FUNCTIONAL HARRIS` enables the Harris functional
-- `HARRIS_BASIS HARRIS` uses the smaller Harris basis set
-- `KPOINTS` in `ENERGY_CORRECTION` must match the step 1 grid
-- `HARRIS_OUTPUT_WFN` writes `{PROJECT}-Harris-1_0.kp`
-- The `KIND` section needs both the orbital and the `HARRIS` basis set
-
-This generates `Carbon-Harris-1_0.kp`.
-
-**Step 3: Gamma-point DFT** — reads the Harris wavefunction and optionally writes a `.wfn` file:
+**Step 3 (optional): k-point SCF** (starts from the density matrix of step 2):
 
 ```none
 &GLOBAL
-  PROJECT Carbon_gamma
+  PROJECT Carbon_kpoints
   RUN_TYPE ENERGY
 &END GLOBAL
 
@@ -512,15 +575,17 @@ This generates `Carbon-Harris-1_0.kp`.
   &DFT
     BASIS_SET_FILE_NAME BASIS_SET
     POTENTIAL_FILE_NAME GTH_POTENTIALS
-    WFN_RESTART_FILE_NAME ./Carbon-Harris-1_0.kp
+    WFN_RESTART_FILE_NAME ./Carbon_harris-Harris-1_0.kp
+    &KPOINTS
+      FULL_GRID ON
+      SCHEME MONKHORST-PACK 2 2 2
+      SYMMETRY ON
+    &END KPOINTS
     &SCF
       SCF_GUESS RESTART
-      &PRINT
-        &RESTART ON
-      &END RESTART
-    &END PRINT
+    &END SCF
     &XC
-      &XC_FUNCTIONAL PADE
+      &XC_FUNCTIONAL PBE
       &END XC_FUNCTIONAL
     &END XC
   &END DFT
@@ -533,12 +598,20 @@ This generates `Carbon-Harris-1_0.kp`.
 &END FORCE_EVAL
 ```
 
-- No `KPOINTS` section — this is a gamma-point calculation
-- `&RESTART ON` writes `Carbon_gamma-RESTART.wfn`
+To change to a larger basis set in step 2, set `HARRIS_BASIS HARRIS` and give the large basis set as
+`BASIS_SET HARRIS` in the `KIND` section, next to the small one in `BASIS_SET ORB`. Both basis sets
+use the same `POTENTIAL`. Step 3 must then use the large basis set as `BASIS_SET ORB`. If only the
+basis set changes, omit `KPOINTS` and `HARRIS_OUTPUT_WFN`: without k-points, CP2K does not write a
+restart file for step 3.
 
-The CP2K test suite includes these Harris chain tests in `tests/QS/regtest-harris-kp/`
-(`cc_kp_01.inp`, `cc_kp_02.inp`, `cc_kp_03.inp`) which demonstrate the three-step k-point restart
-process.
+Limitations:
+
+- Step 1 cannot be a k-point SCF, and step 2 does not work with `METHOD GAPW` or `GAPW_XC`. In these
+  cases CP2K stops with an error message.
+
+The regtests `cc_kp_01.inp`, `cc_kp_02.inp` and `cc_kp_03.inp` in `tests/QS/regtest-harris-kp/` run
+such a chain. They only test the restart files and use a `HARRIS` basis set that is smaller than the
+one of step 1, which is not useful for real calculations.
 
 ### Band and NEB Calculations
 

@@ -12,9 +12,9 @@ MODULE qs_tensors
    USE OMP_LIB,                         ONLY: omp_get_max_threads,&
                                               omp_get_num_threads,&
                                               omp_get_thread_num
-   USE ai_contraction,                  ONLY: block_add
-   USE ai_contraction_sphi,             ONLY: ab_contract,&
-                                              abc_contract_xsmm
+   USE ai_contraction,                  ONLY: ab_contract,&
+                                              abc_contract_xsmm,&
+                                              block_add
    USE atomic_kind_types,               ONLY: atomic_kind_type
    USE basis_set_types,                 ONLY: get_gto_basis_set,&
                                               gto_basis_set_p_type,&
@@ -39,7 +39,8 @@ MODULE qs_tensors
                                               dbcsr_type,&
                                               dbcsr_type_antisymmetric,&
                                               dbcsr_type_no_symmetry
-   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
+   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl,&
+                                              dbcsr_nbl_pattern_type
    USE dbt_api,                         ONLY: &
         dbt_blk_sizes, dbt_clear, dbt_copy, dbt_create, dbt_destroy, dbt_filter, dbt_get_block, &
         dbt_get_info, dbt_get_num_blocks, dbt_get_nze_total, dbt_iterator_next_block, &
@@ -132,9 +133,10 @@ CONTAINS
 !> \param molecular ...
 !> \param dist_2d optionally a custom 2d distribution
 !> \param pot_to_rad which radius (1 for i, 2 for j) should be adapted to incorporate potential
+!> \param max_distance Optional upper bound on the pair distance in the fitting domain.
 ! **************************************************************************************************
    SUBROUTINE build_2c_neighbor_lists(ij_list, basis_i, basis_j, potential_parameter, name, qs_env, &
-                                      sym_ij, molecular, dist_2d, pot_to_rad)
+                                      sym_ij, molecular, dist_2d, pot_to_rad, max_distance)
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
          POINTER                                         :: ij_list
       TYPE(gto_basis_set_p_type), DIMENSION(:)           :: basis_i, basis_j
@@ -144,6 +146,7 @@ CONTAINS
       LOGICAL, INTENT(IN), OPTIONAL                      :: sym_ij, molecular
       TYPE(distribution_2d_type), OPTIONAL, POINTER      :: dist_2d
       INTEGER, INTENT(IN), OPTIONAL                      :: pot_to_rad
+      REAL(dp), INTENT(IN), OPTIONAL                     :: max_distance
 
       INTEGER                                            :: ikind, nkind, pot_to_rad_prv
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: i_present, j_present
@@ -238,6 +241,11 @@ CONTAINS
 
       ALLOCATE (pair_radius(nkind, nkind), SOURCE=0.0_dp)
       CALL pair_radius_setup(i_present, j_present, i_radius, j_radius, pair_radius)
+      IF (PRESENT(max_distance)) THEN
+         ! The pair test is strict, whereas the RI fitting domain includes the boundary.
+         CPASSERT(max_distance >= 0.0_dp)
+         pair_radius = MIN(pair_radius, NEAREST(max_distance, 1.0_dp))
+      END IF
 
       ALLOCATE (atom2d(nkind))
 
@@ -266,11 +274,12 @@ CONTAINS
 !> \param molecular ??? not tested
 !> \param op_pos ...
 !> \param own_dist ...
+!> \param max_jk_distance Optional upper bound on the j-k fitting distance.
 ! **************************************************************************************************
    SUBROUTINE build_3c_neighbor_lists(ijk_list, basis_i, basis_j, basis_k, &
                                       dist_3d, potential_parameter, name, qs_env, &
                                       sym_ij, sym_jk, sym_ik, molecular, op_pos, &
-                                      own_dist)
+                                      own_dist, max_jk_distance)
       TYPE(neighbor_list_3c_type), INTENT(OUT)           :: ijk_list
       TYPE(gto_basis_set_p_type), DIMENSION(:)           :: basis_i, basis_j, basis_k
       TYPE(distribution_3d_type), INTENT(IN)             :: dist_3d
@@ -280,6 +289,7 @@ CONTAINS
       LOGICAL, INTENT(IN), OPTIONAL                      :: sym_ij, sym_jk, sym_ik, molecular
       INTEGER, INTENT(IN), OPTIONAL                      :: op_pos
       LOGICAL, INTENT(IN), OPTIONAL                      :: own_dist
+      REAL(dp), INTENT(IN), OPTIONAL                     :: max_jk_distance
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'build_3c_neighbor_lists'
 
@@ -309,7 +319,7 @@ CONTAINS
 
       CALL build_2c_neighbor_lists(ijk_list%jk_list, basis_j, basis_k, pot_par_2, TRIM(name)//"_sub_2", &
                                    qs_env, sym_ij=.FALSE., molecular=molecular, &
-                                   dist_2d=dist_3d%dist_2d_2, pot_to_rad=2)
+                                   dist_2d=dist_3d%dist_2d_2, pot_to_rad=2, max_distance=max_jk_distance)
 
       ijk_list%sym = symmetric_none
 
@@ -3100,11 +3110,12 @@ CONTAINS
 !> this routine requires that libint has been static initialised somewhere else
 !> \param ext_kpoints ...
 !> \param regularization_RI ...
+!> \param contraction Optional atom-local basis transformations applied to each image block.
 ! **************************************************************************************************
    SUBROUTINE build_2c_integrals(t2c, filter_eps, qs_env, &
                                  nl_2c, basis_i, basis_j, &
                                  potential_parameter, do_kpoints, &
-                                 do_hfx_kpoints, ext_kpoints, regularization_RI)
+                                 do_hfx_kpoints, ext_kpoints, regularization_RI, contraction)
 
       TYPE(dbcsr_type), DIMENSION(:), INTENT(INOUT)      :: t2c
       REAL(KIND=dp), INTENT(IN)                          :: filter_eps
@@ -3116,11 +3127,12 @@ CONTAINS
       LOGICAL, INTENT(IN), OPTIONAL                      :: do_kpoints, do_hfx_kpoints
       TYPE(kpoint_type), OPTIONAL, POINTER               :: ext_kpoints
       REAL(KIND=dp), OPTIONAL                            :: regularization_RI
+      TYPE(cp_2d_r_p_type), INTENT(IN), OPTIONAL         :: contraction(:)
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'build_2c_integrals'
 
       INTEGER :: handle, i_diag, iatom, ibasis, icol, ikind, imax, img, irow, iset, jatom, jkind, &
-         jset, m_max, maxli, maxlj, natom, ncoi, ncoj, nimg, nseti, nsetj, op_prv, sgfi, sgfj
+         jset, maxli, maxlj, ncoi, ncoj, nimg, nseti, nsetj, sgfi, sgfj, slot
       INTEGER, DIMENSION(3)                              :: cell_j, kp_index_lbounds, &
                                                             kp_index_ubounds
       INTEGER, DIMENSION(:), POINTER                     :: lmax_i, lmax_j, lmin_i, lmin_j, npgfi, &
@@ -3132,45 +3144,24 @@ CONTAINS
       REAL(KIND=dp)                                      :: dab, min_zet
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: sij, sij_contr, sij_rs
       REAL(KIND=dp), DIMENSION(3)                        :: ri, rij, rj
-      REAL(KIND=dp), DIMENSION(:), POINTER               :: set_radius_i, set_radius_j
       REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgf_i, rpgf_j, sphi_i, sphi_j, zeti, &
                                                             zetj
-      TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
-      TYPE(block_p_type)                                 :: block_t
-      TYPE(cell_type), POINTER                           :: cell
+      REAL(KIND=dp), POINTER                             :: block(:, :), target_block(:, :)
       TYPE(coulomb_integral_context_type)                :: integral_context
-      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(dbcsr_nbl_pattern_type)                       :: pattern
       TYPE(kpoint_type), POINTER                         :: kpoints
       TYPE(mp_para_env_type), POINTER                    :: para_env
-      TYPE(neighbor_list_iterator_p_type), &
-         DIMENSION(:), POINTER                           :: nl_iterator
-      TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
 
       CALL timeset(routineN, handle)
 
-      IF (PRESENT(do_kpoints)) THEN
-         do_kpoints_prv = do_kpoints
-      ELSE
-         do_kpoints_prv = .FALSE.
-      END IF
+      do_kpoints_prv = .FALSE.
+      IF (PRESENT(do_kpoints)) do_kpoints_prv = do_kpoints
+      do_hfx_kpoints_prv = .FALSE.
+      IF (PRESENT(do_hfx_kpoints)) do_hfx_kpoints_prv = do_hfx_kpoints
+      CPASSERT(.NOT. do_hfx_kpoints_prv .OR. do_kpoints_prv)
 
-      IF (PRESENT(do_hfx_kpoints)) THEN
-         do_hfx_kpoints_prv = do_hfx_kpoints
-      ELSE
-         do_hfx_kpoints_prv = .FALSE.
-      END IF
-      IF (do_hfx_kpoints_prv) THEN
-         CPASSERT(do_kpoints_prv)
-      END IF
-
-      op_prv = potential_parameter%potential_type
-
-      NULLIFY (qs_kind_set, atomic_kind_set, block_t%block, cell_to_index)
-
-      ! get stuff
-      CALL get_qs_env(qs_env, atomic_kind_set=atomic_kind_set, qs_kind_set=qs_kind_set, cell=cell, &
-                      natom=natom, dft_control=dft_control, para_env=para_env, kpoints=kpoints)
-
+      NULLIFY (cell_to_index)
+      CALL get_qs_env(qs_env, para_env=para_env, kpoints=kpoints)
       IF (PRESENT(ext_kpoints)) kpoints => ext_kpoints
 
       IF (do_kpoints_prv) THEN
@@ -3186,18 +3177,9 @@ CONTAINS
       CPASSERT(SIZE(nl_2c) > 0)
       CALL get_neighbor_list_set_p(neighbor_list_sets=nl_2c, symmetric=do_symmetric)
 
-      IF (do_symmetric) THEN
-         DO img = 1, nimg
-            CPASSERT(dbcsr_has_symmetry(t2c(img)))
-         END DO
-      ELSE
-         DO img = 1, nimg
-            CPASSERT(.NOT. dbcsr_has_symmetry(t2c(img)))
-         END DO
-      END IF
-
       DO img = 1, nimg
-         CALL cp_dbcsr_alloc_block_from_nbl(t2c(img), nl_2c)
+         CPASSERT(dbcsr_has_symmetry(t2c(img)) .EQV. do_symmetric)
+         CALL cp_dbcsr_alloc_block_from_nbl(t2c(img), nl_2c, pattern)
       END DO
 
       maxli = 0
@@ -3211,21 +3193,33 @@ CONTAINS
          maxlj = MAX(maxlj, imax)
       END DO
 
-      m_max = maxli + maxlj
+      CALL r12_fundamentals_init(maxli + maxlj, potential_parameter, para_env)
 
-      CALL r12_fundamentals_init(m_max, potential_parameter, para_env)
-
+      ! With explicit images and no symmetry each (cell, iatom, jatom) owns a distinct block.
+!$OMP PARALLEL DEFAULT(NONE) IF(nimg > 1 .AND. .NOT. do_symmetric) &
+!$OMP SHARED(nl_2c,basis_i,basis_j,do_kpoints_prv,do_symmetric,do_hfx_kpoints_prv,nimg, &
+!$OMP        kp_index_lbounds,kp_index_ubounds,cell_to_index,t2c,maxli,maxlj,ncoset, &
+!$OMP        contraction,regularization_RI,potential_parameter) &
+!$OMP PRIVATE(integral_context,slot,ikind,jkind,iatom,jatom,rij,cell_j,img, &
+!$OMP         first_sgf_i,lmax_i,lmin_i,npgfi,nseti,nsgfi,rpgf_i,sphi_i,zeti, &
+!$OMP         first_sgf_j,lmax_j,lmin_j,npgfj,nsetj,nsgfj,rpgf_j,sphi_j,zetj, &
+!$OMP         irow,icol,dab,target_block,found,trans,block,iset,ncoi,sgfi,jset,ncoj,sgfj, &
+!$OMP         sij_contr,sij,ri,rj,sij_rs,i_diag,min_zet)
+      integral_context = coulomb_integral_context_type()
       CALL coulomb_integral_init(integral_context, max_am_2c=MAX(maxli, maxlj), &
                                  derivative_order=0, library=library_libint)
-
-      CALL neighbor_list_iterator_create(nl_iterator, nl_2c)
-      DO WHILE (neighbor_list_iterate(nl_iterator) == 0)
-
-         CALL get_iterator_info(nl_iterator, ikind=ikind, jkind=jkind, &
-                                iatom=iatom, jatom=jatom, r=rij, cell=cell_j)
+      NULLIFY (target_block)
+!$OMP DO SCHEDULE(DYNAMIC)
+      DO slot = 1, nl_2c(1)%nl_size
+         ikind = nl_2c(1)%nlist_task(slot)%ikind
+         jkind = nl_2c(1)%nlist_task(slot)%jkind
+         iatom = nl_2c(1)%nlist_task(slot)%iatom
+         jatom = nl_2c(1)%nlist_task(slot)%jatom
+         rij = nl_2c(1)%nlist_task(slot)%r
+         cell_j = nl_2c(1)%nlist_task(slot)%cell
          IF (do_kpoints_prv) THEN
-            IF (ANY([cell_j(1), cell_j(2), cell_j(3)] < kp_index_lbounds) .OR. &
-                ANY([cell_j(1), cell_j(2), cell_j(3)] > kp_index_ubounds)) CYCLE
+            IF (ANY(cell_j < kp_index_lbounds) .OR. &
+                ANY(cell_j > kp_index_ubounds)) CYCLE
             img = cell_to_index(cell_j(1), cell_j(2), cell_j(3))
             IF (img > nimg .OR. img < 1) CYCLE
          ELSE
@@ -3233,32 +3227,24 @@ CONTAINS
          END IF
 
          CALL get_gto_basis_set(basis_i(ikind)%gto_basis_set, first_sgf=first_sgf_i, lmax=lmax_i, lmin=lmin_i, &
-                                npgf=npgfi, nset=nseti, nsgf_set=nsgfi, pgf_radius=rpgf_i, set_radius=set_radius_i, &
+                                npgf=npgfi, nset=nseti, nsgf_set=nsgfi, pgf_radius=rpgf_i, &
                                 sphi=sphi_i, zet=zeti)
 
          CALL get_gto_basis_set(basis_j(jkind)%gto_basis_set, first_sgf=first_sgf_j, lmax=lmax_j, lmin=lmin_j, &
-                                npgf=npgfj, nset=nsetj, nsgf_set=nsgfj, pgf_radius=rpgf_j, set_radius=set_radius_j, &
+                                npgf=npgfj, nset=nsetj, nsgf_set=nsgfj, pgf_radius=rpgf_j, &
                                 sphi=sphi_j, zet=zetj)
 
-         IF (do_symmetric) THEN
-            IF (iatom <= jatom) THEN
-               irow = iatom
-               icol = jatom
-            ELSE
-               irow = jatom
-               icol = iatom
-            END IF
-         ELSE
-            irow = iatom
-            icol = jatom
-         END IF
-
-         dab = NORM2(rij)
-
-         CALL dbcsr_get_block_p(matrix=t2c(img), &
-                                row=irow, col=icol, BLOCK=block_t%block, found=found)
-         CPASSERT(found)
          trans = do_symmetric .AND. (iatom > jatom)
+         irow = MERGE(jatom, iatom, trans)
+         icol = MERGE(iatom, jatom, trans)
+         dab = NORM2(rij)
+         CALL dbcsr_get_block_p(matrix=t2c(img), row=irow, col=icol, BLOCK=target_block, found=found)
+         CPASSERT(found)
+         IF (PRESENT(contraction)) THEN
+            ALLOCATE (block(SIZE(contraction(irow)%array, 1), SIZE(contraction(icol)%array, 1)), SOURCE=0.0_dp)
+         ELSE
+            block => target_block
+         END IF
 
          DO iset = 1, nseti
 
@@ -3287,14 +3273,9 @@ CONTAINS
 
                   DEALLOCATE (sij)
                   IF (trans) THEN
-                     ALLOCATE (sij_rs(nsgfj(jset), nsgfi(iset)))
-                     sij_rs(:, :) = TRANSPOSE(sij_contr)
-                  ELSE
-                     ALLOCATE (sij_rs(nsgfi(iset), nsgfj(jset)))
-                     sij_rs(:, :) = sij_contr
+                     ALLOCATE (sij_rs, SOURCE=TRANSPOSE(sij_contr))
+                     CALL MOVE_ALLOC(sij_rs, sij_contr)
                   END IF
-
-                  DEALLOCATE (sij_contr)
 
                   ! RI regularization
                   IF (.NOT. do_hfx_kpoints_prv .AND. PRESENT(regularization_RI) .AND. &
@@ -3303,24 +3284,32 @@ CONTAINS
                      DO i_diag = 1, nsgfi(iset)
                         min_zet = MINVAL(zeti(1:npgfi(iset), iset))
                         CPASSERT(min_zet > 1.0E-10_dp)
-                        sij_rs(i_diag, i_diag) = sij_rs(i_diag, i_diag) + &
-                                                 regularization_RI*MAX(1.0_dp, 1.0_dp/min_zet)
+                        sij_contr(i_diag, i_diag) = sij_contr(i_diag, i_diag) + &
+                                                    regularization_RI*MAX(1.0_dp, 1.0_dp/min_zet)
                      END DO
                   END IF
 
-                  CALL block_add("IN", sij_rs, &
-                                 nsgfi(iset), nsgfj(jset), block_t%block, &
+                  CALL block_add("IN", sij_contr, &
+                                 nsgfi(iset), nsgfj(jset), block, &
                                  sgfi, sgfj, trans=trans)
-                  DEALLOCATE (sij_rs)
+                  DEALLOCATE (sij_contr)
 
                END IF
             END DO
          END DO
+         IF (PRESENT(contraction)) THEN
+            ! Accumulate U_i^T M_ij(R) U_j only after collecting all shell pairs.
+            ALLOCATE (sij_contr(SIZE(target_block, 1), SIZE(target_block, 2)))
+            CALL ab_contract(sij_contr, block, contraction(irow)%array, contraction(icol)%array, &
+                             SIZE(block, 1), SIZE(block, 2), SIZE(sij_contr, 1), SIZE(sij_contr, 2))
+            target_block(:, :) = target_block + sij_contr
+            DEALLOCATE (block, sij_contr)
+         END IF
       END DO
-
+!$OMP END DO NOWAIT
       CALL coulomb_integral_cleanup(integral_context)
+!$OMP END PARALLEL
 
-      CALL neighbor_list_iterator_release(nl_iterator)
       DO img = 1, nimg
          CALL dbcsr_finalize(t2c(img))
          CALL dbcsr_filter(t2c(img), filter_eps)

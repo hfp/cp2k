@@ -24,10 +24,10 @@ MODULE hfx_energy_potential
    USE cp2k_info,                       ONLY: cp2k_flags
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_copy,&
-                                              dbcsr_dot_threadsafe,&
                                               dbcsr_get_matrix_type,&
                                               dbcsr_p_type,&
                                               dbcsr_type_antisymmetric
+   USE cp_dbcsr_contrib,                ONLY: dbcsr_dot
    USE cp_files,                        ONLY: close_file,&
                                               open_file
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
@@ -59,10 +59,10 @@ MODULE hfx_energy_potential
    USE hfx_types,                       ONLY: &
         alloc_containers, dealloc_containers, hfx_basis_info_type, hfx_basis_type, hfx_cache_type, &
         hfx_cell_type, hfx_container_type, hfx_create_neighbor_cells, hfx_distribution, &
-        hfx_general_type, hfx_init_container, hfx_load_balance_type, hfx_memory_type, hfx_p_kind, &
-        hfx_pgf_list, hfx_potential_type, hfx_reset_memory_usage_counter, hfx_screen_coeff_type, &
-        hfx_screening_type, hfx_task_list_type, hfx_type, log_zero, pair_list_type, &
-        pair_set_list_type
+        hfx_general_type, hfx_init_container, hfx_init_eri_storage, hfx_load_balance_type, &
+        hfx_memory_type, hfx_p_kind, hfx_pgf_list, hfx_potential_type, &
+        hfx_reset_memory_usage_counter, hfx_screen_coeff_type, hfx_screening_type, &
+        hfx_task_list_type, hfx_type, log_zero, pair_list_type, pair_set_list_type
    USE input_constants,                 ONLY: do_potential_coulomb,&
                                               do_potential_mix_cl_trunc,&
                                               do_potential_short,&
@@ -174,8 +174,8 @@ CONTAINS
       INTEGER :: katom_block, katom_end, katom_set, katom_start, kind_kind_idx, kkind, kset, &
                  l_max, latom, latom_block, latom_end, latom_set, latom_start, lkind, lset, ma, max_am, &
                  max_pgf, max_set, mb, my_bin_id, my_bin_size, my_nspins, my_thread_id, n_threads, natom, &
-                 nbits, ncob, ncos_max, nints, nkimages, nkind, nla, nneighbors, nseta, nsetb, nsgf_max, &
-                 pa, sgfb, shared_dev, shm_task_counter, shm_total_bins, swap_id, tmp_i4
+                 nbits, ncos_max, nints, nkimages, nkind, nla, nneighbors, nseta, nsetb, nsgf_max, &
+                 pa, shared_dev, shm_task_counter, shm_total_bins, swap_id, tmp_i4
       INTEGER(int_8) :: atom_block, counter, estimate_to_store_int, max_val_memory, &
                         mb_size_buffers, mb_size_f, mb_size_p, mem_compression_counter, &
                         mem_compression_counter_disk, mem_eris, mem_eris_disk, mem_max_val, memsize_after, &
@@ -191,7 +191,7 @@ CONTAINS
                                                             last_sgf_global, nimages, tmp_index
       INTEGER, DIMENSION(:), POINTER :: la_max, la_min, lb_max, lb_min, lc_max, lc_min, ld_max, &
                                         ld_min, npgfa, npgfb, npgfc, npgfd, nsgfa, nsgfb, nsgfc, nsgfd, shm_block_offset
-      INTEGER, DIMENSION(:, :), POINTER :: first_sgfb, nsgfl_a, nsgfl_b, nsgfl_c, nsgfl_d, &
+      INTEGER, DIMENSION(:, :), POINTER :: nsgfl_a, nsgfl_b, nsgfl_c, nsgfl_d, &
                                            offset_ac_set, offset_ad_set, offset_bc_set, offset_bd_set, shm_atomic_block_offset
       INTEGER, DIMENSION(:, :), POINTER, SAVE            :: shm_is_assoc_atomic_block
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
@@ -212,8 +212,8 @@ CONTAINS
       REAL(dp), ALLOCATABLE, DIMENSION(:) :: ee_buffer1, ee_buffer2, ee_work2, kac_buf, kad_buf, &
                                              kbc_buf, kbd_buf, pac_buf, pad_buf, pbc_buf, pbd_buf, primitive_integrals
       REAL(dp), DIMENSION(:, :), POINTER :: full_density_alpha, full_density_beta, full_ks_alpha, &
-                                            full_ks_alpha_from_gpu, full_ks_beta, full_ks_beta_from_gpu, max_contraction, ptr_p_1, &
-                                            ptr_p_2, ptr_p_3, ptr_p_4, shm_pmax_atom, shm_pmax_block, sphi_b, zeta, zetb, zetc, zetd
+                                            full_ks_alpha_from_gpu, full_ks_beta, full_ks_beta_from_gpu, ptr_p_1, &
+                                            ptr_p_2, ptr_p_3, ptr_p_4, shm_pmax_atom, shm_pmax_block, zeta, zetb, zetc, zetd
       REAL(dp), DIMENSION(:, :, :), POINTER              :: gcc
       REAL(KIND=dp)                                      :: coeffs_kind_max0
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -254,6 +254,11 @@ CONTAINS
 
       NULLIFY (dft_control, matrix_ks_aux_fit_hfx)
 
+      ! RI-RS HFX without k-points (DFT%XC%HF%RI_RS) has no four-centre integrals
+      IF (x_data(1, 1)%do_hfx_ri_rs_gamma) THEN
+         CALL cp_abort(__LOCATION__, "DFT%XC%HF%RI_RS without k-points is implemented only "// &
+                       "for the exchange matrix and energy of the SCF")
+      END IF
       CALL timeset(routineN, handle)
 
       CALL cite_reference(Guidon2008)
@@ -320,8 +325,10 @@ CONTAINS
       shm_neris_disk = 0
       shm_stor_count_max_val = 0
 
+      ! The basis is identical for all threads of the same HF replica and is read-only here.
+      basis_parameter => x_data(irep, 1)%basis_parameter
 !$OMP PARALLEL DEFAULT(NONE) &
-!$OMP SHARED(qs_env,&
+!$OMP SHARED(basis_parameter,qs_env,&
 !$OMP                                  x_data,&
 !$OMP                                  ks_matrix,&
 !$OMP                                  ehfx,&
@@ -381,13 +388,13 @@ CONTAINS
 !$OMP                                  my_nspins) &
 !$OMP PRIVATE(ln_10,i_thread,actual_x_data,do_periodic,screening_parameter,potential_parameter,&
 !$OMP         general_parameter,load_balance_parameter,memory_parameter,cache_size,bits_max_val,&
-!$OMP         basis_parameter,basis_info,treat_lsd_in_core,ncpu,n_processes,neris_total,neris_incore,&
+!$OMP         basis_info,treat_lsd_in_core,ncpu,n_processes,neris_total,neris_incore,&
 !$OMP         neris_disk,neris_onthefly,mem_eris,mem_eris_disk,mem_max_val,compression_factor,&
 !$OMP         compression_factor_disk,nprim_ints,neris_tmp,max_val_memory,max_am,do_p_screening,&
 !$OMP         max_set,particle_set,atomic_kind_set,natom,kind_of,ncos_max,nsgf_max,ikind,&
 !$OMP         nseta,npgfa,la_max,nsgfa,primitive_integrals,pbd_buf,pbc_buf,pad_buf,pac_buf,kbd_buf,kbc_buf,&
-!$OMP         kad_buf,kac_buf,ee_work2,ee_buffer1,ee_buffer2,max_contraction,&
-!$OMP         max_pgf,jkind,lb_max,nsetb,npgfb,first_sgfb,sphi_b,nsgfb,ncob,sgfb,nneighbors,pgf_list_ij,pgf_list_kl,&
+!$OMP         kad_buf,kac_buf,ee_work2,ee_buffer1,ee_buffer2,&
+!$OMP         max_pgf,jatom,jkind,jset,lb_max,nsetb,npgfb,nsgfb,nneighbors,pgf_list_ij,pgf_list_kl,&
 !$OMP         nimages,ks_fully_occ,subtr_size_mb,use_disk_storage,counter,do_disk_storage,&
 !$OMP         maxval_container_disk,maxval_cache_disk,integral_containers_disk,integral_caches_disk,eps_schwarz,&
 !$OMP         log10_eps_schwarz,eps_storage,hf_fraction,buffer_overflow,logger,last_sgf_global,handle_getp,&
@@ -408,7 +415,7 @@ CONTAINS
 !$OMP         tmp_screen_pgf1,tmp_screen_pgf2,cartesian_estimate,bintime_stop,iw,memsize_after,storage_counter_integrals,&
 !$OMP         stor_count_int_disk,stor_count_max_val,ene_x_aa,ene_x_bb,mb_size_p,mb_size_f,mb_size_buffers,afac,ene_x_aa_diag,&
 !$OMP         ene_x_bb_diag,act_atomic_block_offset,act_set_offset,j,handle_dist_ks,tmp_i8,tmp_i4,dft_control,&
-!$OMP         etmp,nkimages,img,bin,eps_scaling_str,eps_schwarz_min_str, &
+!$OMP         nkimages,img,bin,eps_scaling_str,eps_schwarz_min_str, &
 !$OMP         i,inla,nla,gcc,first_set_of_atom,max_abs_delta_KS, screened, &
 !$OMP         iatom_set,jatom_set,katom_set,latom_set,use_only_alpha_spin)
 
@@ -417,6 +424,7 @@ CONTAINS
 !$    i_thread = omp_get_thread_num()
 
       actual_x_data => x_data(irep, i_thread + 1)
+      CALL hfx_init_eri_storage(actual_x_data)
 !$OMP MASTER
       shm_master_x_data => x_data(irep, 1)
 !$OMP END MASTER
@@ -441,7 +449,6 @@ CONTAINS
       cache_size = memory_parameter%cache_size
       bits_max_val = memory_parameter%bits_max_val
 
-      basis_parameter => actual_x_data%basis_parameter
       basis_info => actual_x_data%basis_info
 
       treat_lsd_in_core = general_parameter%treat_lsd_in_core
@@ -505,20 +512,8 @@ CONTAINS
 
       CALL get_atomic_kind_set(atomic_kind_set=atomic_kind_set, kind_of=kind_of)
 
-      !! precompute maximum nco and allocate scratch
-      ncos_max = 0
-      nsgf_max = 0
-      DO iatom = 1, natom
-         ikind = kind_of(iatom)
-         nseta = basis_parameter(ikind)%nset
-         npgfa => basis_parameter(ikind)%npgf
-         la_max => basis_parameter(ikind)%lmax
-         nsgfa => basis_parameter(ikind)%nsgf
-         DO iset = 1, nseta
-            ncos_max = MAX(ncos_max, ncoset(la_max(iset)))
-            nsgf_max = MAX(nsgf_max, nsgfa(iset))
-         END DO
-      END DO
+      ncos_max = ncoset(max_am)
+      nsgf_max = basis_info%max_sgf_set
       !! Allocate the arrays for the integrals.
       ALLOCATE (primitive_integrals(nsgf_max**4))
       primitive_integrals = 0.0_dp
@@ -537,28 +532,7 @@ CONTAINS
 
       IF (my_nspins == 0) my_nspins = dft_control%nspins
 
-      ALLOCATE (max_contraction(max_set, natom))
-
-      max_contraction = 0.0_dp
-      max_pgf = 0
-      DO jatom = 1, natom
-         jkind = kind_of(jatom)
-         lb_max => basis_parameter(jkind)%lmax
-         nsetb = basis_parameter(jkind)%nset
-         npgfb => basis_parameter(jkind)%npgf
-         first_sgfb => basis_parameter(jkind)%first_sgf
-         sphi_b => basis_parameter(jkind)%sphi
-         nsgfb => basis_parameter(jkind)%nsgf
-         DO jset = 1, nsetb
-            ! takes the primitive to contracted transformation into account
-            ncob = npgfb(jset)*ncoset(lb_max(jset))
-            sgfb = first_sgfb(1, jset)
-            ! if the primitives are assumed to be all of max_val2, max_val2*p2s_b becomes
-            ! the maximum value after multiplication with sphi_b
-            max_contraction(jset, jatom) = MAXVAL([(SUM(ABS(sphi_b(1:ncob, i))), i=sgfb, sgfb + nsgfb(jset) - 1)])
-            max_pgf = MAX(max_pgf, npgfb(jset))
-         END DO
-      END DO
+      max_pgf = basis_info%max_pgf
 
       ! ** Allocate buffers for pgf_lists
       nneighbors = SIZE(actual_x_data%neighbor_cells)
@@ -674,11 +648,11 @@ CONTAINS
       counter = 0_int_8
       do_disk_storage = memory_parameter%do_disk_storage
       IF (do_disk_storage) THEN
-         maxval_container_disk => actual_x_data%store_ints%maxval_container_disk
-         maxval_cache_disk => actual_x_data%store_ints%maxval_cache_disk
+         maxval_container_disk => actual_x_data%store_disk%maxval_container(1)
+         maxval_cache_disk => actual_x_data%store_disk%maxval_cache(1)
 
-         integral_containers_disk => actual_x_data%store_ints%integral_containers_disk
-         integral_caches_disk => actual_x_data%store_ints%integral_caches_disk
+         integral_containers_disk => actual_x_data%store_disk%integral_containers(:, 1)
+         integral_caches_disk => actual_x_data%store_disk%integral_caches(:, 1)
       END IF
 
       IF (my_geo_change) THEN
@@ -1445,7 +1419,6 @@ CONTAINS
                      iset = set_list_ij(i_set_list_ij)%pair(1)
                      jset = set_list_ij(i_set_list_ij)%pair(2)
 
-                     ncob = npgfb(jset)*ncoset(lb_max(jset))
                      max_val1 = screen_coeffs_set(jset, iset, jkind, ikind)%x(1)*rab2 + &
                                 screen_coeffs_set(jset, iset, jkind, ikind)%x(2)
 
@@ -1567,10 +1540,10 @@ CONTAINS
                            !! Calculate integrals if we run out of buffer or the geometry did change
                            IF (my_geo_change .OR. buffer_overflow) THEN
 
-                              max_contraction_val = max_contraction(iset, iatom)* &
-                                                    max_contraction(jset, jatom)* &
-                                                    max_contraction(kset, katom)* &
-                                                    max_contraction(lset, latom)*pmax_entry
+                              max_contraction_val = basis_parameter(ikind)%max_contraction(iset)* &
+                                                    basis_parameter(jkind)%max_contraction(jset)* &
+                                                    basis_parameter(kkind)%max_contraction(kset)* &
+                                                    basis_parameter(lkind)%max_contraction(lset)*pmax_entry
                               tmp_R_1 => radii_pgf(:, :, jset, iset, jkind, ikind)
                               tmp_R_2 => radii_pgf(:, :, lset, kset, lkind, kkind)
                               tmp_screen_pgf1 => screen_coeffs_pgf(:, :, jset, iset, jkind, ikind)
@@ -2037,37 +2010,7 @@ CONTAINS
          CALL timestop(handle_dist_ks)
       END IF
 
-      IF (distribute_fock_matrix) THEN
-         !! ** Calculate the exchange energy
-         ene_x_aa = 0.0_dp
-         DO img = 1, nkimages
-            CALL dbcsr_dot_threadsafe(ks_matrix(ispin, img)%matrix, rho_ao(ispin, img)%matrix, etmp)
-            ene_x_aa = ene_x_aa + etmp
-         END DO
-         !for ADMMS, we need the exchange matrix k(d) for both spins
-         IF (dft_control%do_admm) THEN
-            CPASSERT(nkimages == 1)
-            CALL dbcsr_copy(matrix_ks_aux_fit_hfx(ispin)%matrix, ks_matrix(ispin, 1)%matrix, &
-                            name="HF exch. part of matrix_ks_aux_fit for ADMMS")
-         END IF
-
-         ene_x_bb = 0.0_dp
-         IF (my_nspins == 2 .AND. .NOT. treat_lsd_in_core) THEN
-            DO img = 1, nkimages
-               CALL dbcsr_dot_threadsafe(ks_matrix(2, img)%matrix, rho_ao(2, img)%matrix, etmp)
-               ene_x_bb = ene_x_bb + etmp
-            END DO
-            !for ADMMS, we need the exchange matrix k(d) for both spins
-            IF (dft_control%do_admm) THEN
-               CPASSERT(nkimages == 1)
-               CALL dbcsr_copy(matrix_ks_aux_fit_hfx(2)%matrix, ks_matrix(2, 1)%matrix, &
-                               name="HF exch. part of matrix_ks_aux_fit for ADMMS")
-            END IF
-         END IF
-
-         !! Update energy type
-         ehfx = 0.5_dp*(ene_x_aa + ene_x_bb)
-      ELSE
+      IF (.NOT. distribute_fock_matrix) THEN
          ! ** It is easier to correct the following expression by the diagonal energy contribution,
          ! ** than explicitly going throuhg the diagonal elements
          DO img = 1, nkimages
@@ -2262,7 +2205,7 @@ CONTAINS
       DEALLOCATE (pgf_list_ij)
       DEALLOCATE (pgf_list_kl)
 
-      DEALLOCATE (max_contraction, kind_of)
+      DEALLOCATE (kind_of)
 
       DEALLOCATE (ee_work2, ee_buffer1, ee_buffer2)
 
@@ -2270,6 +2213,41 @@ CONTAINS
 
 !$OMP BARRIER
 !$OMP END PARALLEL
+
+      IF (distribute_fock_matrix) THEN
+         CALL get_qs_env(qs_env=qs_env, dft_control=dft_control)
+         nkimages = dft_control%nimages
+         treat_lsd_in_core = x_data(irep, 1)%general_parameter%treat_lsd_in_core
+         !! ** Calculate the exchange energy
+         ene_x_aa = 0.0_dp
+         DO img = 1, nkimages
+            CALL dbcsr_dot(ks_matrix(ispin, img)%matrix, rho_ao(ispin, img)%matrix, etmp)
+            ene_x_aa = ene_x_aa + etmp
+         END DO
+         !for ADMMS, we need the exchange matrix k(d) for both spins
+         IF (dft_control%do_admm) THEN
+            CPASSERT(nkimages == 1)
+            CALL dbcsr_copy(matrix_ks_aux_fit_hfx(ispin)%matrix, ks_matrix(ispin, 1)%matrix, &
+                            name="HF exch. part of matrix_ks_aux_fit for ADMMS")
+         END IF
+
+         ene_x_bb = 0.0_dp
+         IF (my_nspins == 2 .AND. .NOT. treat_lsd_in_core) THEN
+            DO img = 1, nkimages
+               CALL dbcsr_dot(ks_matrix(2, img)%matrix, rho_ao(2, img)%matrix, etmp)
+               ene_x_bb = ene_x_bb + etmp
+            END DO
+            !for ADMMS, we need the exchange matrix k(d) for both spins
+            IF (dft_control%do_admm) THEN
+               CPASSERT(nkimages == 1)
+               CALL dbcsr_copy(matrix_ks_aux_fit_hfx(2)%matrix, ks_matrix(2, 1)%matrix, &
+                               name="HF exch. part of matrix_ks_aux_fit for ADMMS")
+            END IF
+         END IF
+
+         !! Update energy type
+         ehfx = 0.5_dp*(ene_x_aa + ene_x_bb)
+      END IF
 
       CALL timestop(handle)
    END SUBROUTINE integrate_four_center

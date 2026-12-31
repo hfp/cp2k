@@ -25,6 +25,7 @@ class Gauxc(CMakePackage, CudaPackage, ROCmPackage):
     license("BSD-3-Clause")
 
     version("master", branch="master")
+    version("dev20260923", branch="skala", commit="2c236c4ac9133dc70a7d668af5750eb6017a2aa4")
     version("dev20260717", branch="skala", commit="ea0f1fc7c02497aa950376eda61686ba30256999")
     version(
         "1.2.dev2",
@@ -37,12 +38,22 @@ class Gauxc(CMakePackage, CudaPackage, ROCmPackage):
     # matrix. The diagonal is zero by construction and unused, and dividing it
     # produces inf/NaN that raises SIGFPE when the caller enables FP traps
     # (e.g. CP2K's Debug build with -ffpe-trap=zero).
-    patch("gauxc-dev-no-diag-rab-inv.patch", when="@dev20260717")
+    patch("gauxc-dev-no-diag-rab-inv.patch", when="@dev20260717,dev20260923")
+
+    # CP2K checks this capability before enabling distributed OneDFT gradients.
+    patch("gauxc-onedft-gradient-fix.patch", when="@dev20260923")
 
     variant("c", default=True, description="Build with C API support", when="@master")
     variant("c", default=True, description="Build with C API support", when="@1.2.dev2")
-    variant("c", default=True, description="Build with C API support", when="@dev20260717")
-    variant("fortran", default=True, description="Build with Fortran support", when="@dev20260717")
+    variant(
+        "c", default=True, description="Build with C API support", when="@dev20260717,dev20260923"
+    )
+    variant(
+        "fortran",
+        default=True,
+        description="Build with Fortran support",
+        when="@dev20260717,dev20260923",
+    )
     variant("host", default=True, description="Build with host integrator")
     variant("mpi", default=False, description="Build with MPI support")
     variant("openmp", default=True, description="Build with OpenMP support")
@@ -153,6 +164,13 @@ class Gauxc(CMakePackage, CudaPackage, ROCmPackage):
         # The PyTorch headers require C++20 starting with version 2.14
         if spec.satisfies("+skala ^py-torch@2.14:"):
             args.append(self.define("CMAKE_CXX_STANDARD", "20"))
+        if spec.satisfies("+skala platform=darwin"):
+            # Otherwise, CMake finds the PyTorch of Homebrew, if it is installed there like GCC
+            torch_lib = spec["py-torch"].libs.directories[0]
+            args += [
+                self.define("TORCH_LIBRARY", join_path(torch_lib, "libtorch.dylib")),
+                self.define("c10_LIBRARY", join_path(torch_lib, "libc10.dylib")),
+            ]
         if spec.satisfies("+cuda"):
             archs = spec.variants["cuda_arch"].value
             if "none" not in archs:

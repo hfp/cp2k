@@ -6,15 +6,15 @@
 # General and legacy k-point regression tests
 "bn1.inp"                       = [{matcher = "M094", tol = 1.0E-14, ref = 27}]
 "ch1.inp"                       = [
-  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193787013024},
+  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193780995602},
   {matcher = "S2_estimate", tol = 2.0E-06, ref = 0.787459}
 ]
 "ch2.inp"                       = [
-  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193787013024},
+  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193780995602},
   {matcher = "S2_estimate", tol = 2.0E-06, ref = 0.539058}
 ]
 "ch3.inp"                       = [
-  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193787013024},
+  {matcher = "E_total", tol = 1.0E-12, ref = -12.18193780995602},
   {matcher = "S2_estimate", tol = 2.0E-06, ref = 0.437608}
 ]
 "cc1.inp"                       = [{matcher = "M011", tol = 5.0E-12, ref = -45.389916659345360}]
@@ -33,4 +33,9 @@
 ]
 "cc9.inp"                       = [{matcher = "M011", tol = 5.0E-10, ref = -45.270016601865670}]
 "he_kpoint_symmetry_openmp.inp" = [{matcher = "E_total", tol = 1e-10, ref = -11.23084551534152}]
+"H_relax_multiplicity.inp"      = [{matcher = "E_total", tol = 1.0E-10, ref = -0.32288131805794}]
+"O2_relax_multiplicity.inp"     = [
+  {matcher = "E_total", tol = 1.0E-10, ref = -31.85188662918005},
+  {matcher = "Integrated_spin_density", tol = 1.0E-07, ref = 1.9999980883}
+]
 #EOF

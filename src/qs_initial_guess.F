@@ -520,7 +520,7 @@ CONTAINS
       ! The energy of SCF step 1 is that of the restarted density: it needs the -TS of its occupations
       IF (density_guess == restart_guess .OR. density_guess == history_guess) THEN
          IF (do_kpoints) THEN
-            mos => kpoints%kp_env(1)%kpoint_env%mos
+            mos => kpoints%kp_env(1)%mos
          ELSE
             mos => mo_array
          END IF
@@ -671,7 +671,8 @@ CONTAINS
          END IF
 
          CALL calculate_atomic_block_dm(p_rmpv, s_sparse(1)%matrix, atomic_kind_set, qs_kind_set, &
-                                        nspin, nelectron_spin, ounit, para_env)
+                                        nspin, nelectron_spin, ounit, para_env, &
+                                        qs_env%rel_control)
 
          DO ispin = 1, nspin
 

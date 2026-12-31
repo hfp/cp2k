@@ -28,14 +28,20 @@ MODULE pw_methods
                               cp_to_string
    USE fft_tools, ONLY: BWFFT, &
                         FWFFT, &
-                        fft3d
+                        fft3d, &
+                        fft_scratch_type, &
+                        get_fft_scratch, &
+                        release_fft_scratch
    USE kahan_sum, ONLY: accurate_dot_product, &
-                        accurate_sum
+                        accurate_sum, &
+                        parallel_accurate_real_dot_product, &
+                        parallel_accurate_sum
    USE kinds, ONLY: dp
    USE machine, ONLY: m_memory
    USE mathconstants, ONLY: gaussi, &
                             twopi, &
                             z_zero
+   USE mathlib, ONLY: real_fourier_aliases
    USE pw_copy_all, ONLY: pw_copy_match
    USE fft_gpu, ONLY: fft_gpu_c1dr3d_3d, &
                       fft_gpu_c1dr3d_3d_ps, &
@@ -116,6 +122,11 @@ MODULE pw_methods
       #:endfor
    END INTERFACE
 
+   INTERFACE pw_derive
+      MODULE PROCEDURE pw_derive_inplace
+      MODULE PROCEDURE pw_derive_out
+   END INTERFACE
+
    INTERFACE pw_copy
       #:for space in pw_spaces
          #:for kind, kind2 in pw_kinds2_sameD
@@ -128,6 +139,7 @@ MODULE pw_methods
       #:for space in pw_spaces
          #:for kind, kind2 in pw_kinds2_sameD
             MODULE PROCEDURE pw_axpy_${kind}$_${kind2}$_${space}$
+            MODULE PROCEDURE pw_axpy_out_${kind}$_${kind2}$_${space}$
          #:endfor
       #:endfor
    END INTERFACE
@@ -244,28 +256,13 @@ CONTAINS
       REAL(dp), INTENT(OUT)                              :: vectors(3, 8)
       INTEGER, INTENT(OUT)                               :: count
 
-      INTEGER                                            :: axis, mask
-      LOGICAL                                            :: boundary(3)
-      REAL(dp)                                           :: vector(3)
-
       CPASSERT(index >= 1 .AND. index <= SIZE(grid%g, 2))
       vectors = 0.0_dp
       vectors(:, 1) = grid%g(:, index)
       count = 1
       IF (grid%grid_span /= FULLSPACE .OR. grid%spherical) RETURN
-      boundary = MOD(grid%npts, 2) == 0 .AND. ABS(grid%g_hat(:, index)) == grid%npts/2
-      IF (.NOT. ANY(boundary)) RETURN
-      count = 0
-      masks: DO mask = 0, 7
-         vector = grid%g(:, index)
-         DO axis = 1, 3
-            IF (.NOT. BTEST(mask, axis - 1)) CYCLE
-            IF (.NOT. boundary(axis)) CYCLE masks
-            vector = vector - twopi*REAL(SIGN(1, grid%g_hat(axis, index)), dp)*grid%dh_inv(axis, :)
-         END DO
-         count = count + 1
-         vectors(:, count) = vector
-      END DO masks
+      CALL real_fourier_aliases(grid%g(:, index), grid%g_hat(:, index), grid%npts, &
+                                twopi*TRANSPOSE(grid%dh_inv), vectors, count)
    END SUBROUTINE pw_real_fourier_aliases
 
    #:for kind, type in pw_list
@@ -394,7 +391,11 @@ CONTAINS
                IF (iop == 1) THEN
                   total_fun = fun%pw_grid%dvol*accurate_sum(ABS(fun%array))
                ELSE
-                  total_fun = fun%pw_grid%dvol*accurate_sum(${type2type("fun%array", kind, "r1d")}$)
+                  #:if kind=="r1d"
+                     total_fun = fun%pw_grid%dvol*parallel_accurate_sum(fun%array)
+                  #:else
+                     total_fun = fun%pw_grid%dvol*accurate_sum(${type2type("fun%array", kind, "r1d")}$)
+                  #:endif
                END IF
             #:elif space == "gs"
                IF (iop == 1) &
@@ -522,7 +523,7 @@ CONTAINS
             c_1d(1:SIZE(c)) => c
             ASSOCIATE (g_hatmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
 
-               IF (.NOT. PRESENT(scale)) c = z_zero
+               IF (.NOT. PRESENT(scale) .AND. (pw%pw_grid%grid_span == HALFSPACE .OR. ngpts /= SIZE(c))) c = z_zero
 
                IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO DEFAULT(NONE) &
@@ -943,6 +944,70 @@ CONTAINS
                   END SUBROUTINE pw_axpy_${kind}$_${kind2}$_${space}$
 
 ! **************************************************************************************************
+!> \brief pw_out = beta*pw1 + alpha*pw2
+!>      alpha and beta default to 1
+!> \param pw_out ...
+!> \param pw1 ...
+!> \param pw2 ...
+!> \param alpha ...
+!> \param beta ...
+!> \param allow_noncompatible_grids ...
+! **************************************************************************************************
+                  SUBROUTINE pw_axpy_out_${kind}$_${kind2}$_${space}$ (pw_out, pw1, pw2, alpha, beta, allow_noncompatible_grids)
+
+                     TYPE(pw_${kind}$_${space}$_type), INTENT(INOUT)    :: pw_out
+                     TYPE(pw_${kind}$_${space}$_type), INTENT(IN)       :: pw1
+                     TYPE(pw_${kind2}$_${space}$_type), INTENT(IN)      :: pw2
+                     REAL(KIND=dp), INTENT(IN), OPTIONAL                :: alpha, beta
+                     LOGICAL, INTENT(IN), OPTIONAL                      :: allow_noncompatible_grids
+
+                     CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_axpy'
+
+                     INTEGER                                            :: handle
+                     LOGICAL                                            :: my_allow_noncompatible_grids
+                     REAL(KIND=dp)                                      :: my_alpha, my_beta
+
+                     CALL timeset(routineN, handle)
+
+                     my_alpha = 1.0_dp
+                     IF (PRESENT(alpha)) my_alpha = alpha
+
+                     my_beta = 1.0_dp
+                     IF (PRESENT(beta)) my_beta = beta
+
+                     my_allow_noncompatible_grids = .FALSE.
+                     IF (PRESENT(allow_noncompatible_grids)) my_allow_noncompatible_grids = allow_noncompatible_grids
+
+                     IF (ASSOCIATED(pw_out%pw_grid, pw1%pw_grid) .AND. &
+                         ASSOCIATED(pw_out%pw_grid, pw2%pw_grid)) THEN
+
+                        IF (my_beta == 0.0_dp) THEN
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw_out, pw2, my_alpha)
+                           pw_out%array = my_alpha*${type2type("pw2%array", kind2, kind)}$
+!$OMP END PARALLEL WORKSHARE
+                        ELSE IF (my_alpha == 0.0_dp) THEN
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw_out, pw1, my_beta)
+                           pw_out%array = my_beta*pw1%array
+!$OMP END PARALLEL WORKSHARE
+                        ELSE
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw_out, pw1, pw2, my_alpha, my_beta)
+                           pw_out%array = my_beta*pw1%array + &
+                                          my_alpha*${type2type("pw2%array", kind2, kind)}$
+!$OMP END PARALLEL WORKSHARE
+                        END IF
+
+                     ELSE
+
+                        CALL pw_copy(pw1, pw_out)
+                        CALL pw_axpy(pw2, pw_out, my_alpha, my_beta, my_allow_noncompatible_grids)
+
+                     END IF
+
+                     CALL timestop(handle)
+
+                  END SUBROUTINE pw_axpy_out_${kind}$_${kind2}$_${space}$
+
+! **************************************************************************************************
 !> \brief pw_out = pw_out + alpha * pw1 * pw2
 !>      alpha defaults to 1
 !> \param pw_out ...
@@ -1083,7 +1148,9 @@ CONTAINS
                      ELSE
 
                         ! Do accurate sum
-                        #:if kind[0]=="r" and kind2[0]=="r"
+                        #:if kind[1:]=="1d"
+                           integral_value = parallel_accurate_real_dot_product(pw1%array, pw2%array)
+                        #:elif kind[0]=="r" and kind2[0]=="r"
                            integral_value = accurate_dot_product(pw1%array, pw2%array)
                         #:elif kind[0]=="r"
                            integral_value = accurate_sum(pw1%array*REAL(pw2%array, KIND=dp)) !? complex bit
@@ -1152,17 +1219,7 @@ CONTAINS
                               CPABORT("Grids incompatible")
                            END IF
 
-                           #:if kind[0]=="c"
-                              #:if kind2[0]=="c"
-                                 integral_value = accurate_sum(REAL(CONJG(pw1%array)*pw2%array, KIND=dp)*pw1%pw_grid%gsq)
-                              #:else
-                                 integral_value = accurate_sum(REAL(CONJG(pw1%array), KIND=dp)*pw2%array*pw1%pw_grid%gsq)
-                              #:endif
-                           #:elif kind2[0]=="c"
-                              integral_value = accurate_sum(pw1%array*REAL(pw2%array, KIND=dp)*pw1%pw_grid%gsq)
-                           #:else
-                              integral_value = accurate_sum(pw1%array*pw2%array*pw1%pw_grid%gsq)
-                           #:endif
+                           integral_value = parallel_accurate_real_dot_product(pw1%array, pw2%array, pw1%pw_grid%gsq)
                            IF (pw1%pw_grid%grid_span == HALFSPACE) THEN
                               integral_value = 2.0_dp*integral_value
                            END IF
@@ -1212,6 +1269,11 @@ CONTAINS
                                     INTEGER, DIMENSION(3)                              :: nloc
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                     LOGICAL                                            :: use_fft_gpu
+#else
+                                    TYPE(fft_scratch_type), POINTER :: workspace
+                                    #:if space=="rs"
+                                       REAL(dp) :: gather_scale
+                                    #:endif
 #endif
                                  #:endif
                                  INTEGER, DIMENSION(:), POINTER                     :: n
@@ -1284,12 +1346,12 @@ CONTAINS
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           CALL fft_gpu_r3dc1d_3d(pw1, pw2)
 #else
-                                          ALLOCATE (c_out(n(1), n(2), n(3)))
-                                          c_out = 0.0_dp
+                                          CALL get_fft_scratch(workspace, tf_type=400, n=n)
+                                          c_out => workspace%ziptr
                                           CALL pw_copy_to_array(pw1, c_out)
-                                          CALL fft3d(FWFFT, n, c_out, debug=test)
-                                          CALL pw_gather_s_${kind2}$_c3d(pw2, c_out)
-                                          DEALLOCATE (c_out)
+                                          CALL fft3d(FWFFT, n, c_out, debug=test, workspace=workspace, gather_scale=gather_scale)
+                                          CALL pw_gather_s_${kind2}$_c3d(pw2, c_out, scale=gather_scale)
+                                          CALL release_fft_scratch(workspace)
 #endif
                                        #:endif
                                     #:else
@@ -1314,15 +1376,16 @@ CONTAINS
 #if defined(__OFFLOAD) && !defined(__NO_OFFLOAD_FFT)
                                           CALL fft_gpu_c1dr3d_3d(pw1, pw2)
 #else
-                                          ALLOCATE (c_out(n(1), n(2), n(3)))
+                                          CALL get_fft_scratch(workspace, tf_type=400, n=n)
+                                          c_out => workspace%ziptr
                                           IF (test .AND. out_unit > 0) WRITE (out_unit, '(A)') "  PW_SCATTER : 3d -> 1d "
                                           CALL pw_scatter_s_${kind}$_c3d(pw1, c_out)
                                           ! transform
-                                          CALL fft3d(BWFFT, n, c_out, debug=test)
+                                          CALL fft3d(BWFFT, n, c_out, debug=test, workspace=workspace)
                                           ! use real part only
                                           IF (test .AND. out_unit > 0) WRITE (out_unit, '(A)') "  REAL part "
                                           CALL pw_copy_from_array(pw2, c_out)
-                                          DEALLOCATE (c_out)
+                                          CALL release_fft_scratch(workspace)
 #endif
                                        #:endif
                                     #:endif
@@ -1407,7 +1470,6 @@ CONTAINS
                                           !..prepare input
                                           IF (test .AND. out_unit > 0) &
                                              WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
-                                          grays = z_zero
                                           CALL pw_scatter_p_${kind}$ (pw1, grays)
                                           c_in => pw2%array
                                           !..transform
@@ -1431,7 +1493,6 @@ CONTAINS
 !..   prepare input
                                              IF (test .AND. out_unit > 0) &
                                                 WRITE (out_unit, '(A)') "  PW_SCATTER : 2d -> 1d "
-                                             grays = z_zero
                                              CALL pw_scatter_p_${kind}$ (pw1, grays)
                                              nloc = pw2%pw_grid%npts_local
                                              ALLOCATE (c_in(nloc(1), nloc(2), nloc(3)))
@@ -1588,8 +1649,8 @@ CONTAINS
                            c_1d(1:SIZE(c)) => c
                            ASSOCIATE (g_hatmap => pw%pw_grid%g_hatmap, ngpts => SIZE(pw%pw_grid%gsq))
 
-                              ! should only zero the unused bits (but the zero is needed)
-                              IF (.NOT. PRESENT(scale)) c = 0.0_dp
+                              ! A complete full-space map overwrites every entry exactly once.
+                              IF (.NOT. PRESENT(scale) .AND. (pw%pw_grid%grid_span == HALFSPACE .OR. ngpts /= SIZE(c))) c = 0.0_dp
 
                               IF (PRESENT(scale)) THEN
 !$OMP PARALLEL DO PRIVATE(gpt) DEFAULT(NONE) SHARED(c_1d, pw, scale)
@@ -1961,7 +2022,7 @@ CONTAINS
 !> \note
 !>      Calculate the derivative dx^n(1) dy^n(2) dz^n(3) PW
 ! **************************************************************************************************
-                  SUBROUTINE pw_derive(pw, n)
+                  SUBROUTINE pw_derive_inplace(pw, n)
 
                      TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: pw
                      INTEGER, DIMENSION(3), INTENT(IN)                  :: n
@@ -2005,7 +2066,71 @@ CONTAINS
 
                      CALL timestop(handle)
 
-                  END SUBROUTINE pw_derive
+                  END SUBROUTINE pw_derive_inplace
+
+! **************************************************************************************************
+!> \brief Calculate the derivative of a plane wave vector into a separate output
+!> \param pw_out ...
+!> \param pw_in ...
+!> \param n ...
+! **************************************************************************************************
+                  SUBROUTINE pw_derive_out(pw_out, pw_in, n)
+
+                     TYPE(pw_c1d_gs_type), INTENT(INOUT)                :: pw_out
+                     TYPE(pw_c1d_gs_type), INTENT(IN)                   :: pw_in
+                     INTEGER, DIMENSION(3), INTENT(IN)                  :: n
+
+                     CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_derive'
+
+                     COMPLEX(KIND=dp)                                   :: im
+                     INTEGER                                            :: handle, idir, idx, m
+
+                     CALL timeset(routineN, handle)
+
+                     IF (ANY(n < 0)) &
+                        CPABORT("Nonnegative exponents are not supported!")
+
+                     IF (.NOT. ASSOCIATED(pw_out%pw_grid, pw_in%pw_grid)) THEN
+                        CALL pw_copy(pw_in, pw_out)
+                        CALL pw_derive_inplace(pw_out, n)
+                        CALL timestop(handle)
+                        RETURN
+                     END IF
+
+                     m = SUM(n)
+                     im = gaussi**m
+
+                     DO idir = 1, 3
+                        IF (n(idir) == 1) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(pw_out,pw_in,idir) PRIVATE(idx)
+                           DO idx = 1, SIZE(pw_out%array)
+                              pw_out%array(idx) = pw_in%array(idx)*pw_out%pw_grid%g(idir, idx)
+                           END DO
+!$OMP END PARALLEL DO
+                        ELSE IF (n(idir) > 1) THEN
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(n, pw_out,pw_in,idir) PRIVATE(idx)
+                           DO idx = 1, SIZE(pw_out%array)
+                              pw_out%array(idx) = pw_in%array(idx)*pw_out%pw_grid%g(idir, idx)**n(idir)
+                           END DO
+!$OMP END PARALLEL DO
+                        ELSE IF (idir == 1) THEN
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(pw_out, pw_in)
+                           pw_out%array(:) = pw_in%array(:)
+!$OMP END PARALLEL WORKSHARE
+                        END IF
+                     END DO
+
+                     ! im can take the values 1, -1, i, -i
+                     ! skip this if im == 1
+                     IF (ABS(REAL(im, KIND=dp) - 1.0_dp) > 1.0E-10_dp) THEN
+!$OMP PARALLEL WORKSHARE DEFAULT(NONE) SHARED(im, pw_out)
+                        pw_out%array(:) = im*pw_out%array(:)
+!$OMP END PARALLEL WORKSHARE
+                     END IF
+
+                     CALL timestop(handle)
+
+                  END SUBROUTINE pw_derive_out
 
 ! **************************************************************************************************
 !> \brief Calculate the Laplacian of a plane wave vector

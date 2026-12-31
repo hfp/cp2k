@@ -17,15 +17,26 @@ MODULE parallel_gemm_api
                                               C_INT,&
                                               C_LOC,&
                                               C_PTR
-   USE cp_cfm_basic_linalg,             ONLY: cp_cfm_gemm
-   USE cp_cfm_types,                    ONLY: cp_cfm_type
-   USE cp_fm_basic_linalg,              ONLY: cp_fm_gemm
-   USE cp_fm_types,                     ONLY: cp_fm_get_mm_type,&
+   USE cp_cfm_basic_linalg,             ONLY: cp_cfm_contract_AB_diag,&
+                                              cp_cfm_gemm
+   USE cp_cfm_types,                    ONLY: cp_cfm_create,&
+                                              cp_cfm_get_info,&
+                                              cp_cfm_release,&
+                                              cp_cfm_type
+   USE cp_fm_basic_linalg,              ONLY: cp_fm_contract_AB_diag,&
+                                              cp_fm_gemm
+   USE cp_fm_struct,                    ONLY: cp_fm_struct_equivalent
+   USE cp_fm_types,                     ONLY: cp_fm_create,&
+                                              cp_fm_get_info,&
+                                              cp_fm_get_mm_type,&
+                                              cp_fm_release,&
                                               cp_fm_set_all_submatrix,&
                                               cp_fm_type
    USE input_constants,                 ONLY: do_cosma,&
                                               do_scalapack
    USE kinds,                           ONLY: dp
+   USE mathconstants,                   ONLY: z_one,&
+                                              z_zero
    USE offload_api,                     ONLY: offload_activate_chosen_device
 #include "./base/base_uses.f90"
 
@@ -34,12 +45,20 @@ MODULE parallel_gemm_api
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'parallel_gemm_api'
 
-   PUBLIC :: parallel_gemm
+   PUBLIC :: cfm_contract_ABA, contract_ABA_diag, fm_contract_ABA, parallel_gemm
 
    INTERFACE parallel_gemm
       MODULE PROCEDURE parallel_gemm_fm
       MODULE PROCEDURE parallel_gemm_cfm
    END INTERFACE parallel_gemm
+
+   INTERFACE contract_ABA_diag
+      MODULE PROCEDURE fm_contract_ABA_diag, cfm_contract_ABA_diag
+   END INTERFACE contract_ABA_diag
+
+   INTERFACE fm_contract_ABA
+      MODULE PROCEDURE fm_contract_ABA, fm_contract_ABA_set
+   END INTERFACE fm_contract_ABA
 
 CONTAINS
 
@@ -193,6 +212,214 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE parallel_gemm_cfm
+
+! **************************************************************************************************
+!> \brief Computes A^T B A for square matrices: A, B and C are n x n matrices with the same
+!>        layout. A rectangular A (n x m, with B n x n and C m x m) is not supported.
+!> \param matrix_A left and right matrix A (n x n)
+!> \param matrix_B input matrix B (n x n); overwritten by A^T B A if matrix_C is absent
+!> \param matrix_C optional output matrix C = A^T B A (n x n)
+!> \param workspace optional reusable scratch matrix with the same layout as A;
+!>        its contents are overwritten and it must not alias the input or output matrices
+! **************************************************************************************************
+   SUBROUTINE fm_contract_ABA(matrix_A, matrix_B, matrix_C, workspace)
+      TYPE(cp_fm_type), INTENT(IN)                       :: matrix_A
+      TYPE(cp_fm_type), INTENT(INOUT)                    :: matrix_B
+      TYPE(cp_fm_type), INTENT(INOUT), OPTIONAL          :: matrix_C, workspace
+
+      INTEGER                                            :: ncol, nrow
+      LOGICAL                                            :: compatible_workspace
+      TYPE(cp_fm_type)                                   :: work
+
+      CPASSERT(ASSOCIATED(matrix_A%matrix_struct))
+      CPASSERT(ASSOCIATED(matrix_B%matrix_struct))
+      CALL cp_fm_get_info(matrix_A, nrow_global=nrow, ncol_global=ncol)
+      CPASSERT(nrow == ncol)
+      IF (PRESENT(workspace)) THEN
+         compatible_workspace = cp_fm_struct_equivalent(matrix_A%matrix_struct, workspace%matrix_struct)
+         compatible_workspace = compatible_workspace .AND. &
+                                ALL(matrix_A%matrix_struct%descriptor == workspace%matrix_struct%descriptor)
+         CPASSERT(compatible_workspace)
+         CPASSERT(ASSOCIATED(workspace%local_data))
+         CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_A%local_data))
+         CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_B%local_data))
+         IF (PRESENT(matrix_C)) THEN
+            CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_C%local_data))
+         END IF
+         work = workspace
+      ELSE
+         CALL cp_fm_create(work, matrix_A%matrix_struct)
+      END IF
+
+      CALL parallel_gemm("N", "N", nrow, nrow, nrow, 1.0_dp, matrix_B, matrix_A, &
+                         0.0_dp, work)
+      IF (PRESENT(matrix_C)) THEN
+         CPASSERT(ASSOCIATED(matrix_C%matrix_struct))
+         CALL parallel_gemm("T", "N", nrow, nrow, nrow, 1.0_dp, matrix_A, work, &
+                            0.0_dp, matrix_C)
+      ELSE
+         CALL parallel_gemm("T", "N", nrow, nrow, nrow, 1.0_dp, matrix_A, work, &
+                            0.0_dp, matrix_B)
+      END IF
+
+      IF (.NOT. PRESENT(workspace)) CALL cp_fm_release(work)
+
+   END SUBROUTINE fm_contract_ABA
+
+! **************************************************************************************************
+!> \brief Computes A^T B_i A for a set of square matrices B_i: A, B_i and C_i are n x n matrices
+!>        with the same layout, as in fm_contract_ABA.
+!> \param matrix_A left and right matrix A (n x n)
+!> \param matrix_B input matrices B_i (n x n); overwritten by A^T B_i A if matrix_C is absent
+!> \param matrix_C optional output matrices C_i = A^T B_i A (n x n), as many as matrices B_i
+! **************************************************************************************************
+   SUBROUTINE fm_contract_ABA_set(matrix_A, matrix_B, matrix_C)
+      TYPE(cp_fm_type), INTENT(IN)                       :: matrix_A
+      TYPE(cp_fm_type), DIMENSION(:), INTENT(INOUT)      :: matrix_B
+      TYPE(cp_fm_type), DIMENSION(:), INTENT(INOUT), &
+         OPTIONAL                                        :: matrix_C
+
+      INTEGER                                            :: i, ncol, nrow
+      TYPE(cp_fm_type)                                   :: work
+
+      CPASSERT(ASSOCIATED(matrix_A%matrix_struct))
+      CALL cp_fm_get_info(matrix_A, nrow_global=nrow, ncol_global=ncol)
+      CPASSERT(nrow == ncol)
+      IF (PRESENT(matrix_C)) THEN
+         CPASSERT(SIZE(matrix_C) == SIZE(matrix_B))
+      END IF
+      CALL cp_fm_create(work, matrix_A%matrix_struct)
+
+      DO i = 1, SIZE(matrix_B)
+         IF (PRESENT(matrix_C)) THEN
+            CALL fm_contract_ABA(matrix_A, matrix_B(i), matrix_C(i), workspace=work)
+         ELSE
+            CALL fm_contract_ABA(matrix_A, matrix_B(i), workspace=work)
+         END IF
+      END DO
+
+      CALL cp_fm_release(work)
+
+   END SUBROUTINE fm_contract_ABA_set
+
+! **************************************************************************************************
+!> \brief Computes A^H B A for square complex matrices: A, B and C are n x n matrices with the same
+!>        layout. A rectangular A (n x m, with B n x n and C m x m) is not supported.
+!> \param matrix_A left and right matrix A (n x n); H denotes its Hermitian transpose
+!> \param matrix_B input matrix B (n x n); overwritten by A^H B A if matrix_C is absent
+!> \param matrix_C optional output matrix C = A^H B A (n x n)
+!> \param workspace optional reusable scratch matrix with the same layout as A;
+!>        its contents are overwritten and it must not alias the input or output matrices
+! **************************************************************************************************
+   SUBROUTINE cfm_contract_ABA(matrix_A, matrix_B, matrix_C, workspace)
+      TYPE(cp_cfm_type), INTENT(IN)                      :: matrix_A
+      TYPE(cp_cfm_type), INTENT(INOUT)                   :: matrix_B
+      TYPE(cp_cfm_type), INTENT(INOUT), OPTIONAL         :: matrix_C, workspace
+
+      INTEGER                                            :: ncol, nrow
+      LOGICAL                                            :: compatible_workspace
+      TYPE(cp_cfm_type)                                  :: work
+
+      CPASSERT(ASSOCIATED(matrix_A%matrix_struct))
+      CPASSERT(ASSOCIATED(matrix_B%matrix_struct))
+      CALL cp_cfm_get_info(matrix_A, nrow_global=nrow, ncol_global=ncol)
+      CPASSERT(nrow == ncol)
+      IF (PRESENT(workspace)) THEN
+         compatible_workspace = cp_fm_struct_equivalent(matrix_A%matrix_struct, workspace%matrix_struct)
+         compatible_workspace = compatible_workspace .AND. &
+                                ALL(matrix_A%matrix_struct%descriptor == workspace%matrix_struct%descriptor)
+         CPASSERT(compatible_workspace)
+         CPASSERT(ASSOCIATED(workspace%local_data))
+         CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_A%local_data))
+         CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_B%local_data))
+         IF (PRESENT(matrix_C)) THEN
+            CPASSERT(.NOT. ASSOCIATED(workspace%local_data, matrix_C%local_data))
+         END IF
+         work = workspace
+      ELSE
+         CALL cp_cfm_create(work, matrix_A%matrix_struct)
+      END IF
+
+      CALL parallel_gemm("N", "N", nrow, nrow, nrow, z_one, matrix_B, matrix_A, &
+                         z_zero, work)
+      IF (PRESENT(matrix_C)) THEN
+         CPASSERT(ASSOCIATED(matrix_C%matrix_struct))
+         CALL parallel_gemm("C", "N", nrow, nrow, nrow, z_one, matrix_A, work, &
+                            z_zero, matrix_C)
+      ELSE
+         CALL parallel_gemm("C", "N", nrow, nrow, nrow, z_one, matrix_A, work, &
+                            z_zero, matrix_B)
+      END IF
+
+      IF (.NOT. PRESENT(workspace)) CALL cp_cfm_release(work)
+
+   END SUBROUTINE cfm_contract_ABA
+
+! **************************************************************************************************
+!> \brief Compute the real part of diag(A^T B A) for a range of columns of A.
+!> \param A coefficient matrix (m x n)
+!> \param B operator (m x m)
+!> \param diag replicated result for SIZE(diag) consecutive columns
+!> \param work separate matrix with the layout of A, receives B A in the selected columns
+!> \param first_col first global column to contract (default 1)
+! **************************************************************************************************
+   SUBROUTINE fm_contract_ABA_diag(A, B, diag, work, first_col)
+      TYPE(cp_fm_type), INTENT(IN)                       :: A, B
+      REAL(KIND=dp), CONTIGUOUS, INTENT(OUT)             :: diag(:)
+      TYPE(cp_fm_type), INTENT(INOUT)                    :: work
+      INTEGER, INTENT(IN), OPTIONAL                      :: first_col
+
+      INTEGER                                            :: first, m, n
+
+      m = A%matrix_struct%nrow_global
+      n = SIZE(diag)
+      first = 1
+      IF (PRESENT(first_col)) first = first_col
+      CPASSERT(first >= 1)
+      CPASSERT(n <= A%matrix_struct%ncol_global - first + 1)
+      CPASSERT(B%matrix_struct%nrow_global == m)
+      CPASSERT(B%matrix_struct%ncol_global == m)
+      CPASSERT(cp_fm_struct_equivalent(A%matrix_struct, work%matrix_struct))
+      CPASSERT(.NOT. ASSOCIATED(work%local_data, A%local_data))
+      CPASSERT(.NOT. ASSOCIATED(work%local_data, B%local_data))
+      IF (n == 0) RETURN
+
+      CALL parallel_gemm('N', 'N', m, n, m, 1.0_dp, B, A, 0.0_dp, work, b_first_col=first, c_first_col=first)
+      CALL cp_fm_contract_AB_diag(A, work, diag, first)
+   END SUBROUTINE fm_contract_ABA_diag
+
+! **************************************************************************************************
+!> \brief Compute the real part of diag(A^H B A) for a range of columns of A.
+!> \param A coefficient matrix (m x n)
+!> \param B operator (m x m)
+!> \param diag replicated result for SIZE(diag) consecutive columns
+!> \param work separate matrix with the layout of A, receives B A in the selected columns
+!> \param first_col first global column to contract (default 1)
+! **************************************************************************************************
+   SUBROUTINE cfm_contract_ABA_diag(A, B, diag, work, first_col)
+      TYPE(cp_cfm_type), INTENT(IN)                      :: A, B
+      REAL(KIND=dp), CONTIGUOUS, INTENT(OUT)             :: diag(:)
+      TYPE(cp_cfm_type), INTENT(INOUT)                   :: work
+      INTEGER, INTENT(IN), OPTIONAL                      :: first_col
+
+      INTEGER                                            :: first, m, n
+
+      m = A%matrix_struct%nrow_global
+      n = SIZE(diag)
+      first = 1
+      IF (PRESENT(first_col)) first = first_col
+      CPASSERT(first >= 1)
+      CPASSERT(n <= A%matrix_struct%ncol_global - first + 1)
+      CPASSERT(B%matrix_struct%nrow_global == m)
+      CPASSERT(B%matrix_struct%ncol_global == m)
+      CPASSERT(cp_fm_struct_equivalent(A%matrix_struct, work%matrix_struct))
+      CPASSERT(.NOT. ASSOCIATED(work%local_data, A%local_data))
+      CPASSERT(.NOT. ASSOCIATED(work%local_data, B%local_data))
+      IF (n == 0) RETURN
+
+      CALL parallel_gemm('N', 'N', m, n, m, z_one, B, A, z_zero, work, b_first_col=first, c_first_col=first)
+      CALL cp_cfm_contract_AB_diag(A, work, diag, first)
+   END SUBROUTINE cfm_contract_ABA_diag
 
 #if defined(__COSMA)
 ! **************************************************************************************************

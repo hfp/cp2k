@@ -23,26 +23,26 @@ MODULE qs_wannier90
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
    USE cp_cfm_types,                    ONLY: &
         cp_cfm_copy_general, cp_cfm_create, cp_cfm_get_element, cp_cfm_get_info, &
-        cp_cfm_get_submatrix, cp_cfm_release, cp_cfm_set_submatrix, cp_cfm_to_cfm, cp_cfm_type, &
-        cp_fm_to_cfm
+        cp_cfm_get_submatrix, cp_cfm_release, cp_cfm_set_submatrix, cp_cfm_to_cfm, cp_cfm_type
    USE cp_control_types,                ONLY: dft_control_type
    USE cp_dbcsr_api,                    ONLY: &
-        dbcsr_add, dbcsr_create, dbcsr_deallocate_matrix, dbcsr_desymmetrize, dbcsr_get_block_p, &
-        dbcsr_p_type, dbcsr_scale, dbcsr_set, dbcsr_type, dbcsr_type_antisymmetric, &
-        dbcsr_type_no_symmetry, dbcsr_type_symmetric
+        dbcsr_add, dbcsr_clear, dbcsr_copy, dbcsr_create, dbcsr_deallocate_matrix, &
+        dbcsr_desymmetrize, dbcsr_get_block_p, dbcsr_p_type, dbcsr_release, dbcsr_scale, &
+        dbcsr_set, dbcsr_transposed, dbcsr_type, dbcsr_type_antisymmetric, dbcsr_type_no_symmetry, &
+        dbcsr_type_symmetric
    USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
-   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_fm,&
+   USE cp_dbcsr_operations,             ONLY: copy_dbcsr_to_cfm,&
                                               dbcsr_deallocate_matrix_set
    USE cp_files,                        ONLY: close_file,&
                                               open_file
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
                                               cp_fm_struct_release,&
                                               cp_fm_struct_type
-   USE cp_fm_types,                     ONLY: cp_fm_create,&
-                                              cp_fm_release,&
-                                              cp_fm_type
-   USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit,&
+   USE cp_log_handling,                 ONLY: cp_get_default_logger,&
+                                              cp_logger_get_default_io_unit,&
                                               cp_logger_type
+   USE input_constants,                 ONLY: plus_u_lowdin,&
+                                              plus_u_tensorial
    USE input_section_types,             ONLY: section_vals_get,&
                                               section_vals_get_subs_vals,&
                                               section_vals_type,&
@@ -55,6 +55,7 @@ MODULE qs_wannier90
                                               kpoint_initialize,&
                                               kpoint_initialize_mo_set,&
                                               kpoint_initialize_mos,&
+                                              kpoint_set_mo_occupation,&
                                               rskp_transform
    USE kpoint_mo_symmetry_methods,      ONLY: kpoint_same_periodic,&
                                               kpoint_transform_scf_mo
@@ -79,6 +80,7 @@ MODULE qs_wannier90
    USE qs_gamma2kp,                     ONLY: create_kp_from_gamma
    USE qs_kind_types,                   ONLY: get_qs_kind,&
                                               qs_kind_type
+   USE qs_kpoint_density_state,         ONLY: kpoint_density_state_active
    USE qs_mo_types,                     ONLY: get_mo_set,&
                                               mo_set_type
    USE qs_moments,                      ONLY: build_berry_kpoint_matrix
@@ -126,7 +128,8 @@ MODULE qs_wannier90
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER      :: sinmat => NULL(), cosmat => NULL()
    END TYPE berry_matrix_type
 
-   PUBLIC :: wannier90_interface, prepare_wannier90_scf_mos
+   PUBLIC :: wannier90_interface, full_kpoint_mesh_with_orbitals, &
+             diagonalization_gives_scf_orbitals, scf_has_all_kpoints
 
 ! **************************************************************************************************
 
@@ -346,7 +349,6 @@ CONTAINS
       TYPE(cp_cfm_type), POINTER                         :: cmo_coeff_source
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct_ao, matrix_struct_mmn, &
                                                             matrix_struct_work
-      TYPE(cp_fm_type)                                   :: mat_imag, mat_real
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks, matrix_s, soc_matrices
       TYPE(dbcsr_type), POINTER                          :: cmatrix, cmatrix_full, loop_imag, &
                                                             loop_real, rmatrix, rmatrix_full
@@ -1057,7 +1059,7 @@ CONTAINS
                                         berry_matrix(i)%sinmat, bvec, ordered=ordered_berry, ordered_kpoints=berry_kpoint)
       END DO
       ! work matrices for MOs (all group)
-      kp => kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
       CALL get_mo_set(kp%mos(ispin), nmo=nmo)
       IF (ordered_berry .AND. nmo /= nscalar) THEN
          CPABORT("WANNIER90: unexpected orbital count in export.")
@@ -1074,8 +1076,6 @@ CONTAINS
                                ncol_global=nao, &
                                para_env=para_env, &
                                context=blacs_env)
-      CALL cp_fm_create(mat_real, matrix_struct_ao)
-      CALL cp_fm_create(mat_imag, matrix_struct_ao)
       CALL cp_cfm_create(omat_cfm, matrix_struct_ao)
       ! work matrices for Mmn(k,b) integrals
       NULLIFY (matrix_struct_mmn)
@@ -1099,8 +1099,8 @@ CONTAINS
          CALL cp_dbcsr_alloc_block_from_nbl(rmatrix_full, overlap_nl)
          CALL cp_dbcsr_alloc_block_from_nbl(cmatrix_full, overlap_nl)
       ELSE
-         CALL cp_dbcsr_alloc_block_from_nbl(rmatrix_full, sab_nl, desymmetrize=.TRUE.)
-         CALL cp_dbcsr_alloc_block_from_nbl(cmatrix_full, sab_nl, desymmetrize=.TRUE.)
+         CALL cp_dbcsr_alloc_block_from_nbl(rmatrix_full, sab_nl)
+         CALL cp_dbcsr_alloc_block_from_nbl(cmatrix_full, sab_nl)
       END IF
       !
       CALL get_kpoint_info(kpoint=kpoint, cell_to_index=cell_to_index)
@@ -1122,7 +1122,7 @@ CONTAINS
          ALLOCATE (scalar_values(2*nmo), spinor_values(2*nmo, num_kpts))
          ALLOCATE (spinor_coeff(2*nmo, num_bands, num_kpts), scalar_overlap(nmo, nmo))
          DO ik = 1, num_kpts
-            kp => kpoint%kp_env(ik)%kpoint_env
+            kp => kpoint%kp_env(ik)
             CALL cp_cfm_copy_general(kp%mos(1)%cmo_coeff, fmk1_cfm, para_env)
             CALL get_mo_set(kp%mos(1), eigenvalues=eigenvalues)
             scalar_values(1:nmo) = eigenvalues(1:nmo)
@@ -1135,9 +1135,7 @@ CONTAINS
                CALL dbcsr_scale(rmatrix, -1.0_dp)
                CALL dbcsr_desymmetrize(rmatrix, rmatrix_full)
                CALL dbcsr_desymmetrize(cmatrix, cmatrix_full)
-               CALL copy_dbcsr_to_fm(rmatrix_full, mat_real)
-               CALL copy_dbcsr_to_fm(cmatrix_full, mat_imag)
-               CALL cp_fm_to_cfm(mat_real, mat_imag, omat_cfm)
+               CALL copy_dbcsr_to_cfm(rmatrix_full, cmatrix_full, omat_cfm)
                CALL parallel_gemm("N", "N", nao, nmo, nao, CMPLX(1.0_dp, 0.0_dp, dp), &
                                   omat_cfm, fmk1_cfm, CMPLX(0.0_dp, 0.0_dp, dp), tmp_cfm)
                CALL parallel_gemm("C", "N", nmo, nmo, nao, CMPLX(1.0_dp, 0.0_dp, dp), &
@@ -1146,7 +1144,7 @@ CONTAINS
             END DO
             soc_h(1:nmo, 1:nmo) = soc_xyz(:, :, 3)
             soc_h(nmo + 1:, nmo + 1:) = -soc_xyz(:, :, 3)
-            ! Match H_KS_spinor_kp and CP2K's real-spherical angular-momentum convention.
+            ! Match project_soc and CP2K's real-spherical angular-momentum convention.
             soc_h(1:nmo, nmo + 1:) = soc_xyz(:, :, 1) + CMPLX(0.0_dp, 1.0_dp, dp)*soc_xyz(:, :, 2)
             soc_h(nmo + 1:, 1:nmo) = soc_xyz(:, :, 1) - CMPLX(0.0_dp, 1.0_dp, dp)*soc_xyz(:, :, 2)
             DO ib = 1, 2*nmo
@@ -1166,7 +1164,7 @@ CONTAINS
          IF (iw > 0) WRITE (iw, '(T2,A,I0)') "TOPOLOGY| Scalar bands in SOC second variation: ", nmo
       END IF
       ! Eigenvalues determine the projection windows and the sampled spectral gaps.
-      kp => kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
       CALL get_mo_set(kp%mos(ispin), nmo=nmo)
       CPASSERT(nmo >= nscalar)
       ALLOCATE (eigval(MERGE(2*nmo, nmo, do_soc)))
@@ -1187,7 +1185,7 @@ CONTAINS
             eigval(:) = spinor_values(:, ik)
          ELSE IF (my_kpgrp) THEN
             ikpgr = ik - kp_range(1) + 1
-            kp => kpoint%kp_env(ikpgr)%kpoint_env
+            kp => kpoint%kp_env(ikpgr)
             CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues)
             eigval(1:nmo) = eigenvalues(1:nmo)
          ELSE
@@ -1304,7 +1302,7 @@ CONTAINS
          my_kpgrp = (ik >= kpoint%kp_range(1) .AND. ik <= kpoint%kp_range(2))
          IF (my_kpgrp) THEN
             ikk = ik - kpoint%kp_range(1) + 1
-            kp => kpoint%kp_env(ikk)%kpoint_env
+            kp => kpoint%kp_env(ikk)
             cmo_coeff_source => kp%mos(ispin)%cmo_coeff
          ELSE
             NULLIFY (cmo_coeff_source, kp)
@@ -1317,7 +1315,7 @@ CONTAINS
             mygrp = (ik2 >= kpoint%kp_range(1) .AND. ik2 <= kpoint%kp_range(2))
             IF (mygrp) THEN
                ikk = ik2 - kpoint%kp_range(1) + 1
-               kp => kpoint%kp_env(ikk)%kpoint_env
+               kp => kpoint%kp_env(ikk)
                cmo_coeff_source => kp%mos(ispin)%cmo_coeff
             ELSE
                NULLIFY (cmo_coeff_source, kp)
@@ -1348,9 +1346,7 @@ CONTAINS
             END IF
             !
             ! calculate M_(mn)^(k,b) = C(k)^H O(k,b) C(k+b)
-            CALL copy_dbcsr_to_fm(rmatrix_full, mat_real)
-            CALL copy_dbcsr_to_fm(cmatrix_full, mat_imag)
-            CALL cp_fm_to_cfm(mat_real, mat_imag, omat_cfm)
+            CALL copy_dbcsr_to_cfm(rmatrix_full, cmatrix_full, omat_cfm)
             CALL parallel_gemm("N", "N", nao, nmo, nao, CMPLX(1.0_dp, 0.0_dp, KIND=dp), &
                                omat_cfm, fmk2_cfm, CMPLX(0.0_dp, 0.0_dp, KIND=dp), tmp_cfm)
             CALL parallel_gemm("C", "N", nmo, nmo, nao, CMPLX(1.0_dp, 0.0_dp, KIND=dp), &
@@ -1429,7 +1425,7 @@ CONTAINS
             END IF
          END IF
          DO ik = 1, num_kpts
-            kp => kpoint%kp_env(ik)%kpoint_env
+            kp => kpoint%kp_env(ik)
             CALL cp_cfm_copy_general(kp%mos(spin_channel)%cmo_coeff, fmk1_cfm, para_env)
             CALL cp_cfm_get_submatrix(fmk1_cfm, export_scalar)
             IF (do_soc) THEN
@@ -1464,9 +1460,7 @@ CONTAINS
                                 cell_to_index=cell_to_index, sab_nl=sab_nl)
             CALL dbcsr_desymmetrize(rmatrix, rmatrix_full)
             CALL dbcsr_desymmetrize(cmatrix, cmatrix_full)
-            CALL copy_dbcsr_to_fm(rmatrix_full, mat_real)
-            CALL copy_dbcsr_to_fm(cmatrix_full, mat_imag)
-            CALL cp_fm_to_cfm(mat_real, mat_imag, omat_cfm)
+            CALL copy_dbcsr_to_cfm(rmatrix_full, cmatrix_full, omat_cfm)
             CALL cp_cfm_get_submatrix(omat_cfm, parity_metric)
             CALL inversion_representation(parity_metric, export_coeff, parity_map, parity_phase, &
                                           parity_energies(band_indices), do_soc .AND. time_reversal, parity_tolerance, &
@@ -1544,8 +1538,6 @@ CONTAINS
       CALL cp_cfm_release(fmk2_cfm)
       CALL cp_cfm_release(tmp_cfm)
       CALL cp_fm_struct_release(matrix_struct_ao)
-      CALL cp_fm_release(mat_real)
-      CALL cp_fm_release(mat_imag)
       CALL cp_cfm_release(omat_cfm)
       CALL cp_fm_struct_release(matrix_struct_mmn)
       CALL cp_cfm_release(mmn_cfm)
@@ -1646,6 +1638,221 @@ CONTAINS
    END SUBROUTINE wannier90_files
 
 ! **************************************************************************************************
+!> \brief Full k-point mesh with orbitals for programs that need more k-points than the SCF has. The
+!>        SCF orbitals are rotated to the full mesh (keyword REUSE_SCF_MOS). If this is switched off or
+!>        fails, the Kohn-Sham matrix is diagonalized on the full mesh. If a diagonalization does not
+!>        give the SCF orbitals (diagonalization_gives_scf_orbitals), they are always rotated.
+!> \param qs_env the QS environment
+!> \param print_section print section of the program, CASINO or TREXIO
+!> \param kpoints_scf the converged SCF k-point object; its orbitals are not changed
+!> \param kpoints_out the k-point object to write, created here, the caller releases it
+! **************************************************************************************************
+   SUBROUTINE full_kpoint_mesh_with_orbitals(qs_env, print_section, kpoints_scf, kpoints_out)
+      TYPE(qs_environment_type), INTENT(IN), POINTER     :: qs_env
+      TYPE(section_vals_type), INTENT(IN), POINTER       :: print_section
+      TYPE(kpoint_type), POINTER                         :: kpoints_scf, kpoints_out
+
+      CHARACTER(LEN=*), PARAMETER :: routineN = 'full_kpoint_mesh_with_orbitals'
+
+      CHARACTER(LEN=default_string_length)               :: program_name, reuse_reason
+      INTEGER                                            :: aligned_blocks, aligned_max_size, &
+                                                            handle, nimages, output_unit
+      INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
+      LOGICAL                                            :: diis_step, reuse_scf_mos, &
+                                                            reused_scf_mos, rotate_only
+      REAL(KIND=dp)                                      :: aligned_min_svalue
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      TYPE(cp_logger_type), POINTER                      :: logger
+      TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks, matrix_s
+      TYPE(mo_set_type), DIMENSION(:), POINTER           :: mos
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(neighbor_list_set_p_type), DIMENSION(:), &
+         POINTER                                         :: sab_nl
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(qs_scf_env_type), POINTER                     :: scf_env
+      TYPE(scf_control_type), POINTER                    :: scf_control
+
+      CALL timeset(routineN, handle)
+
+      NULLIFY (blacs_env, cell, cell_to_index, logger, matrix_ks, matrix_s, mos, &
+               para_env, particle_set, sab_nl, scf_control, scf_env)
+
+      ! name of the print section = name of the program
+      program_name = print_section%section%name
+
+      logger => cp_get_default_logger()
+      output_unit = cp_logger_get_default_io_unit(logger)
+      CALL section_vals_val_get(print_section, "REUSE_SCF_MOS", l_val=reuse_scf_mos)
+      CALL get_qs_env(qs_env, para_env=para_env, blacs_env=blacs_env, cell=cell, &
+                      particle_set=particle_set, mos=mos, sab_kp=sab_nl, &
+                      matrix_ks_kp=matrix_ks, matrix_s_kp=matrix_s, scf_env=scf_env, scf_control=scf_control)
+
+      CALL create_full_kpoint_mesh(kpoints_scf, particle_set, cell, para_env, program_name, kpoints_out)
+
+      CALL kpoint_env_initialize(kpoints_out, para_env, blacs_env)
+      CALL kpoint_initialize_mos(kpoints_out, mos)
+      CALL kpoint_initialize_mo_set(kpoints_out)
+      ! nimages of the SCF in dft_control stays unchanged, the forces need it
+      CALL kpoint_init_cell_index(kpoints_out, sab_nl, para_env, nimages)
+
+      reused_scf_mos = .FALSE.
+      reuse_reason = ""
+      aligned_blocks = 0
+      aligned_max_size = 0
+      aligned_min_svalue = 0.0_dp
+      ! without a diagonalization that gives the SCF orbitals, REUSE_SCF_MOS F is not possible
+      rotate_only = .NOT. diagonalization_gives_scf_orbitals(qs_env, with_occupations=program_name == "TREXIO")
+      IF (rotate_only .OR. (reuse_scf_mos .AND. .NOT. scf_control%use_ot)) THEN
+         CALL get_kpoint_info(kpoints_out, cell_to_index=cell_to_index)
+         CALL prepare_wannier90_scf_mos(kpoints_out, kpoints_scf, matrix_s, matrix_ks, &
+                                        cell_to_index, sab_nl, para_env, reused_scf_mos, &
+                                        reuse_reason, aligned_blocks, aligned_max_size, &
+                                        aligned_min_svalue, check_eigenstates=.NOT. rotate_only)
+      ELSE IF (reuse_scf_mos) THEN
+         reuse_reason = "OT orbitals need not be eigenstates of the Kohn-Sham matrix"
+      END IF
+      IF (rotate_only .AND. .NOT. reused_scf_mos) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "The SCF orbitals could not be rotated to the full k-point mesh ("// &
+                       TRIM(reuse_reason)//"). Use KPOINTS%FULL_GRID T with SYMMETRY F.")
+      END IF
+      IF (reused_scf_mos) THEN
+         IF (output_unit > 0) THEN
+            WRITE (output_unit, '(T2,A)') &
+               TRIM(program_name)//"| Reused SCF MO coefficients for the full k-point grid."
+            IF (aligned_blocks > 0) THEN
+               WRITE (output_unit, '(T2,A,I0,A,I0,A,ES10.3)') &
+                  TRIM(program_name)//"| Ritz-stabilized ", aligned_blocks, &
+                  " degenerate SCF MO subspace(s); largest block has ", aligned_max_size, &
+                  " band(s), min metric eigenvalue ", aligned_min_svalue
+            END IF
+         END IF
+      ELSE
+         IF (output_unit > 0) THEN
+            IF (reuse_scf_mos) THEN
+               WRITE (output_unit, '(T2,A,A)') &
+                  TRIM(program_name)//"| Could not reuse SCF MOs: ", TRIM(reuse_reason)
+            END IF
+            WRITE (output_unit, '(T2,A)') &
+               TRIM(program_name)//"| Diagonalizing the full k-point grid for export."
+         END IF
+         diis_step = .FALSE.
+         CALL do_general_diag_kp(matrix_ks, matrix_s, kpoints_out, scf_env, scf_control, .FALSE., &
+                                 diis_step)
+         ! do_general_diag_kp sets the occupation numbers only when it updates the density matrix;
+         ! OT without smearing keeps the fixed occupation numbers from kpoint_initialize_mo_set
+         IF (scf_control%smear%do_smear .OR. .NOT. scf_control%use_ot) THEN
+            CALL kpoint_set_mo_occupation(kpoints_out, scf_control%smear)
+         END IF
+      END IF
+
+      CALL timestop(handle)
+
+   END SUBROUTINE full_kpoint_mesh_with_orbitals
+
+! **************************************************************************************************
+!> \brief Create the k-point object of the full mesh, without the k-point reduction of the SCF.
+!> \param kpoints_scf the k-point object of the SCF
+!> \param particle_set the atoms
+!> \param cell the simulation cell
+!> \param para_env all processes; they form one k-point group of the full mesh
+!> \param program_name TREXIO or CASINO, for the error messages
+!> \param kpoints_full the full k-point mesh
+! **************************************************************************************************
+   SUBROUTINE create_full_kpoint_mesh(kpoints_scf, particle_set, cell, para_env, program_name, kpoints_full)
+      TYPE(kpoint_type), POINTER                         :: kpoints_scf
+      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+      TYPE(cell_type), POINTER                           :: cell
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      CHARACTER(LEN=*), INTENT(IN)                       :: program_name
+      TYPE(kpoint_type), POINTER                         :: kpoints_full
+
+      NULLIFY (kpoints_full)
+      CALL kpoint_create(kpoints_full)
+      kpoints_full%kp_scheme = kpoints_scf%kp_scheme
+      kpoints_full%symmetry = .FALSE.
+      kpoints_full%full_grid = .TRUE.
+      kpoints_full%verbose = .FALSE.
+      kpoints_full%use_real_wfn = .FALSE.
+      kpoints_full%eps_geo = kpoints_scf%eps_geo
+      kpoints_full%parallel_group_size = para_env%num_pe
+
+      SELECT CASE (TRIM(kpoints_scf%kp_scheme))
+      CASE ("MONKHORST-PACK", "MACDONALD")
+         kpoints_full%nkp_grid(1:3) = kpoints_scf%nkp_grid(1:3)
+         kpoints_full%kp_shift(1:3) = kpoints_scf%kp_shift(1:3)
+         kpoints_full%gamma_centered = kpoints_scf%gamma_centered
+         CALL kpoint_initialize(kpoints_full, particle_set, cell)
+      CASE ("GENERAL")
+         IF (.NOT. ASSOCIATED(kpoints_scf%xkp_input) .OR. &
+             .NOT. ASSOCIATED(kpoints_scf%wkp_input)) THEN
+            CALL cp_abort(__LOCATION__, TRIM(program_name)//"%FULL_KPOINT_GRID cannot recover "// &
+                          "the unreduced GENERAL k-point set.")
+         END IF
+         IF (SUM(kpoints_scf%wkp_input) <= 0.0_dp) THEN
+            CALL cp_abort(__LOCATION__, TRIM(program_name)//"%FULL_KPOINT_GRID found invalid "// &
+                          "GENERAL k-point weights.")
+         END IF
+         kpoints_full%nkp = SIZE(kpoints_scf%wkp_input)
+         ALLOCATE (kpoints_full%xkp(3, kpoints_full%nkp), kpoints_full%wkp(kpoints_full%nkp))
+         kpoints_full%xkp(:, :) = kpoints_scf%xkp_input(:, :)
+         kpoints_full%wkp(:) = kpoints_scf%wkp_input(:)/SUM(kpoints_scf%wkp_input)
+      CASE DEFAULT
+         CALL cp_abort(__LOCATION__, TRIM(program_name)//"%FULL_KPOINT_GRID supports only "// &
+                       "MONKHORST-PACK, MACDONALD, and GENERAL k-points.")
+      END SELECT
+
+   END SUBROUTINE create_full_kpoint_mesh
+
+! **************************************************************************************************
+!> \brief Whether diagonalizing the Kohn-Sham matrix of each spin gives the orbitals and, if needed, the
+!>        occupation numbers of the SCF. If not, only the SCF orbitals themselves can be used.
+!> \param qs_env the QS environment
+!> \param with_occupations whether the occupation numbers are needed: TREXIO yes, CASINO no
+!> \return false for ROKS, DFT+U with LOWDIN or TENSORIAL, ultrasoft and PAW pseudopotentials, and
+!>         with occupation numbers also for HAIRY_PROBES
+! **************************************************************************************************
+   FUNCTION diagonalization_gives_scf_orbitals(qs_env, with_occupations) RESULT(gives_scf_orbitals)
+      TYPE(qs_environment_type), INTENT(IN), POINTER     :: qs_env
+      LOGICAL, INTENT(IN)                                :: with_occupations
+      LOGICAL                                            :: gives_scf_orbitals
+
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(kpoint_type), POINTER                         :: kpoints
+
+      CALL get_qs_env(qs_env, dft_control=dft_control, kpoints=kpoints)
+      ! ROKS has the same orbitals for both spins, but one Kohn-Sham matrix for each spin; HAIRY_PROBES has
+      ! its own occupation numbers; for DFT+U with LOWDIN or TENSORIAL and for ultrasoft and PAW
+      ! pseudopotentials, a part of the Hamiltonian is added at each k-point and is not in matrix_ks
+      gives_scf_orbitals = .NOT. (dft_control%restricted .OR. &
+                                  (with_occupations .AND. dft_control%hairy_probes) .OR. &
+                                  kpoint_density_state_active(kpoints) .OR. &
+                                  (dft_control%dft_plus_u .AND. &
+                                   ANY(dft_control%plus_u_method_id == [plus_u_lowdin, plus_u_tensorial])))
+
+   END FUNCTION diagonalization_gives_scf_orbitals
+
+! **************************************************************************************************
+!> \brief Whether the SCF calculated all k-points of the mesh, so that none was left out by symmetry.
+!> \param kpoints_scf the k-point object of the SCF
+!> \return true if the SCF has as many k-points as the full mesh or, for GENERAL, the list in the input
+! **************************************************************************************************
+   FUNCTION scf_has_all_kpoints(kpoints_scf) RESULT(has_all_kpoints)
+      TYPE(kpoint_type), INTENT(IN), POINTER             :: kpoints_scf
+      LOGICAL                                            :: has_all_kpoints
+
+      has_all_kpoints = .FALSE.
+      SELECT CASE (TRIM(kpoints_scf%kp_scheme))
+      CASE ("MONKHORST-PACK", "MACDONALD")
+         has_all_kpoints = kpoints_scf%nkp == PRODUCT(kpoints_scf%nkp_grid)
+      CASE ("GENERAL")
+         IF (ASSOCIATED(kpoints_scf%wkp_input)) has_all_kpoints = kpoints_scf%nkp == SIZE(kpoints_scf%wkp_input)
+      END SELECT
+
+   END FUNCTION scf_has_all_kpoints
+
+! **************************************************************************************************
 !> \brief Reconstruct a full Wannier90 k-point MO set from the SCF k-point MOs.
 !> \param kpoint full Wannier90 export k-point object
 !> \param qs_kpoint SCF k-point object
@@ -1660,10 +1867,12 @@ CONTAINS
 !> \param aligned_degenerate_max_size largest aligned degenerate MO block
 !> \param aligned_degenerate_min_svalue smallest S(k)-metric subspace singular value
 !> \param spin_channel Optional single spin channel; otherwise reconstruct all channels.
+!> \param check_eigenstates whether the rotated orbitals must be eigenstates of matrix_ks (default)
 ! **************************************************************************************************
    SUBROUTINE prepare_wannier90_scf_mos(kpoint, qs_kpoint, matrix_s, matrix_ks, cell_to_index, &
                                         sab_nl, para_env, success, reason, aligned_degenerate_blocks, &
-                                        aligned_degenerate_max_size, aligned_degenerate_min_svalue, spin_channel)
+                                        aligned_degenerate_max_size, aligned_degenerate_min_svalue, spin_channel, &
+                                        check_eigenstates)
       TYPE(kpoint_type), POINTER                         :: kpoint, qs_kpoint
       TYPE(dbcsr_p_type), POINTER                        :: matrix_s(:, :), matrix_ks(:, :)
       INTEGER, POINTER                                   :: cell_to_index(:, :, :)
@@ -1675,11 +1884,15 @@ CONTAINS
                                                             aligned_degenerate_max_size
       REAL(KIND=dp), INTENT(OUT)                         :: aligned_degenerate_min_svalue
       INTEGER, INTENT(IN), OPTIONAL                      :: spin_channel
+      LOGICAL, INTENT(IN), OPTIONAL                      :: check_eigenstates
 
       INTEGER                                            :: blocks, first_spin, ispin, last_spin, &
                                                             max_size
+      LOGICAL                                            :: my_check_eigenstates
       REAL(KIND=dp)                                      :: min_svalue
 
+      my_check_eigenstates = .TRUE.
+      IF (PRESENT(check_eigenstates)) my_check_eigenstates = check_eigenstates
       success = .FALSE.
       reason = 'Wannier90 export k-point MOs are not initialized'
       aligned_degenerate_blocks = 0
@@ -1689,7 +1902,7 @@ CONTAINS
       IF (.NOT. ASSOCIATED(kpoint%kp_env)) RETURN
       IF (SIZE(kpoint%kp_env) == 0) RETURN
       first_spin = 1
-      last_spin = SIZE(kpoint%kp_env(1)%kpoint_env%mos)
+      last_spin = SIZE(kpoint%kp_env(1)%mos)
       IF (PRESENT(spin_channel)) THEN
          CPASSERT(spin_channel >= 1 .AND. spin_channel <= last_spin)
          first_spin = spin_channel
@@ -1697,7 +1910,8 @@ CONTAINS
       END IF
       DO ispin = first_spin, last_spin
          CALL prepare_wannier90_spin_mos(kpoint, qs_kpoint, matrix_s, matrix_ks, cell_to_index, &
-                                         sab_nl, para_env, ispin, success, reason, blocks, max_size, min_svalue)
+                                         sab_nl, para_env, ispin, my_check_eigenstates, success, reason, blocks, &
+                                         max_size, min_svalue)
          IF (.NOT. success) RETURN
          IF (blocks > 0) THEN
             IF (aligned_degenerate_blocks == 0) aligned_degenerate_min_svalue = min_svalue
@@ -1718,6 +1932,7 @@ CONTAINS
 !> \param sab_nl Overlap neighbour list.
 !> \param para_env Global parallel environment.
 !> \param ispin Selected spin channel.
+!> \param check_eigenstates Whether the rotated orbitals must be eigenstates of matrix_ks.
 !> \param success Whether all MOs in this channel were reconstructed.
 !> \param reason Explanation if reconstruction is unavailable.
 !> \param aligned_degenerate_blocks Number of aligned blocks.
@@ -1725,8 +1940,8 @@ CONTAINS
 !> \param aligned_degenerate_min_svalue Smallest metric singular value.
 ! **************************************************************************************************
    SUBROUTINE prepare_wannier90_spin_mos(kpoint, qs_kpoint, matrix_s, matrix_ks, cell_to_index, &
-                                         sab_nl, para_env, ispin, success, reason, aligned_degenerate_blocks, &
-                                         aligned_degenerate_max_size, &
+                                         sab_nl, para_env, ispin, check_eigenstates, success, reason, &
+                                         aligned_degenerate_blocks, aligned_degenerate_max_size, &
                                          aligned_degenerate_min_svalue)
       TYPE(kpoint_type), POINTER                         :: kpoint, qs_kpoint
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_s, matrix_ks
@@ -1735,6 +1950,7 @@ CONTAINS
          POINTER                                         :: sab_nl
       TYPE(mp_para_env_type), POINTER                    :: para_env
       INTEGER, INTENT(IN)                                :: ispin
+      LOGICAL, INTENT(IN)                                :: check_eigenstates
       LOGICAL, INTENT(OUT)                               :: success
       CHARACTER(LEN=*), INTENT(OUT)                      :: reason
       INTEGER, INTENT(OUT)                               :: aligned_degenerate_blocks, &
@@ -1792,7 +2008,7 @@ CONTAINS
       IF (.NOT. ok) RETURN
       nsymmetry = COUNT(sym_index > 0)
 
-      kp => kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
       IF (.NOT. ASSOCIATED(kp%mos(ispin)%cmo_coeff)) THEN
          reason = "Wannier90 export k-point MOs are not complex-valued"
          DEALLOCATE (source_kpoint, sym_index)
@@ -1800,7 +2016,7 @@ CONTAINS
       END IF
       CALL get_mo_set(kp%mos(ispin), nao=nao, nmo=nmo)
 
-      kp_source => qs_kpoint%kp_env(1)%kpoint_env
+      kp_source => qs_kpoint%kp_env(1)
       IF (.NOT. ASSOCIATED(kp_source%mos(ispin)%cmo_coeff)) THEN
          reason = "SCF MOs are real-valued; complex symmetry phases cannot be reconstructed"
          DEALLOCATE (source_kpoint, sym_index)
@@ -1822,7 +2038,8 @@ CONTAINS
       source_window = nmo_src > nmo
       degenerate_band_tol = 1.0e-8_dp
       CALL get_kpoint_info(qs_kpoint, kp_range=source_kp_range)
-      IF (source_kp_range(1) /= 1 .OR. source_kp_range(2) /= qs_kpoint%nkp) THEN
+      ! the orbitals are compared with matrix_ks only if every process has all SCF k-points
+      IF (check_eigenstates .AND. (source_kp_range(1) /= 1 .OR. source_kp_range(2) /= qs_kpoint%nkp)) THEN
          reason = "SCF k-point symmetry data are distributed over k-point parallel groups"
          DEALLOCATE (source_kpoint, sym_index)
          RETURN
@@ -1837,7 +2054,7 @@ CONTAINS
          min_gap_spin = 0
          DO ikred = source_kp_range(1), source_kp_range(2)
             ikpgr = ikred - source_kp_range(1) + 1
-            kp_source => qs_kpoint%kp_env(ikpgr)%kpoint_env
+            kp_source => qs_kpoint%kp_env(ikpgr)
             CALL get_mo_set(kp_source%mos(ispin), eigenvalues=eigenvalues)
             band_gap = ABS(eigenvalues(nmo + 1) - eigenvalues(nmo))
             IF (band_gap < local_min_band_gap) THEN
@@ -1890,7 +2107,7 @@ CONTAINS
          NULLIFY (source_cfm)
          IF (my_source_kpgrp) THEN
             ikpgr = ikred - source_kp_range(1) + 1
-            kp_source => qs_kpoint%kp_env(ikpgr)%kpoint_env
+            kp_source => qs_kpoint%kp_env(ikpgr)
             source_cfm => kp_source%mos(ispin)%cmo_coeff
             CALL get_mo_set(kp_source%mos(ispin), eigenvalues=eigenvalues, &
                             occupation_numbers=occupation)
@@ -1944,6 +2161,10 @@ CONTAINS
                   IF (.NOT. ok) THEN
                      reason = candidate_reason
                      CYCLE
+                  END IF
+                  IF (.NOT. check_eigenstates) THEN
+                     sym_index(ik) = isym_try
+                     EXIT
                   END IF
                   CALL ritz_stabilize_wannier90_subspace(dst_cfm, matrix_s, matrix_ks, &
                                                          kpoint%xkp(1:3, ik), cell_to_index, &
@@ -2006,7 +2227,7 @@ CONTAINS
             CALL kpoint_transform_scf_mo(src_cfm, dst_cfm, qs_kpoint, &
                                          ikred, sym_index(ik), ok, reason)
          END IF
-         IF (ok .AND. sym_index(ik) <= 0) THEN
+         IF (ok .AND. check_eigenstates .AND. sym_index(ik) <= 0) THEN
             ! Even a direct k-point copy must be a closed H(k),S(k) subspace. This catches
             ! incomplete degenerate band windows before they can be exported to Wannier90.
             CALL ritz_stabilize_wannier90_subspace(dst_cfm, matrix_s, matrix_ks, &
@@ -2055,7 +2276,7 @@ CONTAINS
 
          IF (my_kpgrp) THEN
             ikpgr = ik - kp_range(1) + 1
-            kp => kpoint%kp_env(ikpgr)%kpoint_env
+            kp => kpoint%kp_env(ikpgr)
             CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues, &
                             occupation_numbers=occupation)
             eigenvalues(1:nmo) = eigenvalues_buffer(1:nmo)
@@ -2107,7 +2328,7 @@ CONTAINS
       TYPE(kpoint_env_type), POINTER                     :: kp
 
       CALL get_kpoint_info(kpoint, nkp=nkp, kp_range=kp_range)
-      kp => kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
       CALL get_mo_set(kp%mos(ispin), nao=nao, nmo=nmo)
       ALLOCATE (mo(nao, nmo, nkp), &
                 eigenvalue_snapshot(nmo, nkp), owner_weight(nkp))
@@ -2116,7 +2337,7 @@ CONTAINS
       owner_weight(:) = 0.0_dp
       DO ik = kp_range(1), kp_range(2)
          ikpgr = ik - kp_range(1) + 1
-         kp => kpoint%kp_env(ikpgr)%kpoint_env
+         kp => kpoint%kp_env(ikpgr)
          CALL cp_cfm_get_submatrix(kp%mos(ispin)%cmo_coeff, mo(:, :, ik))
          CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues)
          eigenvalue_snapshot(1:nmo, ik) = eigenvalues(1:nmo)
@@ -2158,7 +2379,7 @@ CONTAINS
       nmo = SIZE(eigenvalue_snapshot, 1)
       DO ik = kp_range(1), kp_range(2)
          ikpgr = ik - kp_range(1) + 1
-         kp => kpoint%kp_env(ikpgr)%kpoint_env
+         kp => kpoint%kp_env(ikpgr)
          CALL cp_cfm_set_submatrix(kp%mos(ispin)%cmo_coeff, mo(:, :, ik))
          CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues)
          eigenvalues(1:nmo) = eigenvalue_snapshot(1:nmo, ik)
@@ -2220,7 +2441,7 @@ CONTAINS
       NULLIFY (matrix_struct_work)
 
       CALL get_kpoint_info(kpoint, nkp=nkp, kp_range=kp_range)
-      kp => kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
       CALL get_mo_set(kp%mos(ispin), nao=nao, nmo=nmo)
       CPASSERT(SIZE(reference_mo, 1) == nao)
       CPASSERT(SIZE(reference_mo, 2) == nmo)
@@ -2237,7 +2458,7 @@ CONTAINS
          NULLIFY (candidate_source)
          IF (my_kpgrp) THEN
             ikpgr = ik - kp_range(1) + 1
-            kp => kpoint%kp_env(ikpgr)%kpoint_env
+            kp => kpoint%kp_env(ikpgr)
             candidate_source => kp%mos(ispin)%cmo_coeff
             CALL get_mo_set(kp%mos(ispin), eigenvalues=eigenvalues)
             eigenvalue_buffer(1:nmo) = eigenvalues(1:nmo)
@@ -2336,8 +2557,8 @@ CONTAINS
 
       CALL build_wannier90_scf_mapping(kpoint, qs_kpoint, source_kpoint, sym_index, ok, reason)
       IF (.NOT. ok) RETURN
-      kp => kpoint%kp_env(1)%kpoint_env
-      kp_source => qs_kpoint%kp_env(1)%kpoint_env
+      kp => kpoint%kp_env(1)
+      kp_source => qs_kpoint%kp_env(1)
       IF (.NOT. ASSOCIATED(kp%mos(ispin)%cmo_coeff) .OR. &
           .NOT. ASSOCIATED(kp_source%mos(ispin)%cmo_coeff)) THEN
          DEALLOCATE (source_kpoint, sym_index)
@@ -2380,7 +2601,7 @@ CONTAINS
          NULLIFY (source_cfm)
          IF (my_kpgrp) THEN
             ikpgr = ik - kp_range(1) + 1
-            kp => kpoint%kp_env(ikpgr)%kpoint_env
+            kp => kpoint%kp_env(ikpgr)
             source_cfm => kp%mos(ispin)%cmo_coeff
          END IF
          CALL wannier90_copy_cfm_general(source_cfm, ref_cfm, para_env)
@@ -2390,7 +2611,7 @@ CONTAINS
          NULLIFY (source_cfm)
          IF (my_kpgrp) THEN
             ikpgr = ikred - source_kp_range(1) + 1
-            kp_source => qs_kpoint%kp_env(ikpgr)%kpoint_env
+            kp_source => qs_kpoint%kp_env(ikpgr)
             source_cfm => kp_source%mos(ispin)%cmo_coeff
             CALL get_mo_set(kp_source%mos(ispin), eigenvalues=eigenvalues)
             eigenvalues_buffer(1:nmo) = eigenvalues(1:nmo)
@@ -2806,7 +3027,7 @@ CONTAINS
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct
 
       NULLIFY (matrix_struct, cell_to_index, source_cfm)
-      CALL get_mo_set(kpoint%kp_env(1)%kpoint_env%mos(ispin), nao=nao, nmo=nmo)
+      CALL get_mo_set(kpoint%kp_env(1)%mos(ispin), nao=nao, nmo=nmo)
       nk = SIZE(kpoint%xkp, 2)
       CALL get_kpoint_info(kpoint, cell_to_index=cell_to_index)
       CALL cp_fm_struct_create(matrix_struct, nrow_global=nao, ncol_global=nmo, &
@@ -2822,7 +3043,7 @@ CONTAINS
       DO ik = 1, nk
          IF (ik >= kpoint%kp_range(1) .AND. ik <= kpoint%kp_range(2)) THEN
             iklocal = ik - kpoint%kp_range(1) + 1
-            source_cfm => kpoint%kp_env(iklocal)%kpoint_env%mos(ispin)%cmo_coeff
+            source_cfm => kpoint%kp_env(iklocal)%mos(ispin)%cmo_coeff
          ELSE
             NULLIFY (source_cfm)
          END IF
@@ -2865,17 +3086,26 @@ CONTAINS
       TYPE(neighbor_list_set_p_type), POINTER            :: sab_nl(:)
       TYPE(dbcsr_type), INTENT(INOUT)                    :: real_matrix, imag_matrix
 
-      INTEGER                                            :: direction, iatom, ic, icol, &
-                                                            image_cell(3), irow, jatom
+      INTEGER                                            :: iatom, ic, icol, image_cell(3), irow, &
+                                                            jatom
       LOGICAL                                            :: found, symmetric, transposed
       REAL(KIND=dp)                                      :: ci, cr, phase
       REAL(KIND=dp), POINTER                             :: cb(:, :), ib(:, :), rb(:, :), sb(:, :)
+      TYPE(dbcsr_type)                                   :: tmp_imag, tmp_real, tr_imag, tr_real
       TYPE(neighbor_list_iterator_p_type), POINTER       :: iterator(:)
 
       CALL get_neighbor_list_set_p(sab_nl, symmetric=symmetric)
       CPASSERT(symmetric)
+      CALL dbcsr_clear(real_matrix)
+      CALL dbcsr_clear(imag_matrix)
+      CALL cp_dbcsr_alloc_block_from_nbl(real_matrix, sab_nl)
       CALL dbcsr_set(real_matrix, 0.0_dp)
-      CALL dbcsr_set(imag_matrix, 0.0_dp)
+      CALL dbcsr_copy(imag_matrix, real_matrix)
+      CALL dbcsr_create(tmp_real, template=real_matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL dbcsr_create(tmp_imag, template=imag_matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL dbcsr_copy(tmp_real, real_matrix)
+      CALL dbcsr_copy(tmp_imag, real_matrix)
+
       CALL neighbor_list_iterator_create(iterator, sab_nl)
       DO WHILE (neighbor_list_iterate(iterator) == 0)
          CALL get_iterator_info(iterator, iatom=iatom, jatom=jatom, cell=image_cell)
@@ -2887,25 +3117,33 @@ CONTAINS
          CPASSERT(found)
          CALL dbcsr_get_block_p(sinmat(1, ic)%matrix, irow, icol, sb, found=found)
          CPASSERT(found)
-         DO direction = 1, 2
-            IF (direction == 1) THEN
-               irow = iatom
-               icol = jatom
-               transposed = iatom > jatom
-               phase = twopi*DOT_PRODUCT(kright, REAL(image_cell, KIND=dp))
-            ELSE
-               ! B_nu,mu(-R,b) = exp(i b.R) B_mu,nu(R,b)^T, not its Hermitian transpose.
-               ! Self-pair images already occur in both directions in the neighbour list.
-               IF (iatom == jatom) CYCLE
-               irow = jatom
-               icol = iatom
-               transposed = iatom < jatom
-               phase = -twopi*DOT_PRODUCT(kleft, REAL(image_cell, KIND=dp))
-            END IF
-            CALL dbcsr_get_block_p(real_matrix, irow, icol, rb, found=found)
+         transposed = iatom > jatom
+
+         ! Direction 1: (iatom, jatom) block (locally owned)
+         CALL dbcsr_get_block_p(real_matrix, iatom, jatom, rb, found=found)
+         CPASSERT(found)
+         CALL dbcsr_get_block_p(imag_matrix, iatom, jatom, ib, found=found)
+         CPASSERT(found)
+         phase = twopi*DOT_PRODUCT(kright, REAL(image_cell, KIND=dp))
+         cr = COS(phase)
+         ci = SIN(phase)
+         IF (transposed) THEN
+            rb(:, :) = rb(:, :) + cr*TRANSPOSE(cb) - bsign*ci*TRANSPOSE(sb)
+            ib(:, :) = ib(:, :) + ci*TRANSPOSE(cb) + bsign*cr*TRANSPOSE(sb)
+         ELSE
+            rb(:, :) = rb(:, :) + cr*cb(:, :) - bsign*ci*sb(:, :)
+            ib(:, :) = ib(:, :) + ci*cb(:, :) + bsign*cr*sb(:, :)
+         END IF
+
+         ! Direction 2: B_nu,mu(-R,b) = exp(i b.R) B_mu,nu(R,b)^T, not its Hermitian transpose.
+         ! Self-pair images already occur in both directions in the neighbour list.
+         ! Accumulate untransposed at owned (iatom, jatom) and transpose via dbcsr_transposed below.
+         IF (iatom /= jatom) THEN
+            CALL dbcsr_get_block_p(tmp_real, iatom, jatom, rb, found=found)
             CPASSERT(found)
-            CALL dbcsr_get_block_p(imag_matrix, irow, icol, ib, found=found)
+            CALL dbcsr_get_block_p(tmp_imag, iatom, jatom, ib, found=found)
             CPASSERT(found)
+            phase = -twopi*DOT_PRODUCT(kleft, REAL(image_cell, KIND=dp))
             cr = COS(phase)
             ci = SIN(phase)
             IF (transposed) THEN
@@ -2915,9 +3153,20 @@ CONTAINS
                rb(:, :) = rb(:, :) + cr*cb(:, :) - bsign*ci*sb(:, :)
                ib(:, :) = ib(:, :) + ci*cb(:, :) + bsign*cr*sb(:, :)
             END IF
-         END DO
+         END IF
       END DO
       CALL neighbor_list_iterator_release(iterator)
+
+      CALL dbcsr_create(tr_real, template=real_matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL dbcsr_create(tr_imag, template=imag_matrix, matrix_type=dbcsr_type_no_symmetry)
+      CALL dbcsr_transposed(tr_real, tmp_real)
+      CALL dbcsr_transposed(tr_imag, tmp_imag)
+      CALL dbcsr_add(real_matrix, tr_real, 1.0_dp, 1.0_dp)
+      CALL dbcsr_add(imag_matrix, tr_imag, 1.0_dp, 1.0_dp)
+      CALL dbcsr_release(tmp_real)
+      CALL dbcsr_release(tmp_imag)
+      CALL dbcsr_release(tr_real)
+      CALL dbcsr_release(tr_imag)
    END SUBROUTINE transform_wannier90_overlap
 
 ! **************************************************************************************************
@@ -2944,7 +3193,6 @@ CONTAINS
       INTEGER                                            :: nao, ncol
       TYPE(cp_cfm_type)                                  :: kmat_cfm
       TYPE(cp_fm_struct_type), POINTER                   :: matrix_struct_ao, matrix_struct_coeff
-      TYPE(cp_fm_type)                                   :: mat_imag, mat_real
       TYPE(dbcsr_type), POINTER                          :: kmat_imag, kmat_imag_full, kmat_real, &
                                                             kmat_real_full
 
@@ -2975,18 +3223,11 @@ CONTAINS
       CALL cp_fm_struct_create(matrix_struct_ao, nrow_global=nao, ncol_global=nao, &
                                para_env=matrix_struct_coeff%para_env, &
                                context=matrix_struct_coeff%context)
-      CALL cp_fm_create(mat_real, matrix_struct_ao)
-      CALL cp_fm_create(mat_imag, matrix_struct_ao)
-      CALL copy_dbcsr_to_fm(kmat_real_full, mat_real)
-      CALL copy_dbcsr_to_fm(kmat_imag_full, mat_imag)
-
       CALL cp_cfm_create(kmat_cfm, matrix_struct_ao)
-      CALL cp_fm_to_cfm(mat_real, mat_imag, kmat_cfm)
+      CALL copy_dbcsr_to_cfm(kmat_real_full, kmat_imag_full, kmat_cfm)
       CALL parallel_gemm("N", "N", nao, ncol, nao, CMPLX(1.0_dp, 0.0_dp, KIND=dp), kmat_cfm, &
                          coeff, CMPLX(0.0_dp, 0.0_dp, KIND=dp), RESULT)
 
-      CALL cp_fm_release(mat_real)
-      CALL cp_fm_release(mat_imag)
       CALL cp_cfm_release(kmat_cfm)
       CALL cp_fm_struct_release(matrix_struct_ao)
       CALL dbcsr_deallocate_matrix(kmat_real)
@@ -3358,18 +3599,22 @@ CONTAINS
 
       DO ikred = 1, qs_kpoint%nkp
          imatch = find_matching_kpoint(kpoint%xkp, qs_kpoint%xkp(1:3, ikred))
-         IF (imatch > 0 .AND. source_kpoint(imatch) == 0) THEN
-            source_kpoint(imatch) = ikred
-            sym_index(imatch) = 0
+         IF (imatch > 0) THEN
+            IF (source_kpoint(imatch) == 0) THEN
+               source_kpoint(imatch) = ikred
+               sym_index(imatch) = 0
+            END IF
          END IF
       END DO
 
       ! Prefer pure time-reversal partners before general atom/AO symmetry operations.
       DO ikred = 1, qs_kpoint%nkp
          imatch = find_matching_kpoint(kpoint%xkp, -qs_kpoint%xkp(1:3, ikred))
-         IF (imatch > 0 .AND. source_kpoint(imatch) == 0) THEN
-            source_kpoint(imatch) = ikred
-            sym_index(imatch) = -1
+         IF (imatch > 0) THEN
+            IF (source_kpoint(imatch) == 0) THEN
+               source_kpoint(imatch) = ikred
+               sym_index(imatch) = -1
+            END IF
          END IF
       END DO
 
@@ -3380,9 +3625,11 @@ CONTAINS
             IF (.NOT. kpsym%apply_symmetry) CYCLE
             DO isym = 1, kpsym%nwred
                imatch = find_matching_kpoint(kpoint%xkp, kpsym%xkp(1:3, isym))
-               IF (imatch > 0 .AND. source_kpoint(imatch) == 0) THEN
-                  source_kpoint(imatch) = ikred
-                  sym_index(imatch) = isym
+               IF (imatch > 0) THEN
+                  IF (source_kpoint(imatch) == 0) THEN
+                     source_kpoint(imatch) = ikred
+                     sym_index(imatch) = isym
+                  END IF
                END IF
             END DO
          END DO

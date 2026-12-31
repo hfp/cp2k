@@ -25,9 +25,8 @@ PROGRAM upf_projector_integrals_unittest
                                               upf_projector_type
 
    IMPLICIT NONE
-   LOGICAL :: source_root_argument
 
-   INTEGER, PARAMETER :: la = 4, lb = 3, nder = 2, na = 5, nb = 5
+   INTEGER, PARAMETER :: la = 5, lb = 3, nder = 3, na = 5, nb = 5
    REAL(KIND=dp), PARAMETER :: alpha(na) = [0.04_dp, 0.3_dp, 1.2_dp, 5.0_dp, 24.0_dp]
    REAL(KIND=dp), PARAMETER :: eta(nb) = [0.3_dp, 0.7_dp, 1.1_dp, 2.2_dp, 0.4_dp]
    CHARACTER(LEN=default_path_length) :: filename
@@ -115,7 +114,7 @@ PROGRAM upf_projector_integrals_unittest
                p = p + 2*l + 1
             END DO
          END DO
-         CALL upf_projector_overlap(projectors, la, alpha, rac, nder, integrals)
+         CALL upf_projector_overlap(projectors, la, alpha, rac, nder, integrals, use_device=.TRUE.)
          DO id = 1, ncoset(nder)
             scale = MAX(1.0_dp, MAXVAL(ABS(reference(:, :, id))))
             error = MAXVAL(ABS(integrals(:, :, id) - reference(:, :, id)))/scale
@@ -150,25 +149,33 @@ PROGRAM upf_projector_integrals_unittest
    ! successive cache replacement. Finiteness is not a physical accuracy test.
    DO i = 1, COMMAND_ARGUMENT_COUNT()
       CALL GET_COMMAND_ARGUMENT(i, filename)
-      ! do_regtest.py passes the CP2K source root before any optional UPF audit files.
-      IF (i == 1) THEN
-         INQUIRE (FILE=TRIM(filename)//"/tests/UNIT_TESTS", EXIST=source_root_argument)
-         IF (source_root_argument) CYCLE
-      END IF
-      CALL atom_read_upf(pot, TRIM(filename))
+      CALL atom_read_upf(pot, TRIM(filename), read_augmentation=.TRUE., read_paw=.TRUE.)
       IF (pot%number_of_proj > 0) THEN
          CALL upf_projector_init(pot, la + nder, projectors)
          IF (.NOT. ALL(ieee_is_finite(projectors%d))) ERROR STOP "Non-finite original UPF D matrix"
          ALLOCATE (integrals(na*ncoset(la), projectors%nproj, ncoset(nder)))
+#if !defined(__NO_OFFLOAD_ECP) && (defined(__OFFLOAD_CUDA) || defined(__OFFLOAD_HIP))
+         ALLOCATE (reference, MOLD=integrals)
+#endif
          DO geometry = 1, 2
             rac = 0.0_dp
             IF (geometry == 2) rac = [0.3_dp, -0.5_dp, 1.0_dp]
             CALL upf_projector_overlap(projectors, la, alpha, rac, nder, integrals)
             IF (.NOT. ALL(ieee_is_finite(integrals))) ERROR STOP "Non-finite native UPF projector integrals"
+#if !defined(__NO_OFFLOAD_ECP) && (defined(__OFFLOAD_CUDA) || defined(__OFFLOAD_HIP))
+            CALL upf_projector_overlap(projectors, la, alpha, rac, nder, reference, use_device=.TRUE.)
+            IF (.NOT. ALL(ieee_is_finite(reference))) ERROR STOP "Non-finite GPU UPF projector integrals"
+            DO id = 1, ncoset(nder)
+               scale = MAX(1.0_dp, MAXVAL(ABS(integrals(:, :, id))))
+               error = MAXVAL(ABS(integrals(:, :, id) - reference(:, :, id)))/scale
+               IF (error > 1.e-10_dp) ERROR STOP "CPU and GPU UPF projector integrals disagree"
+            END DO
+#endif
          END DO
          IF (io_unit > 0) WRITE (io_unit, '(A,1X,A,1X,I6,1X,ES16.7)') "UPF native integrals:", TRIM(filename), &
             projectors%nproj, MAXVAL(ABS(integrals))
          DEALLOCATE (integrals)
+         IF (ALLOCATED(reference)) DEALLOCATE (reference)
       END IF
       CALL atom_release_upf(pot)
    END DO

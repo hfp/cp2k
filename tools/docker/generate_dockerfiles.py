@@ -8,6 +8,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Avoid uutils tee crashes on pipes (#6622). Remove once all Ubuntu 26.x images
+# ship uutils coreutils 0.13.0 or later (uutils/coreutils#15238).
+GNU_TEE = "RUN test -x /usr/bin/gnutee && ln -s /usr/bin/gnutee /usr/local/bin/tee\n"
+
 
 # ======================================================================================
 def main() -> None:
@@ -20,15 +24,6 @@ def main() -> None:
             mpi_mode = "mpich" if version.startswith("p") else "no"
             f.write(install_deps_toolchain(mpi_mode=mpi_mode))
             f.write(regtest("toolchain", version))
-
-    with OutputFile(f"Dockerfile.test_psmp_4ranks", args.check) as f:
-        testopts = f"--ompthreads=1 --mpiranks=4"
-        f.write(install_deps_toolchain())
-        f.write(regtest("toolchain", "psmp", testopts=testopts))
-
-    with OutputFile(f"Dockerfile.test_generic_psmp", args.check) as f:
-        f.write(install_deps_toolchain(target_cpu="generic"))
-        f.write(regtest("toolchain_generic", "psmp"))
 
     with OutputFile(f"Dockerfile.test_openmpi-psmp", args.check) as f:
         f.write(install_deps_toolchain(mpi_mode="openmpi"))
@@ -59,10 +54,6 @@ def main() -> None:
         with OutputFile(f"Dockerfile.test_gcc-mkl-{version}", args.check) as f:
             f.write(install_deps_toolchain_mkl(mpi_mode=mpi_mode))
             f.write(regtest("toolchain_mkl", version))
-
-    with OutputFile(f"Dockerfile.test_minimal", args.check) as f:
-        f.write(install_deps_ubuntu())
-        f.write(regtest("minimal", "sdbg"))
 
     # Spack/CMake based testers
 
@@ -101,6 +92,18 @@ def main() -> None:
                     image_tag=f.image_tag,
                 )
             )
+
+    with OutputFile(f"Dockerfile.test_spack_psmp-generic", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                # Build portable binaries for the generic x86-64 target (no -march=native)
+                feature_flags="-target x86_64 -preset none",
+                testopts=testopts,
+                image_tag=f.image_tag,
+            )
+        )
 
     with OutputFile(f"Dockerfile.test_spack_pdbg-rawhide", args.check) as f:
         f.write(
@@ -152,6 +155,19 @@ def main() -> None:
             )
         )
 
+    with OutputFile(f"Dockerfile.test_spack_psmp-arm64", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                base_image="arm64v8/ubuntu:26.04",
+                # Same feature selection as the toolchain based ARM64 tester
+                feature_flags="-df ace -df deepmd -df dlaf -df gauxc -df libtorch -df openpmd -df pexsi",
+                testopts=testopts,
+                image_tag=f.image_tag,
+            )
+        )
+
     with OutputFile(f"Dockerfile.test_spack_psmp-4x2", args.check) as f:
         f.write(
             install_cp2k_spack(
@@ -188,6 +204,17 @@ def main() -> None:
     with OutputFile(f"Dockerfile.test_spack_sdbg", args.check) as f:
         f.write(install_cp2k_spack(version="sdbg", mpi_mode="no", testopts=""))
 
+    with OutputFile(f"Dockerfile.test_spack_minimal", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="sdbg",
+                mpi_mode="no",
+                feature_flags="-df all",
+                build_flags=" -fow",
+                testopts="",
+            )
+        )
+
     with OutputFile(f"Dockerfile.test_spack_ssmp", args.check) as f:
         f.write(
             install_cp2k_spack(
@@ -216,6 +243,9 @@ def main() -> None:
                 base_image="nvidia/cuda:12.9.1-devel-ubuntu24.04",
                 gcc_version=13,
                 gpu_model="A40",
+                # The shared LeakSanitizer recurses in TLS lookup with CUDA LibTorch.
+                # Export the static runtime's interceptors to shared libraries.
+                ldflags="-static-liblsan -rdynamic",
                 testopts=f"{testopts} --maxtasks 8 --ompthreads 1 --timeout 400",
                 image_tag=f.image_tag,
             )
@@ -248,6 +278,19 @@ def main() -> None:
             )
         )
 
+    with OutputFile(f"Dockerfile.build_spack_psmp-Mi300", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                base_image="rocm/dev-ubuntu-24.04:7.2.3-complete",
+                gcc_version=13,
+                gpu_model="Mi300",
+                image_tag=f.image_tag,
+                test_type="build",
+            )
+        )
+
     with OutputFile(f"Dockerfile.test_spack_psmp-A40-cusolvermp", args.check) as f:
         f.write(
             install_cp2k_spack(
@@ -272,14 +315,79 @@ def main() -> None:
             )
         )
 
+    with OutputFile(f"Dockerfile.test_spack_performance-cuda-A40", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                base_image="nvidia/cuda:12.9.1-devel-ubuntu24.04",
+                gcc_version=13,
+                gpu_model="A40",
+                feature_flags="",
+                image_tag=f.image_tag,
+                test_type="performance-cuda",
+            )
+        )
+
     with OutputFile(f"Dockerfile.test_spack_ase", args.check) as f:
         f.write(
             install_cp2k_spack(
                 version="psmp",
                 mpi_mode="mpich",
-                feature_flags="--test_ase",
+                # The ASE tests run in the final container image
+                feature_flags="-ase master",
                 image_tag=f.image_tag,
                 test_type="ase",
+            )
+        )
+
+    with OutputFile(f"Dockerfile.test_spack_aiida", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                image_tag=f.image_tag,
+                test_type="aiida",
+            )
+        )
+
+    with OutputFile(f"Dockerfile.test_spack_i-pi", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                image_tag=f.image_tag,
+                test_type="i-pi",
+            )
+        )
+
+    with OutputFile(f"Dockerfile.test_spack_phonopy", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="psmp",
+                mpi_mode="mpich",
+                image_tag=f.image_tag,
+                test_type="phonopy",
+            )
+        )
+
+    with OutputFile(f"Dockerfile.test_spack_python", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="ssmp",
+                mpi_mode="no",
+                image_tag=f.image_tag,
+                test_type="python",
+            )
+        )
+
+    with OutputFile(f"Dockerfile.test_spack_manual", args.check) as f:
+        f.write(
+            install_cp2k_spack(
+                version="pdbg",
+                mpi_mode="mpich",
+                image_tag=f.image_tag,
+                test_type="manual",
             )
         )
 
@@ -310,7 +418,8 @@ def main() -> None:
             install_cp2k_spack(
                 version="psmp",
                 mpi_mode="mpich",
-                feature_flags="--test_gromacs -gromacs main",
+                # The QM/MM unit test runs in the final container image
+                feature_flags="-gromacs main",
                 image_tag=f.image_tag,
                 test_type="gromacs",
             )
@@ -329,14 +438,6 @@ def main() -> None:
 
     # End Spack/CMake based tester
 
-    with OutputFile(f"Dockerfile.test_asan-psmp", args.check) as f:
-        f.write(install_deps_toolchain())
-        f.write(regtest("toolchain_asan", "psmp", "--timeout 400"))
-
-    with OutputFile(f"Dockerfile.test_coverage", args.check) as f:
-        f.write(install_deps_toolchain())
-        f.write(coverage())
-
     for gcc_version in 9, 10, 11, 12, 13, 14, 15, 16:
         with OutputFile(f"Dockerfile.test_gcc{gcc_version}", args.check) as f:
             f.write(install_deps_ubuntu(gcc_version=gcc_version))
@@ -353,43 +454,17 @@ def main() -> None:
         f.write(install_deps_toolchain(base_img, **libs))
         f.write(regtest("toolchain_arm64", "psmp"))
 
-    with OutputFile(f"Dockerfile.test_performance", args.check) as f:
-        f.write(install_deps_toolchain())
-        f.write(performance("toolchain"))
-
     with OutputFile(f"Dockerfile.test_cuda_A40", args.check) as f:
         # TODO Revert A100 -> A40 once #6450 is resolved.
         f.write(install_deps_toolchain_cuda(gpu_ver="A100"))
         f.write(regtest(f"toolchain_cuda_A40", "psmp"))
 
-    with OutputFile(f"Dockerfile.test_performance_cuda_A40", args.check) as f:
-        # TODO Revert A100 -> A40 once #6450 is resolved.
-        f.write(install_deps_toolchain_cuda(gpu_ver="A100"))
-        f.write(performance(f"toolchain_cuda_A40"))
-
     with OutputFile(f"Dockerfile.build_hip_rocm_Mi100", args.check) as f:
         f.write(install_deps_toolchain_hip_rocm(gpu_ver="Mi100"))
         f.write(test_build(f"toolchain_hip_Mi100", "psmp"))
 
-    with OutputFile(f"Dockerfile.test_conventions", args.check) as f:
-        f.write(install_deps_toolchain())
-        f.write(conventions())
-
-    with OutputFile(f"Dockerfile.test_manual", args.check) as f:
-        f.write(install_deps_toolchain())
-        f.write(manual())
-
     with OutputFile(f"Dockerfile.test_precommit", args.check) as f:
         f.write(precommit())
-
-    for name in "ase", "aiida", "i-pi", "phonopy", "gromacs":
-        with OutputFile(f"Dockerfile.test_{name}", args.check) as f:
-            f.write(install_deps_toolchain(mpi_mode="no"))
-            f.write(test_3rd_party(name))
-
-    with OutputFile("Dockerfile.test_python", args.check) as f:
-        f.write(install_deps_toolchain(mpi_mode="no"))
-        f.write(test_python())
 
     for name in "misc", "doxygen":
         with OutputFile(f"Dockerfile.test_{name}", args.check) as f:
@@ -398,16 +473,27 @@ def main() -> None:
 
 # ======================================================================================
 def regtest(profile: str, version: str, testopts: str = "") -> str:
-    return install_cp2k(profile=profile, version=version) + rf"""
+    # Use keepalive mode for GPU tests.
+    if "_cuda_" in profile or "_hip_" in profile:
+        testopts = f"--keepalive --timeout=400 --ompthreads=1 {testopts}"
+    # Flag slow tests in debug runs.
+    if profile == "toolchain" and version.endswith("dbg"):
+        testopts = f"--flagslow {testopts}"
+    return (
+        install_cp2k(
+            profile=profile, version=version, install=True, testopts=testopts.strip()
+        )
+        + rf"""
 # Run regression tests.
-ARG TESTOPTS="{testopts}"
+# The TESTOPTS are passed in addition to the test options of the run_tests script.
+ARG TESTOPTS=""
 COPY ./tests ./tests
-COPY ./tools/docker/scripts/test_regtest.sh ./
-RUN /bin/bash -o pipefail -c " \
-    TESTOPTS='${{TESTOPTS}}' \
-    ./test_regtest.sh {profile} {version} |& tee report.log && \
-    rm -rf regtesting"
-""" + print_cached_report()
+RUN /opt/cp2k/install/bin/launch run_tests ${{TESTOPTS}} 2>&1 | tee report.log; \
+    grep -q '^Status:' report.log || printf "\nSummary: Regression test run failed\nStatus: FAILED\n" | tee -a report.log; \
+    rm -rf /opt/cp2k/install/regtesting
+"""
+        + print_footer()
+    )
 
 
 # ======================================================================================
@@ -416,76 +502,7 @@ def test_build(profile: str, version: str) -> str:
 # Run build test.
 COPY ./tools/docker/scripts/test_build.sh .
 RUN ./test_build.sh "{profile}" "{version}" 2>&1 | tee report.log
-""" + print_cached_report()
-
-
-# ======================================================================================
-def performance(profile: str) -> str:
-    return install_cp2k(profile=profile, version="psmp") + rf"""
-# Run performance test for {profile}.
-COPY ./benchmarks ./benchmarks
-COPY ./tools/regtesting ./tools/regtesting
-COPY ./tools/docker/scripts/test_performance.sh  \
-     ./tools/docker/scripts/plot_performance.py  \
-     ./
-RUN ./test_performance.sh "{profile}" 2>&1 | tee report.log
-""" + print_cached_report()
-
-
-# ======================================================================================
-def coverage() -> str:
-    return (
-        install_cp2k(profile="toolchain_coverage", version="psmp", revision=True)
-        + rf"""
-# Install lcov for the coverage analysis.
-RUN apt-get update -qq && \
-    apt-get install -qq --no-install-recommends lcov libjson-xs-perl && \
-    rm -rf /var/lib/apt/lists/*
-
-# Run coverage test.
-COPY ./tests ./tests
-COPY ./tools/make_cp2k/test_coverage.sh ./tools/make_cp2k/
-RUN ./tools/make_cp2k/test_coverage.sh \
-    --setup /opt/cp2k-toolchain/install/setup \
-    --regtest "--ompthreads=1 --keepalive /opt/cp2k/build/bin psmp" \
-    --build_dir /opt/cp2k/build/src \
-    --output_dir /workspace/artifacts/coverage \
-    --exclude "/opt/cp2k-toolchain/*" \
-    --gcov_timeout 10s \
-    2>&1 | tee report.log
-"""
-        + print_cached_report()
-    )
-
-
-# ======================================================================================
-def conventions() -> str:
-    return (
-        f"""
-RUN apt-get update -qq && apt-get install -qq clang-tidy libomp-dev
-
-COPY ./tools/conventions/redirect_gfortran_output.py /usr/bin/
-"""
-        + install_cp2k(profile="toolchain_conventions", version="psmp")
-        + f"""
-# Run test for conventions.
-COPY ./tools/conventions ./tools/conventions
-RUN /bin/bash -ec "./tools/conventions/test_conventions.sh -j $(nproc) |& tee report.log"
-"""
-        + print_cached_report()
-    )
-
-
-# ======================================================================================
-def manual() -> str:
-    return install_cp2k(profile="toolchain", version="pdbg", revision=True) + rf"""
-# Generate manual.
-COPY ./docs ./docs
-COPY ./tools/input_editing ./tools/input_editing
-COPY ./tools/docker/scripts/test_manual.sh .
-ARG ADD_EDIT_LINKS=yes
-RUN ./test_manual.sh "${{ADD_EDIT_LINKS}}" 2>&1 | tee report.log
-""" + print_cached_report()
+""" + print_footer()
 
 
 # ======================================================================================
@@ -498,35 +515,14 @@ WORKDIR /opt/cp2k-precommit
 COPY ./tools/precommit/ /opt/cp2k-precommit/
 RUN ./install_requirements.sh
 ENV PATH="/opt/venv/bin:/opt/cp2k-precommit:$PATH"
-
+{GNU_TEE}
 # Install sources.
 WORKDIR /opt/cp2k
 COPY ./ ./
 
 # Run precommit test.
 RUN ./tools/docker/scripts/test_precommit.sh 2>&1 | tee report.log
-""" + print_cached_report()
-
-
-# ======================================================================================
-def test_3rd_party(name: str) -> str:
-    return install_cp2k(profile="toolchain", version="ssmp") + rf"""
-# Run test for {name}.
-COPY ./tests ./tests
-COPY ./tools/docker/scripts/test_{name}.sh ./
-RUN ./test_{name}.sh 2>&1 | tee report.log
-""" + print_cached_report()
-
-
-# ======================================================================================
-def test_python() -> str:
-    return install_cp2k(profile="toolchain", version="ssmp") + r"""
-# Run the direct Python package tests independently of upstream integrations.
-COPY ./python ./python
-COPY ./docs/technologies/python.md ./docs/technologies/python.md
-COPY ./tools/docker/scripts/test_python.sh ./
-RUN ./test_python.sh 2>&1 | tee report.log
-""" + print_cached_report()
+""" + print_footer()
 
 
 # ======================================================================================
@@ -540,7 +536,7 @@ COPY ./tools/docker/scripts/install_{name}.sh .
 COPY ./tools/pao-ml/requirements.txt pao-ml-requirements.txt
 RUN ./install_{name}.sh
 ENV PATH="/opt/venv/bin:$PATH"
-
+{GNU_TEE}
 # Install sources.
 ARG GIT_COMMIT_SHA
 COPY ./src ./src
@@ -555,14 +551,14 @@ RUN bash -c "if [ -n "${{GIT_COMMIT_SHA}}" ] ; then echo "git:\${{GIT_COMMIT_SHA
 # Run test for {name}.
 COPY ./tools/docker/scripts/test_{name}.sh .
 RUN ./test_{name}.sh 2>&1 | tee report.log
-""" + print_cached_report()
+""" + print_footer()
 
 
 # ======================================================================================
-def print_cached_report() -> str:
+def print_footer() -> str:
     return r"""
-# Output the report if the image is old and was therefore pulled from the build cache.
-CMD cat $(find ./report.log -mmin +10) | sed '/^Summary:/ s/$/ (cached)/'
+# A command is needed to create a container (e.g. for docker create).
+CMD ["bash"]
 ENTRYPOINT []
 
 #EOF
@@ -570,18 +566,32 @@ ENTRYPOINT []
 
 
 # ======================================================================================
-def install_cp2k(profile: str, version: str, revision: bool = False) -> str:
+def install_cp2k(
+    profile: str,
+    version: str,
+    install: bool = False,
+    testopts: str = "",
+) -> str:
     preset, cmake_args, extra_flags = cmake_options(profile, version)
+    # The installation provides the scripts launch and run_tests in /opt/cp2k/install/bin.
+    if install:
+        install_flags = "    --install_prefix /opt/cp2k/install \\\n"
+        if testopts:
+            install_flags += f"    --test_opts '{testopts}' \\\n"
+        no_install_flag = ""
+        lsan_copy = "COPY ./tools/spack/lsan.supp ./tools/spack/\n"
+    else:
+        install_flags = "    --install_prefix /opt/cp2k \\\n"
+        no_install_flag = "--no_install "
+        lsan_copy = ""
     output = ""
-    if revision:
-        output += "\n"
-        output += "ARG GIT_COMMIT_SHA\n"
-        output += "ENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA}\n"
 
     # The CMake arguments are single-quoted, since their ${VAR} references are
     # expanded by build_cp2k.sh only after sourcing the toolchain setup file.
     preset_flag = f"    --preset {preset} \\\n" if preset else ""
     cmake_lines = " \\\n".join(f"      {arg}" for arg in cmake_args)
+    # Debug regtests run from the installation, not the large build tree.
+    cleanup = " && rm -rf ./build" if install and version.endswith("dbg") else ""
     output += rf"""
 # Install CP2K sources.
 WORKDIR /opt/cp2k
@@ -594,12 +604,11 @@ COPY ./CMakePresets.json .
 
 # Compile CP2K.
 COPY ./tools/make_cp2k/common.sh ./tools/make_cp2k/build_cp2k.sh ./tools/make_cp2k/
-RUN ./tools/make_cp2k/build_cp2k.sh \
+{lsan_copy}RUN ./tools/make_cp2k/build_cp2k.sh \
     --setup /opt/cp2k-toolchain/install/setup \
-{preset_flag}    --install_prefix /opt/cp2k \
-    --no_install --ci_report --fail_on_warnings{extra_flags} \
+{preset_flag}{install_flags}    {no_install_flag}--ci_report --fail_on_warnings{extra_flags} \
     --cmake_args ' \
-{cmake_lines}'
+{cmake_lines}'{cleanup}
 """
     return output
 
@@ -690,6 +699,7 @@ def cmake_options(profile: str, version: str) -> tuple[str, list[str], str]:
                 "-DCP2K_USE_SKALA_FTORCH=OFF",
                 "-DCP2K_USE_OPENPMD=OFF",
                 "-DCP2K_USE_SIRIUS=OFF",
+                "-DCP2K_USE_PROKYON=OFF",
             ],
             "",
         )
@@ -704,39 +714,6 @@ def cmake_options(profile: str, version: str) -> tuple[str, list[str], str]:
                 "-DCP2K_USE_LIBINT2=ON",
             ],
             " --no_werror_dev",
-        )
-    if profile == "toolchain_generic" and version == "psmp":
-        # No preset to keep this build generic.
-        return (
-            "",
-            everything
-            + default_off
-            + ["-DCP2K_USE_GAUXC=OFF", "-DCP2K_USE_SKALA_FTORCH=OFF"],
-            "",
-        )
-    if profile == "toolchain_conventions" and version == "psmp":
-        return (
-            "conventions",
-            ["-DCMAKE_Fortran_COMPILER_LAUNCHER=redirect_gfortran_output.py"]
-            + everything
-            + default_off,
-            "",
-        )
-    if profile == "toolchain_coverage" and version == "psmp":
-        return "coverage", everything + default_off, ""
-    if profile == "toolchain_asan" and version == "psmp":
-        # TODO Re-enable GREENX. It currently leads to a heap-buffer-overflow
-        # in `greenx_refine_pade()` at greenx_interface.F:80.
-        return (
-            "asan",
-            everything
-            + [
-                "-DCP2K_USE_DLAF=OFF",
-                "-DCP2K_USE_PEXSI=OFF",
-                "-DCP2K_USE_GREENX=OFF",
-                "-DCP2K_USE_OPENPMD=OFF",
-            ],
-            "",
         )
     if profile == "ubuntu" and version == "ssmp":
         # NOTE:
@@ -763,11 +740,10 @@ def cmake_options(profile: str, version: str) -> tuple[str, list[str], str]:
                 "-DCP2K_USE_GAUXC=OFF",
                 "-DCP2K_USE_SKALA_FTORCH=OFF",
                 "-DCP2K_USE_OPENPMD=OFF",
+                "-DCP2K_USE_PROKYON=OFF",
             ],
             "",
         )
-    if profile == "minimal" and version == "sdbg":
-        return gnu, debug, ""
     raise ValueError(f"Unknown combination of profile {profile} and version {version}")
 
 
@@ -850,6 +826,7 @@ RUN ln -sf /usr/bin/gcc-{gcc_version}      /usr/local/bin/gcc  && \
         with_spglib="no",
         with_libvori="no",
         with_tblite="no",
+        with_prokyon="no",
     )
 
     return output
@@ -984,7 +961,7 @@ def install_toolchain(base_image: str, **kwargs: str) -> str:
             install_args.append(f"    --{k} \\")
     install_args_str = "\n".join(install_args)
 
-    return rf"""
+    output = rf"""
 # Install requirements for the toolchain.
 WORKDIR /opt/cp2k-toolchain
 COPY ./tools/toolchain/install_requirements*.sh ./
@@ -1034,6 +1011,9 @@ RUN  ./scripts/stage8/install_stage8.sh && rm -rf ./build
 COPY ./tools/toolchain/scripts/stage9/ ./scripts/stage9/
 RUN  ./scripts/stage9/install_stage9.sh && rm -rf ./build
 """.lstrip()
+    if "ubuntu:26." in base_image:
+        output += GNU_TEE
+    return output
 
 
 # ======================================================================================
@@ -1044,6 +1024,8 @@ def install_cp2k_spack(
     gcc_version: int | None = None,
     gpu_model: str = "none",
     feature_flags: str = "",
+    build_flags: str = "",
+    ldflags: str = "",
     testopts: str = "",
     image_tag: str = "",
     test_type: str = "regression",
@@ -1062,6 +1044,37 @@ def install_cp2k_spack(
     use_externals = "-ue"
     if mpi_mode == "openmpi":
         use_externals = ""
+    # Remove the CMake build tree within the build step to keep the images small. Regression images
+    # copy only the installation, AiiDA, ASE, i-Pi, Manual, Phonopy, and Python images need only
+    # the installation, and convention images keep only the issue lists used by
+    # install/bin/summarize_issues.
+    if test_type in (
+        "aiida",
+        "ase",
+        "build",
+        "i-pi",
+        "manual",
+        "phonopy",
+        "python",
+        "regression",
+    ):
+        cleanup = " && rm -rf ./build"
+    elif test_type == "conventions":
+        cleanup = " && find ./build -type f ! -name '*.issues' -delete"
+    else:
+        cleanup = ""
+    # Keep the test report of the build step in the image, since a build fully
+    # taken from cache does not print it (see also podman-worker.py of cp2k-ci)
+    if test_type in ("conventions", "coverage"):
+        report_log = "REPORT_LOG=/mnt/report.log "
+    else:
+        report_log = ""
+    # Show the tested commit in the title of the coverage report and in the manual
+    if test_type in ("coverage", "manual"):
+        revision = "ARG GIT_COMMIT_SHA\nENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA}\n\n"
+    else:
+        revision = ""
+    link_env = f'LDFLAGS="{ldflags}" ' if ldflags else ""
     # Assemble docker file
     output = (
         install_base_image(
@@ -1091,7 +1104,9 @@ COPY ./tools/spack ./tools/spack
 COPY ./tools/docker ./tools/docker
 COPY ./make_cp2k.sh .
 COPY ./tools/make_cp2k ./tools/make_cp2k
-RUN ./make_cp2k.sh -bd_only -cv {version} -gpu {gpu_model} {gcc_version_flag} -j${{NUM_PROCS}} -mpi {mpi_mode} -np ${{NUM_PACKAGES}} {use_externals} {feature_flags}
+# Keep downloaded source archives out of the dependency layer.
+RUN ./make_cp2k.sh -bd_only -cv {version} -gpu {gpu_model} {gcc_version_flag} -j${{NUM_PROCS}} -mpi {mpi_mode} -np ${{NUM_PACKAGES}} {use_externals} {feature_flags} \
+    && ./spack/spack/bin/spack clean --downloads
 
 ###### Stage 2: Build CP2K ######
 
@@ -1105,9 +1120,35 @@ COPY ./tests ./tests
 COPY ./tools/build_utils ./tools/build_utils
 COPY ./tools/conventions ./tools/conventions
 
-RUN ./make_cp2k.sh -cv {version} {gcc_version_flag} -gpu {gpu_model} -j${{NUM_PROCS}} -mpi {mpi_mode} {feature_flags}
+{revision}RUN {report_log}{link_env}./make_cp2k.sh -cv {version} {gcc_version_flag} -gpu {gpu_model} -j${{NUM_PROCS}} -mpi {mpi_mode} {feature_flags}{build_flags}{cleanup}
 """
     )
+    if test_type == "build":
+        # Only the build is tested, e.g. if no GPU is available for a test run
+        output += rf"""
+# Report the successful build and check that only the GNU OpenMP runtime (libgomp) is linked
+RUN test -x ./install/bin/cp2k.{version} && \
+    {{ ldd ./install/bin/cp2k.{version} | grep -E "lib(g|i)?omp" || true; }} && \
+    if ldd ./install/bin/cp2k.{version} | grep -q "libomp\.so"; then \
+      printf "\nSummary: cp2k.{version} links the LLVM OpenMP runtime (libomp) besides libgomp.\nStatus: FAILED\n"; \
+    else \
+      printf "\nSummary: Compilation works fine.\nStatus: OK\n"; \
+    fi
+
+# A command is needed to create a container (e.g. for docker create)
+CMD ["bash"]
+"""
+        return output
+    if test_type == "conventions":
+        # The build stage already holds everything needed and the status of the
+        # test is kept near the end of the log without an install stage.
+        output += rf"""
+# Create entrypoint and finalise container build
+WORKDIR /mnt
+ENTRYPOINT ["/opt/cp2k/install/bin/launch"]
+CMD ["cp2k", "--help", "--version"]
+"""
+        return output
     output += (
         install_base_image(
             base_image=base_image,
@@ -1146,12 +1187,13 @@ COPY ./benchmarks/QS_reference ./benchmarks/QS_reference
 COPY ./benchmarks/QS_kp ./benchmarks/QS_kp
 COPY ./benchmarks/QS_single_node ./benchmarks/QS_single_node
 COPY ./benchmarks/QMMM/MQAE ./benchmarks/QMMM/MQAE
+COPY ./tools/regtesting ./tools/regtesting
 RUN mkdir -p ./tools/docker/scripts
 COPY ./tools/docker/scripts/plot_performance.py ./tools/docker/scripts/
 
 # Run CP2K performance test
-RUN /opt/cp2k/install/bin/launch /opt/cp2k/install/bin/run_benchmarks {benchmark_profile} 2>&1 | tee report.log; \
-    grep -q '^Status:' report.log || printf "\nSummary: Performance test run failed\nStatus: FAILED\n" | tee -a report.log
+RUN /opt/cp2k/install/bin/launch /opt/cp2k/install/bin/run_benchmarks {benchmark_profile} 2>&1 | tee /mnt/report.log; \
+    grep -q '^Status:' /mnt/report.log || printf "\nSummary: Performance test run failed\nStatus: FAILED\n" | tee -a /mnt/report.log
 """
         else:
             sys.exit(
@@ -1160,24 +1202,56 @@ RUN /opt/cp2k/install/bin/launch /opt/cp2k/install/bin/run_benchmarks {benchmark
     elif test_type == "regression":
         output += rf"""
 # Run CP2K regression test
-RUN /opt/cp2k/install/bin/launch /opt/cp2k/install/bin/run_tests {testopts} 2>&1 | tee report.log; \
-    grep -q '^Status:' report.log || printf "\nSummary: Regression test run failed\nStatus: FAILED\n" | tee -a report.log
-"""
-    elif test_type == "ase":
-        output += rf"""
-# Install packages needed by ASE
-RUN /opt/cp2k/install/bin/launch pip install --ignore-installed --quiet matplotlib numpy packaging six spglib
-"""
-    elif test_type == "conventions":
-        output += rf"""
-# Copy data from convention check
-COPY --from=build_cp2k /opt/cp2k/build /opt/cp2k/build
-COPY --from=build_cp2k /opt/cp2k/tools/conventions /opt/cp2k/tools/conventions
+RUN /opt/cp2k/install/bin/launch /opt/cp2k/install/bin/run_tests {testopts} 2>&1 | tee /mnt/report.log; \
+    grep -q '^Status:' /mnt/report.log || printf "\nSummary: Regression test run failed\nStatus: FAILED\n" | tee -a /mnt/report.log
 """
     elif test_type == "coverage":
         output += rf"""
 # Copy data from coverage analysis
 COPY --from=build_cp2k /workspace /workspace
+
+# Keep the report of the coverage test run
+COPY --from=build_cp2k /mnt/report.log /mnt/report.log
+"""
+    elif test_type == "aiida":
+        output += rf"""
+# Run AiiDA-CP2K plugin tests in the final container image
+COPY ./tools/docker/scripts/test_aiida.sh ./tools/docker/scripts/
+RUN ./tools/docker/scripts/test_aiida.sh 2>&1 | tee /mnt/report.log
+"""
+    elif test_type == "ase":
+        output += rf"""
+# Run ASE tests for the CP2K calculator in the final container image
+COPY ./tools/make_cp2k/test_ase.sh ./tools/make_cp2k/
+RUN PYTEST_DEBUG_TEMPROOT=/workspace/artifacts ./tools/make_cp2k/test_ase.sh 2>&1 | tee /mnt/report.log
+"""
+    elif test_type == "i-pi":
+        output += rf"""
+# Run i-Pi tests in the final container image
+COPY ./tools/docker/scripts/test_i-pi.sh ./tools/docker/scripts/
+RUN ./tools/docker/scripts/test_i-pi.sh 2>&1 | tee /mnt/report.log
+"""
+    elif test_type == "phonopy":
+        output += rf"""
+# Run Phonopy test in the final container image
+COPY ./tools/docker/scripts/test_phonopy.sh ./tools/docker/scripts/
+RUN ./tools/docker/scripts/test_phonopy.sh 2>&1 | tee /mnt/report.log
+"""
+    elif test_type == "python":
+        output += rf"""
+# Run the direct Python package tests in the final container image
+COPY ./python ./python
+COPY ./docs/technologies/python.md ./docs/technologies/python.md
+COPY ./tools/docker/scripts/test_python.sh ./tools/docker/scripts/
+RUN ./tools/docker/scripts/test_python.sh 2>&1 | tee /mnt/report.log
+"""
+    elif test_type == "manual":
+        output += rf"""
+# Generate the manual in the final container image
+COPY ./docs ./docs
+COPY ./tools/input_editing ./tools/input_editing
+COPY ./tools/docker/scripts/test_manual.sh ./tools/docker/scripts/
+RUN ./tools/docker/scripts/test_manual.sh 2>&1 | tee /mnt/report.log
 """
     elif test_type == "gromacs":
         output += rf"""
@@ -1189,6 +1263,10 @@ RUN mkdir -p /opt/cp2k/build/gromacs/build/src/gromacs/applied_forces/qmmm/tests
 
 # Install GROMACS/CP2K benchmarks
 COPY ./benchmarks/GROMACS ./benchmarks/GROMACS
+
+# Run GROMACS/CP2K QM/MM unit test in the final container image
+COPY ./tools/make_cp2k/test_gromacs.sh ./tools/make_cp2k/
+RUN ./tools/make_cp2k/test_gromacs.sh 2>&1 | tee /mnt/report.log
 """
     else:
         sys.exit(f"\nERROR: Unknown test type {test_type} specified\n")
@@ -1294,13 +1372,18 @@ RUN ${{APT_GET}} update && \
     ${{APT_GET}} install --no-install-recommends \
     bzip2 \
     ca-certificates \
-    cmake \
+"""
+            if test_type == "conventions":
+                output += f"    clang-tidy \\" + "\n"
+            output += rf"""    cmake \
     {gcc_compilers} \
     git \
     gnupg \
 """
             if test_type == "coverage":
                 output += f"    lcov \\" + "\n"
+            if test_type == "conventions":
+                output += f"    libomp-dev \\" + "\n"
             output += rf"""    libssh-dev \
     libssl-dev \
     libtool \
@@ -1313,7 +1396,10 @@ RUN ${{APT_GET}} update && \
     python3-dev \
     python3-pip \
     python3-venv \
-    unzip \
+"""
+            if test_type == "conventions":
+                output += f"    python3-yaml \\" + "\n"
+            output += rf"""    unzip \
     wget \
     xxd \
     xz-utils \
@@ -1332,6 +1418,11 @@ ENV LD_LIBRARY_PATH /usr/local/cuda/lib64
 # Disable JIT cache as there seems to be an issue with file locking on overlayfs
 # See also https://github.com/cp2k/cp2k/pull/2337
 ENV CUDA_CACHE_DISABLE 1
+"""
+        if "rocm/" in base_image:
+            output += rf"""
+# Setup ROCm environment
+ENV ROCM_PATH /opt/rocm
 """
     elif stage == "install":
         output = rf"""
@@ -1368,17 +1459,7 @@ RUN dnf -y install dnf-plugins-core && \
             output += rf"""
 ARG APT_GET="apt-get -o APT::Sandbox::User=root -qq"
 """
-            if test_type == "ase":
-                # ASE requires ca-certificates
-                output += rf"""
-RUN ${{APT_GET}} update && \
-    ${{APT_GET}} install --no-install-recommends \
-    ca-certificates \
-    {gcc_compilers} \
-    python3 \
-    && rm -rf /var/lib/apt/lists/*
-"""
-            elif test_type == "gromacs":
+            if test_type == "gromacs":
                 # GROMACS requires the shared C-library version of Python at runtime
                 output += rf"""
 RUN ${{APT_GET}} update && \
@@ -1409,6 +1490,8 @@ ENV CUDA_CACHE_DISABLE 1
 """
     else:
         sys.exit(f"\nERROR: Unknown stage {stage} specified\n")
+    if "ubuntu:26." in base_image:
+        output += GNU_TEE
     return output
 
 

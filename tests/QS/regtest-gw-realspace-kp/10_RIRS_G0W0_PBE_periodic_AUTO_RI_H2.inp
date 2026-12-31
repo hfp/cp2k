@@ -60,12 +60,12 @@
         EPS_FILTER 1.0E-10
         FREQ_MAX_FIT 27.211
         NUM_TIME_FREQ_POINTS 32
-        &AUTO_RI
-          RI_AO_RATIO 3
-        &END AUTO_RI
         &RI_RS
           D_LP_COMPUTATION NUMERIC
           TIKHONOV 1.0E-8
+          &AUTO_RI
+            RI_AO_RATIO 3
+          &END AUTO_RI
           &GRID_OPTIMIZATION
             CUTOFF_ATOMIC_CLUSTER [angstrom] 2.5
             MAX_ITER 20

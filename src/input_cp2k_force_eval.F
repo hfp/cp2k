@@ -31,6 +31,7 @@ MODULE input_cp2k_force_eval
    USE input_cp2k_mixed,                ONLY: create_mix_section
    USE input_cp2k_mm,                   ONLY: create_mm_section
    USE input_cp2k_nnp,                  ONLY: create_nnp_section
+   USE input_cp2k_prokyon,              ONLY: create_otf_mlff_section
    USE input_cp2k_properties_dft,       ONLY: create_properties_section
    USE input_cp2k_pwdft,                ONLY: create_pwdft_section
    USE input_cp2k_qmmm,                 ONLY: create_qmmm_section
@@ -195,6 +196,10 @@ CONTAINS
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
+      CALL create_otf_mlff_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+
    END SUBROUTINE create_force_eval_section
 
 ! **************************************************************************************************
@@ -284,6 +289,16 @@ CONTAINS
                           usage="FORCE_UNIT eV/angstrom", &
                           default_c_val="hartree/bohr", &
                           repeats=.FALSE.)
+      CALL section_add_keyword(print_key, keyword)
+      CALL keyword_release(keyword)
+      CALL keyword_create(keyword, __LOCATION__, &
+                          name="INCLUDE_FIXED_ATOMS", &
+                          description="Print forces including components removed by FIXED_ATOMS constraints, "// &
+                          "evaluated before RESCALE_FORCES scaling. "// &
+                          "Does not affect the constrained forces used by dynamics or optimizers.", &
+                          usage="INCLUDE_FIXED_ATOMS", &
+                          default_l_val=.FALSE., &
+                          lone_keyword_l_val=.TRUE.)
       CALL section_add_keyword(print_key, keyword)
       CALL keyword_release(keyword)
       CALL section_add_subsection(section, print_key)

@@ -19,6 +19,7 @@ MODULE kpoint_types
    USE cp_cfm_types,                    ONLY: cp_cfm_release,&
                                               cp_cfm_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
+   USE cp_fm_struct,                    ONLY: cp_fm_struct_type
    USE cp_fm_types,                     ONLY: cp_fm_release,&
                                               cp_fm_type
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
@@ -26,6 +27,8 @@ MODULE kpoint_types
                                               cp_logger_type
    USE cp_output_handling,              ONLY: cp_print_key_finished_output,&
                                               cp_print_key_unit_nr
+   USE cp_parser_methods,               ONLY: read_float_object
+   USE cryssym,                         ONLY: crys_sym_grid_type
    USE input_constants,                 ONLY: rskp_backend_gemm
    USE input_cp2k_kpoints,              ONLY: use_complex_wfn,&
                                               use_k290_kpoint_backend,&
@@ -34,10 +37,12 @@ MODULE kpoint_types
                                               use_spglib_kpoint_backend,&
                                               use_spglib_kpoint_symmetry
    USE input_section_types,             ONLY: section_vals_get,&
+                                              section_vals_get_subs_vals,&
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: default_string_length,&
-                                              dp
+                                              dp,&
+                                              max_line_length
    USE local_gemm_api,                  ONLY: local_gemm_ctxt_type
    USE mathconstants,                   ONLY: twopi
    USE message_passing,                 ONLY: mp_para_env_release,&
@@ -59,10 +64,11 @@ MODULE kpoint_types
 
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'kpoint_types'
 
-   PUBLIC :: kpoint_type
+   PUBLIC :: kpoint_type, kpoint_grid_shape
    PUBLIC :: kpoint_create, kpoint_release, kpoint_reset_initialization, get_kpoint_info, &
              set_kpoint_info
    PUBLIC :: read_kpoint_section, write_kpoint_info
+   PUBLIC :: bs_build_kpath, kpoint_add_band_samples, same_band_point
    PUBLIC :: kpoint_clear_scf_smat
    PUBLIC :: kpoint_native_operator_type, kpoint_native_operator_clear
    PUBLIC :: kpoint_native_density_clear
@@ -74,8 +80,7 @@ MODULE kpoint_types
       TYPE(cp_cfm_type), ALLOCATABLE :: matrices(:, :)
       INTEGER :: matrix_row = 0
    END TYPE kpoint_native_operator_type
-   PUBLIC :: kpoint_env_type, kpoint_env_p_type
-   PUBLIC :: kpoint_env_create, get_kpoint_env
+   PUBLIC :: kpoint_env_type, get_kpoint_env
    PUBLIC :: kind_rotmat_type
    PUBLIC :: kpoint_sym_type
    PUBLIC :: kpoint_sym_create, find_kpoint_rotation_slot
@@ -85,6 +90,12 @@ MODULE kpoint_types
       INTEGER, ALLOCATABLE :: first(:)
       REAL(dp), ALLOCATABLE :: coef(:), inverse(:, :)
    END TYPE tensorial_shell_type
+
+   ! An OT operator owns only the representation used by the wavefunctions.
+   TYPE, PUBLIC :: kpoint_ot_operator_type
+      TYPE(cp_fm_type) :: fm
+      TYPE(cp_cfm_type) :: cfm
+   END TYPE kpoint_ot_operator_type
 
 ! **************************************************************************************************
 !> \brief Keeps information about a specific k-point
@@ -96,15 +107,18 @@ MODULE kpoint_types
 !> \param mos_prefilled the MOS hold meaningful coefficients (refilled and
 !>                     reorthogonalized by wavefunction extrapolation for the
 !>                     current geometry) rather than being only allocated
-!> \param pmat      associated density matrix (r/i,spin)
-!> \param wmat      associated energy weighted density matrix (r/i,spin)
+!> \param density_struct AO layout borrowed from the density matrices
+!> \param pmat      real density matrices by spin
+!> \param wmat      real energy-weighted density matrices by spin
+!> \param cpmat     complex density matrices by spin
+!> \param cwmat     complex energy-weighted density matrices by spin
 !> \param smat      real ADMM auxiliary overlap matrix
 !> \param amat      real ADMM basis projection matrix
 !> \param csmat     complex ADMM auxiliary overlap matrix
 !> \param camat     complex ADMM basis projection matrix
-!> \param ot_hmat   channel-local Kohn-Sham matrix for k-point OT (r/i,spin)
-!> \param ot_smat   channel-local overlap matrix for k-point OT (r/i)
-!> \param ot_tmat   channel-local kinetic-energy matrix for k-point OT (r/i)
+!> \param ot_hmat   channel-local Kohn-Sham matrix for k-point OT by spin
+!> \param ot_smat   channel-local overlap matrix for k-point OT
+!> \param ot_tmat   channel-local kinetic-energy matrix for k-point OT
 !> \param shalf     S(K)^(1/2) DFT+U Lowdin method (real wfn)
 !> \param cshalf    S(K)^(1/2) DFT+U Lowdin method (complex wfn)
 !> \author JGH
@@ -119,13 +133,13 @@ MODULE kpoint_types
       LOGICAL                                           :: is_local = .FALSE.
       TYPE(mo_set_type), DIMENSION(:), POINTER          :: mos => NULL()
       LOGICAL                                           :: mos_prefilled = .FALSE.
-      TYPE(cp_fm_type), DIMENSION(:, :), POINTER        :: pmat => NULL()
-      TYPE(cp_fm_type), DIMENSION(:, :), POINTER        :: wmat => NULL()
+      TYPE(cp_fm_struct_type), POINTER                  :: density_struct => NULL()
+      TYPE(cp_fm_type), DIMENSION(:), POINTER           :: pmat => NULL(), wmat => NULL()
+      TYPE(cp_cfm_type), DIMENSION(:), POINTER          :: cpmat => NULL(), cwmat => NULL()
       TYPE(cp_fm_type)                                  :: smat, amat
       TYPE(cp_cfm_type)                                 :: csmat, camat
-      TYPE(cp_fm_type), DIMENSION(:, :), POINTER        :: ot_hmat => NULL()
-      TYPE(cp_fm_type), DIMENSION(:), POINTER            :: ot_smat => NULL()
-      TYPE(cp_fm_type), DIMENSION(:), POINTER            :: ot_tmat => NULL()
+      TYPE(kpoint_ot_operator_type), ALLOCATABLE :: ot_hmat(:)
+      TYPE(kpoint_ot_operator_type) :: ot_smat, ot_tmat
       TYPE(cp_fm_type)                                  :: shalf
       TYPE(cp_cfm_type)                                 :: cshalf
       ! Bloch projectors B and workspace for P B or B V.
@@ -135,11 +149,9 @@ MODULE kpoint_types
       TYPE(cp_cfm_type)                                 :: lowdin_evec
       REAL(dp), ALLOCATABLE                             :: lowdin_sqrt(:)
       TYPE(local_gemm_ctxt_type)                        :: hubbard_gemm
+   CONTAINS
+      PROCEDURE :: release_density => kpoint_release_density
    END TYPE kpoint_env_type
-
-   TYPE kpoint_env_p_type
-      TYPE(kpoint_env_type), POINTER                    :: kpoint_env => NULL()
-   END TYPE kpoint_env_p_type
 
 ! **************************************************************************************************
 !> \brief Rotation matrices for basis sets
@@ -191,6 +203,8 @@ MODULE kpoint_types
 !> \param full_grid           [input] don't reduce kpoints at all
 !> \param rskp_transform         [input] R-to-K/K-to-R backend (GEMM or FFT)
 !> \param inversion_symmetry_only [input] reduce kpoints only by inversion symmetry
+!> \param integration_grids [internal] real and reciprocal integration grids for spatial symmetry
+!> \param angular_rotations [internal] point group defining the atom-centered angular rule
 !> \param symmetry_backend [input] k-point symmetry backend
 !> \param symmetry_reduction_method [input] k-point symmetry reduction method
 !> \param verbose             [input] more output information
@@ -210,7 +224,8 @@ MODULE kpoint_types
 !> \param kp_range     kpoints distribution for local processor
 !> \param blacs_env    BLACS env for the kpoint group
 !> \param opmats       Operator matrices
-!> \param kp_env       Information for each kpoint
+!> \param kp_env       Owned orbital-basis state for each local k-point
+!> \param kp_aux_env   Owned ADMM auxiliary-basis state for each local k-point
 !> \param mpools       FM matrix pools for kpoint groups
 !> \author JGH
 ! **************************************************************************************************
@@ -219,11 +234,15 @@ MODULE kpoint_types
       INTEGER, DIMENSION(3)                   :: nkp_grid = -1
       REAL(KIND=dp), DIMENSION(3)             :: kp_shift = 0.0_dp
       LOGICAL                                 :: gamma_centered = .FALSE.
+      LOGICAL                                 :: proper_rotations_only = .FALSE.
+      LOGICAL                                 :: cartesian_half_turns = .FALSE.
       LOGICAL                                 :: use_real_wfn = .FALSE.
       LOGICAL                                 :: symmetry = .FALSE.
       LOGICAL                                 :: full_grid = .FALSE.
       INTEGER                                 :: rskp_transform = rskp_backend_gemm
       LOGICAL                                 :: inversion_symmetry_only = .FALSE.
+      TYPE(crys_sym_grid_type), ALLOCATABLE     :: integration_grids(:)
+      REAL(dp), ALLOCATABLE                     :: angular_rotations(:, :, :)
       INTEGER                                 :: symmetry_backend = use_k290_kpoint_backend
       INTEGER                                 :: symmetry_reduction_method = use_k290_kpoint_symmetry
       LOGICAL                                 :: verbose = .FALSE.
@@ -249,11 +268,9 @@ MODULE kpoint_types
       TYPE(neighbor_list_set_p_type), &
          DIMENSION(:), POINTER                :: sab_nl => Null(), &
                                                  sab_nl_nosym => Null()
-      ! environment
-      TYPE(kpoint_env_p_type), DIMENSION(:), &
-         POINTER                              :: kp_env => Null()
-      TYPE(kpoint_env_p_type), DIMENSION(:), &
-         POINTER                              :: kp_aux_env => Null()
+      ! Owned group-local states, indexed relative to kp_range(1).
+      TYPE(kpoint_env_type), POINTER          :: kp_env(:) => NULL()
+      TYPE(kpoint_env_type), POINTER          :: kp_aux_env(:) => NULL()
       ! symmetry
       TYPE(kpoint_sym_p_type), DIMENSION(:), &
          POINTER                              :: kp_sym => Null()
@@ -273,6 +290,10 @@ MODULE kpoint_types
       ! Complete accepted/trial Bloch densities on native group layouts. Explicitly activated.
       TYPE(cp_cfm_type), ALLOCATABLE :: native_density(:, :), native_trial(:, :)
       LOGICAL :: native_trial_valid = .FALSE., native_density_seeded = .FALSE.
+      ! The initial restart request is consumed once, including across changes of mesh.
+      LOGICAL :: native_restart_attempted = .FALSE.
+      ! Only a density read from the restart file is eligible for the initial thermal OT guess.
+      LOGICAL :: native_restart_pending = .FALSE.
       INTEGER :: native_density_representation = 0
       ! Selected AO indices, accepted density/potential, and a separate cached trial density.
       TYPE(tensorial_shell_type), ALLOCATABLE :: shells(:)
@@ -282,9 +303,56 @@ MODULE kpoint_types
       TYPE(qs_matrix_pools_type), POINTER     :: mpools_aux_fit => Null()
    END TYPE kpoint_type
 
+   ! Explicit density contributions in the cell Fourier gauge H(k)=sum_R exp(+ikR) H(R).
+   ! Symmetry metadata are borrowed and remain valid until k-point reinitialization.
+   TYPE, PUBLIC :: kpoint_star_type
+      TYPE(kpoint_type), POINTER :: kpoints => NULL()
+      INTEGER, ALLOCATABLE :: representative(:), operation(:), first(:), last(:)
+      REAL(dp), ALLOCATABLE :: vectors(:, :), weights(:), relative_weights(:)
+   END TYPE kpoint_star_type
+
 ! **************************************************************************************************
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Full regular mesh before symmetry reduction. SCHEME GAMMA has no input grid dimensions.
+!> \param kpoint SCF k-point settings
+!> \return Mesh dimensions, leaving non-mesh schemes unchanged
+! **************************************************************************************************
+   PURE FUNCTION kpoint_grid_shape(kpoint) RESULT(mesh)
+      TYPE(kpoint_type), INTENT(IN)                      :: kpoint
+      INTEGER                                            :: mesh(3)
+
+      mesh(:) = kpoint%nkp_grid
+      IF (kpoint%kp_scheme == "GAMMA") mesh(:) = 1
+   END FUNCTION kpoint_grid_shape
+
+! **************************************************************************************************
+!> \brief Release the real or complex Bloch densities owned by one k point.
+!> \param kp ...
+! **************************************************************************************************
+   SUBROUTINE kpoint_release_density(kp)
+      CLASS(kpoint_env_type), INTENT(INOUT)              :: kp
+
+      INTEGER                                            :: ispin
+
+      NULLIFY (kp%density_struct)
+      CALL cp_fm_release(kp%pmat)
+      CALL cp_fm_release(kp%wmat)
+      IF (ASSOCIATED(kp%cpmat)) THEN
+         DO ispin = 1, SIZE(kp%cpmat)
+            CALL cp_cfm_release(kp%cpmat(ispin))
+         END DO
+         DEALLOCATE (kp%cpmat)
+      END IF
+      IF (ASSOCIATED(kp%cwmat)) THEN
+         DO ispin = 1, SIZE(kp%cwmat)
+            CALL cp_cfm_release(kp%cwmat(ispin))
+         END DO
+         DEALLOCATE (kp%cwmat)
+      END IF
+   END SUBROUTINE kpoint_release_density
 
 ! **************************************************************************************************
 !> \brief Create a kpoint environment
@@ -302,6 +370,8 @@ CONTAINS
       kpoint%nkp_grid = 0
       kpoint%kp_shift = 0.0_dp
       kpoint%gamma_centered = .FALSE.
+      kpoint%proper_rotations_only = .FALSE.
+      kpoint%cartesian_half_turns = .FALSE.
       kpoint%symmetry = .FALSE.
       kpoint%verbose = .FALSE.
       kpoint%full_grid = .FALSE.
@@ -385,19 +455,8 @@ CONTAINS
          IF (ASSOCIATED(kpoint%cell_to_index)) DEALLOCATE (kpoint%cell_to_index)
          IF (ASSOCIATED(kpoint%index_to_cell)) DEALLOCATE (kpoint%index_to_cell)
 
-         IF (ASSOCIATED(kpoint%kp_env)) THEN
-            DO ik = 1, SIZE(kpoint%kp_env)
-               CALL kpoint_env_release(kpoint%kp_env(ik)%kpoint_env)
-            END DO
-            DEALLOCATE (kpoint%kp_env)
-         END IF
-
-         IF (ASSOCIATED(kpoint%kp_aux_env)) THEN
-            DO ik = 1, SIZE(kpoint%kp_aux_env)
-               CALL kpoint_env_release(kpoint%kp_aux_env(ik)%kpoint_env)
-            END DO
-            DEALLOCATE (kpoint%kp_aux_env)
-         END IF
+         CALL kpoint_env_release(kpoint%kp_env)
+         CALL kpoint_env_release(kpoint%kp_aux_env)
 
          IF (ASSOCIATED(kpoint%kp_sym)) THEN
             DO ik = 1, SIZE(kpoint%kp_sym)
@@ -501,6 +560,7 @@ CONTAINS
       END IF
       kpoint%native_trial_valid = .FALSE.
       kpoint%native_density_seeded = .FALSE.
+      kpoint%native_restart_pending = .FALSE.
       kpoint%native_density_representation = 0
    END SUBROUTINE kpoint_native_density_clear
 
@@ -564,21 +624,8 @@ CONTAINS
          NULLIFY (kpoint%index_to_cell)
       END IF
 
-      IF (ASSOCIATED(kpoint%kp_env)) THEN
-         DO ik = 1, SIZE(kpoint%kp_env)
-            CALL kpoint_env_release(kpoint%kp_env(ik)%kpoint_env)
-         END DO
-         DEALLOCATE (kpoint%kp_env)
-         NULLIFY (kpoint%kp_env)
-      END IF
-
-      IF (ASSOCIATED(kpoint%kp_aux_env)) THEN
-         DO ik = 1, SIZE(kpoint%kp_aux_env)
-            CALL kpoint_env_release(kpoint%kp_aux_env(ik)%kpoint_env)
-         END DO
-         DEALLOCATE (kpoint%kp_aux_env)
-         NULLIFY (kpoint%kp_aux_env)
-      END IF
+      CALL kpoint_env_release(kpoint%kp_env)
+      CALL kpoint_env_release(kpoint%kp_aux_env)
 
       IF (ASSOCIATED(kpoint%kp_sym)) THEN
          DO ik = 1, SIZE(kpoint%kp_sym)
@@ -681,6 +728,8 @@ CONTAINS
 !> \param symmetry_reduction_method k-point symmetry reduction method
 !> \param gamma_centered ...
 !> \param rskp_transform   R-to-K/K-to-R backend (GEMM or FFT)
+!> \param cartesian_half_turns restrict spatial symmetry to Cartesian half-turns and the identity
+!> \param proper_rotations_only exclude spatial operations with negative determinant
 !> \author JGH
 ! **************************************************************************************************
    SUBROUTINE get_kpoint_info(kpoint, kp_scheme, nkp_grid, kp_shift, symmetry, verbose, &
@@ -688,7 +737,8 @@ CONTAINS
                               para_env, blacs_env_all, para_env_kp, para_env_inter_kp, blacs_env, &
                               kp_env, kp_aux_env, mpools, iogrp, nkp_groups, kp_dist, cell_to_index, index_to_cell, &
                               sab_nl, sab_nl_nosym, inversion_symmetry_only, symmetry_backend, &
-                              symmetry_reduction_method, gamma_centered, rskp_transform)
+                              symmetry_reduction_method, gamma_centered, rskp_transform, &
+                              cartesian_half_turns, proper_rotations_only)
       TYPE(kpoint_type), INTENT(IN)                      :: kpoint
       CHARACTER(LEN=*), OPTIONAL                         :: kp_scheme
       INTEGER, DIMENSION(3), OPTIONAL                    :: nkp_grid
@@ -705,7 +755,7 @@ CONTAINS
       TYPE(cp_blacs_env_type), OPTIONAL, POINTER         :: blacs_env_all
       TYPE(mp_para_env_type), OPTIONAL, POINTER          :: para_env_kp, para_env_inter_kp
       TYPE(cp_blacs_env_type), OPTIONAL, POINTER         :: blacs_env
-      TYPE(kpoint_env_p_type), DIMENSION(:), OPTIONAL, &
+      TYPE(kpoint_env_type), DIMENSION(:), OPTIONAL, &
          POINTER                                         :: kp_env, kp_aux_env
       TYPE(qs_matrix_pools_type), OPTIONAL, POINTER      :: mpools
       LOGICAL, OPTIONAL                                  :: iogrp
@@ -720,11 +770,15 @@ CONTAINS
                                                             symmetry_reduction_method
       LOGICAL, OPTIONAL                                  :: gamma_centered
       INTEGER, OPTIONAL                                  :: rskp_transform
+      LOGICAL, OPTIONAL                                  :: cartesian_half_turns, &
+                                                            proper_rotations_only
 
       IF (PRESENT(kp_scheme)) kp_scheme = kpoint%kp_scheme
       IF (PRESENT(nkp_grid)) nkp_grid = kpoint%nkp_grid
       IF (PRESENT(kp_shift)) kp_shift = kpoint%kp_shift
       IF (PRESENT(gamma_centered)) gamma_centered = kpoint%gamma_centered
+      IF (PRESENT(proper_rotations_only)) proper_rotations_only = kpoint%proper_rotations_only
+      IF (PRESENT(cartesian_half_turns)) cartesian_half_turns = kpoint%cartesian_half_turns
       IF (PRESENT(symmetry)) symmetry = kpoint%symmetry
       IF (PRESENT(verbose)) verbose = kpoint%verbose
       IF (PRESENT(full_grid)) full_grid = kpoint%full_grid
@@ -785,8 +839,6 @@ CONTAINS
 !> \param para_env_kp   parallel environment of the kpoint calculation
 !> \param para_env_inter_kp   parallel environment between kpoints
 !> \param blacs_env     BLACS env for the kpoint group
-!> \param kp_env        Information for each kpoint
-!> \param kp_aux_env ...
 !> \param mpools        FM matrix pools for kpoint groups
 !> \param iogrp         this kpoint group has the IO processor
 !> \param nkp_groups    number of kpoint groups
@@ -799,14 +851,17 @@ CONTAINS
 !> \param symmetry_backend k-point symmetry backend
 !> \param symmetry_reduction_method k-point symmetry reduction method
 !> \param gamma_centered ...
+!> \param cartesian_half_turns restrict spatial symmetry to Cartesian half-turns and the identity
+!> \param proper_rotations_only exclude spatial operations with negative determinant
 !> \author JGH
 ! **************************************************************************************************
    SUBROUTINE set_kpoint_info(kpoint, kp_scheme, nkp_grid, kp_shift, symmetry, verbose, &
                               full_grid, use_real_wfn, eps_geo, parallel_group_size, kp_range, nkp, xkp, wkp, &
                               para_env, blacs_env_all, para_env_kp, para_env_inter_kp, blacs_env, &
-                              kp_env, kp_aux_env, mpools, iogrp, nkp_groups, kp_dist, cell_to_index, index_to_cell, &
+                              mpools, iogrp, nkp_groups, kp_dist, cell_to_index, index_to_cell, &
                               sab_nl, sab_nl_nosym, inversion_symmetry_only, symmetry_backend, &
-                              symmetry_reduction_method, gamma_centered)
+                              symmetry_reduction_method, gamma_centered, &
+                              cartesian_half_turns, proper_rotations_only)
       TYPE(kpoint_type), INTENT(INOUT)                   :: kpoint
       CHARACTER(LEN=*), OPTIONAL                         :: kp_scheme
       INTEGER, DIMENSION(3), OPTIONAL                    :: nkp_grid
@@ -823,8 +878,6 @@ CONTAINS
       TYPE(cp_blacs_env_type), OPTIONAL, POINTER         :: blacs_env_all
       TYPE(mp_para_env_type), OPTIONAL, POINTER          :: para_env_kp, para_env_inter_kp
       TYPE(cp_blacs_env_type), OPTIONAL, POINTER         :: blacs_env
-      TYPE(kpoint_env_p_type), DIMENSION(:), OPTIONAL, &
-         POINTER                                         :: kp_env, kp_aux_env
       TYPE(qs_matrix_pools_type), OPTIONAL, POINTER      :: mpools
       LOGICAL, OPTIONAL                                  :: iogrp
       INTEGER, OPTIONAL                                  :: nkp_groups
@@ -836,12 +889,15 @@ CONTAINS
       LOGICAL, OPTIONAL                                  :: inversion_symmetry_only
       INTEGER, OPTIONAL                                  :: symmetry_backend, &
                                                             symmetry_reduction_method
-      LOGICAL, OPTIONAL                                  :: gamma_centered
+      LOGICAL, OPTIONAL                                  :: gamma_centered, cartesian_half_turns, &
+                                                            proper_rotations_only
 
       IF (PRESENT(kp_scheme)) kpoint%kp_scheme = kp_scheme
       IF (PRESENT(nkp_grid)) kpoint%nkp_grid = nkp_grid
       IF (PRESENT(kp_shift)) kpoint%kp_shift = kp_shift
       IF (PRESENT(gamma_centered)) kpoint%gamma_centered = gamma_centered
+      IF (PRESENT(proper_rotations_only)) kpoint%proper_rotations_only = proper_rotations_only
+      IF (PRESENT(cartesian_half_turns)) kpoint%cartesian_half_turns = cartesian_half_turns
       IF (PRESENT(symmetry)) kpoint%symmetry = symmetry
       IF (PRESENT(verbose)) kpoint%verbose = verbose
       IF (PRESENT(full_grid)) kpoint%full_grid = full_grid
@@ -869,8 +925,6 @@ CONTAINS
       IF (PRESENT(nkp_groups)) kpoint%nkp_groups = nkp_groups
       IF (PRESENT(kp_dist)) kpoint%kp_dist => kp_dist
 
-      IF (PRESENT(kp_env)) kpoint%kp_env => kp_env
-      IF (PRESENT(kp_env)) kpoint%kp_aux_env => kp_aux_env
       IF (PRESENT(mpools)) kpoint%mpools => mpools
       IF (PRESENT(sab_nl)) kpoint%sab_nl => sab_nl
       IF (PRESENT(sab_nl_nosym)) kpoint%sab_nl_nosym => sab_nl_nosym
@@ -997,6 +1051,8 @@ CONTAINS
          END SELECT
 
          CALL section_vals_val_get(kpoint_section, "GAMMA_CENTERED", l_val=kpoint%gamma_centered)
+         CALL section_vals_val_get(kpoint_section, "PROPER_ROTATIONS_ONLY", l_val=kpoint%proper_rotations_only)
+         CALL section_vals_val_get(kpoint_section, "CARTESIAN_HALF_TURNS", l_val=kpoint%cartesian_half_turns)
          IF (kpoint%gamma_centered .AND. kpoint%kp_scheme /= "MONKHORST-PACK" .AND. &
              kpoint%kp_scheme /= "MACDONALD") THEN
             CALL cp_abort(__LOCATION__, &
@@ -1047,6 +1103,200 @@ CONTAINS
       END IF
 
    END SUBROUTINE read_kpoint_section
+
+! **************************************************************************************************
+!> \brief Read one KPOINT_SET, convert its special points to b-vector units and interpolate
+!>        the k-point line between them
+!> \param kpset KPOINT_SET section
+!> \param i_rep repetition of the KPOINT_SET section
+!> \param cart_hmat lattice of the CART_* units (columns are the lattice vectors, Bohr)
+!> \param unit_nr output unit for the k-point set summary
+!> \param kspecial (3, n_ptr) special points in b-vector units
+!> \param spname (n_ptr) special point names
+!> \param kpgeneral (3, npoints) k-points of the line in b-vector units
+! **************************************************************************************************
+   SUBROUTINE bs_build_kpath(kpset, i_rep, cart_hmat, unit_nr, kspecial, spname, kpgeneral)
+      TYPE(section_vals_type), POINTER                   :: kpset
+      INTEGER, INTENT(IN)                                :: i_rep
+      REAL(KIND=dp), DIMENSION(3, 3), INTENT(IN)         :: cart_hmat
+      INTEGER, INTENT(IN)                                :: unit_nr
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(OUT)                                     :: kspecial
+      CHARACTER(LEN=default_string_length), &
+         ALLOCATABLE, DIMENSION(:), INTENT(OUT)          :: spname
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :), &
+         INTENT(OUT)                                     :: kpgeneral
+
+      CHARACTER(LEN=default_string_length)               :: ustr
+      CHARACTER(LEN=default_string_length), &
+         DIMENSION(:), POINTER                           :: strptr
+      CHARACTER(LEN=max_line_length)                     :: error_message
+      INTEGER                                            :: i, ik, ikk, ip, n_ptr, npline, npoints
+      REAL(KIND=dp), DIMENSION(3)                        :: kpptr
+
+      CALL section_vals_val_get(kpset, "NPOINTS", i_rep_section=i_rep, i_val=npline)
+      CALL section_vals_val_get(kpset, "UNITS", i_rep_section=i_rep, c_val=ustr)
+      CALL uppercase(ustr)
+      CALL section_vals_val_get(kpset, "SPECIAL_POINT", i_rep_section=i_rep, n_rep_val=n_ptr)
+      IF (n_ptr < 1 .OR. npline < 0) CPABORT("Invalid band structure k-point set.")
+      ALLOCATE (kspecial(3, n_ptr))
+      ALLOCATE (spname(n_ptr))
+      DO ip = 1, n_ptr
+         CALL section_vals_val_get(kpset, "SPECIAL_POINT", i_rep_section=i_rep, i_rep_val=ip, c_vals=strptr)
+         IF (SIZE(strptr(:), 1) == 4) THEN
+            spname(ip) = strptr(1)
+            DO i = 1, 3
+               CALL read_float_object(strptr(i + 1), kpptr(i), error_message)
+               IF (LEN_TRIM(error_message) > 0) CPABORT(TRIM(error_message))
+            END DO
+         ELSE IF (SIZE(strptr(:), 1) == 3) THEN
+            spname(ip) = "not specified"
+            DO i = 1, 3
+               CALL read_float_object(strptr(i), kpptr(i), error_message)
+               IF (LEN_TRIM(error_message) > 0) CPABORT(TRIM(error_message))
+            END DO
+         ELSE
+            CPABORT("Input SPECIAL_POINT invalid")
+         END IF
+         SELECT CASE (ustr)
+         CASE ("B_VECTOR")
+            kspecial(1:3, ip) = kpptr(1:3)
+         CASE ("CART_ANGSTROM")
+            kspecial(1:3, ip) = (kpptr(1)*cart_hmat(1, 1:3) + &
+                                 kpptr(2)*cart_hmat(2, 1:3) + &
+                                 kpptr(3)*cart_hmat(3, 1:3))/twopi*angstrom
+         CASE ("CART_BOHR")
+            kspecial(1:3, ip) = (kpptr(1)*cart_hmat(1, 1:3) + &
+                                 kpptr(2)*cart_hmat(2, 1:3) + &
+                                 kpptr(3)*cart_hmat(3, 1:3))/twopi
+         CASE DEFAULT
+            CPABORT("Unknown unit <"//TRIM(ustr)//"> specified for k-point definition")
+         END SELECT
+      END DO
+      npoints = (n_ptr - 1)*npline + 1
+      CPASSERT(npoints >= 1)
+
+      ALLOCATE (kpgeneral(3, npoints))
+      kpgeneral(1:3, 1) = kspecial(1:3, 1)
+      ikk = 1
+      DO ik = 2, n_ptr
+         DO ip = 1, npline
+            ikk = ikk + 1
+            kpgeneral(1:3, ikk) = kspecial(1:3, ik - 1) + &
+                                  REAL(ip, KIND=dp)/REAL(npline, KIND=dp)* &
+                                  (kspecial(1:3, ik) - kspecial(1:3, ik - 1))
+         END DO
+      END DO
+
+      IF (unit_nr > 0) THEN
+         WRITE (UNIT=unit_nr, FMT="(T2,A,I4,T71,I10)") &
+            "KPOINTS| Number of k-points in set ", i_rep, npoints
+         WRITE (UNIT=unit_nr, FMT="(T2,A)") &
+            "KPOINTS| In units of b-vector [2pi/Bohr]"
+         DO ip = 1, n_ptr
+            WRITE (UNIT=unit_nr, FMT="(T2,A,I5,1X,A11,3(1X,F12.6))") &
+               "KPOINTS| Special point ", ip, ADJUSTL(TRIM(spname(ip))), kspecial(1:3, ip)
+         END DO
+      END IF
+
+   END SUBROUTINE bs_build_kpath
+
+! **************************************************************************************************
+!> \brief Compare reduced coordinates modulo reciprocal lattice vectors.
+!> \param left ...
+!> \param right ...
+!> \return ...
+! **************************************************************************************************
+   PURE LOGICAL FUNCTION same_band_point(left, right) RESULT(same)
+      REAL(dp), INTENT(IN)                               :: left(3), right(3)
+
+      REAL(dp)                                           :: difference(3)
+
+      difference = left - right
+      same = MAXVAL(ABS(difference - ANINT(difference))) <= 128.0_dp*EPSILON(1.0_dp)
+   END FUNCTION same_band_point
+
+! **************************************************************************************************
+!> \brief Append missing band points to an initialized unreduced mesh with zero SCF weight.
+!> \param kpoints Mesh before allocation of per-k-point operators and orbitals.
+!> \param bands Input band structure section.
+!> \param cell Current cell.
+!> \param nadded Number of distinct additional points.
+! **************************************************************************************************
+   SUBROUTINE kpoint_add_band_samples(kpoints, bands, cell, nadded)
+      TYPE(kpoint_type), INTENT(INOUT)                   :: kpoints
+      TYPE(section_vals_type), POINTER                   :: bands
+      TYPE(cell_type), INTENT(IN)                        :: cell
+      INTEGER, INTENT(OUT)                               :: nadded
+
+      CHARACTER(LEN=default_string_length), ALLOCATABLE  :: names(:)
+      INTEGER                                            :: ik, irep, nold, nrep, nused
+      REAL(dp)                                           :: cart_hmat(3, 3)
+      REAL(dp), ALLOCATABLE                              :: line(:, :), points(:, :), special(:, :)
+      TYPE(kpoint_sym_p_type), POINTER                   :: symmetry(:)
+      TYPE(section_vals_type), POINTER                   :: sets
+
+      CPASSERT(.NOT. ASSOCIATED(kpoints%kp_env))
+      sets => section_vals_get_subs_vals(bands, "KPOINT_SET")
+      CALL section_vals_get(sets, n_repetition=nrep)
+      cart_hmat = cell%hmat
+      IF (cell%input_cell_canonicalized) cart_hmat = cell%input_hmat
+      nold = kpoints%nkp
+      nused = MAX(1, nold)
+      ALLOCATE (points(3, nused), SOURCE=0.0_dp)
+      IF (nold > 0) points(:, :) = kpoints%xkp
+      DO irep = 1, nrep
+         CALL bs_build_kpath(sets, irep, cart_hmat, -1, special, names, line)
+         BLOCK
+            REAL(dp), ALLOCATABLE :: work(:, :)
+            INTEGER :: j
+
+            ALLOCATE (work(3, nused + SIZE(line, 2)))
+            work(:, 1:nused) = points(:, 1:nused)
+            DO ik = 1, SIZE(line, 2)
+               DO j = 1, nused
+                  IF (same_band_point(line(:, ik), work(:, j))) EXIT
+               END DO
+               IF (j <= nused) CYCLE
+               nused = nused + 1
+               work(:, nused) = line(:, ik)
+            END DO
+            CALL MOVE_ALLOC(work, points)
+         END BLOCK
+      END DO
+      nadded = nused - MAX(1, nold)
+      IF (nold > 0 .AND. nadded == 0) RETURN
+      IF (nrep == 0) RETURN
+
+      ! The integration points and weights keep their order. Only the appended points are probes.
+      BLOCK
+         REAL(dp), POINTER :: weights(:)
+
+         ALLOCATE (weights(nused), SOURCE=0.0_dp)
+         IF (nold > 0) THEN
+            weights(1:nold) = kpoints%wkp
+            DEALLOCATE (kpoints%xkp, kpoints%wkp)
+         ELSE
+            weights(1) = 1.0_dp
+         END IF
+         kpoints%wkp => weights
+      END BLOCK
+      ALLOCATE (kpoints%xkp(3, nused), SOURCE=points(:, 1:nused))
+      ALLOCATE (symmetry(nused))
+      IF (nold > 0) THEN
+         symmetry(1:nold) = kpoints%kp_sym
+         DEALLOCATE (kpoints%kp_sym)
+      END IF
+      DO ik = nold + 1, nused
+         CALL kpoint_sym_create(symmetry(ik)%kpoint_sym)
+      END DO
+      kpoints%kp_sym => symmetry
+      kpoints%nkp = nused
+      kpoints%kp_scheme = "GENERAL"
+      kpoints%full_grid = .TRUE.
+      kpoints%use_real_wfn = .FALSE.
+      kpoints%rskp_transform = rskp_backend_gemm
+   END SUBROUTINE kpoint_add_band_samples
 
 ! **************************************************************************************************
 !> \brief Resolve legacy and backend k-point symmetry settings
@@ -1201,43 +1451,20 @@ CONTAINS
    END SUBROUTINE write_kpoint_info
 
 ! **************************************************************************************************
-!> \brief Create a single kpoint environment
-!> \param kp_env  Single kpoint environment
+!> \brief Release the states owned by a k-point group.
+!> \param env Local k-point states and their owned resources.
 !> \author JGH
 ! **************************************************************************************************
-   SUBROUTINE kpoint_env_create(kp_env)
+   SUBROUTINE kpoint_env_release(env)
+      TYPE(kpoint_env_type), INTENT(INOUT), POINTER      :: env(:)
+
+      INTEGER                                            :: ik, is
       TYPE(kpoint_env_type), POINTER                     :: kp_env
 
-      CPASSERT(.NOT. ASSOCIATED(kp_env))
+      IF (.NOT. ASSOCIATED(env)) RETURN
 
-      ALLOCATE (kp_env)
-
-      kp_env%nkpoint = 0
-      kp_env%wkp = 0.0_dp
-      kp_env%xkp = 0.0_dp
-      kp_env%is_local = .FALSE.
-
-      NULLIFY (kp_env%mos)
-      NULLIFY (kp_env%pmat)
-      NULLIFY (kp_env%wmat)
-      NULLIFY (kp_env%ot_hmat)
-      NULLIFY (kp_env%ot_smat)
-      NULLIFY (kp_env%ot_tmat)
-
-   END SUBROUTINE kpoint_env_create
-
-! **************************************************************************************************
-!> \brief Release a single kpoint environment
-!> \param kp_env  Single kpoint environment
-!> \author JGH
-! **************************************************************************************************
-   SUBROUTINE kpoint_env_release(kp_env)
-      TYPE(kpoint_env_type), POINTER                     :: kp_env
-
-      INTEGER                                            :: is
-
-      IF (ASSOCIATED(kp_env)) THEN
-
+      DO ik = 1, SIZE(env)
+         kp_env => env(ik)
          IF (ASSOCIATED(kp_env%mos)) THEN
             DO is = 1, SIZE(kp_env%mos)
                CALL deallocate_mo_set(kp_env%mos(is))
@@ -1245,15 +1472,22 @@ CONTAINS
             DEALLOCATE (kp_env%mos)
          END IF
 
-         CALL cp_fm_release(kp_env%pmat)
-         CALL cp_fm_release(kp_env%wmat)
+         CALL kp_env%release_density()
          CALL cp_fm_release(kp_env%smat)
          CALL cp_fm_release(kp_env%amat)
          CALL cp_cfm_release(kp_env%csmat)
          CALL cp_cfm_release(kp_env%camat)
-         CALL cp_fm_release(kp_env%ot_hmat)
-         CALL cp_fm_release(kp_env%ot_smat)
-         CALL cp_fm_release(kp_env%ot_tmat)
+         IF (ALLOCATED(kp_env%ot_hmat)) THEN
+            DO is = 1, SIZE(kp_env%ot_hmat)
+               CALL cp_fm_release(kp_env%ot_hmat(is)%fm)
+               CALL cp_cfm_release(kp_env%ot_hmat(is)%cfm)
+            END DO
+            DEALLOCATE (kp_env%ot_hmat)
+         END IF
+         CALL cp_fm_release(kp_env%ot_smat%fm)
+         CALL cp_cfm_release(kp_env%ot_smat%cfm)
+         CALL cp_fm_release(kp_env%ot_tmat%fm)
+         CALL cp_cfm_release(kp_env%ot_tmat%cfm)
 
          CALL cp_fm_release(kp_env%shalf)
          CALL cp_cfm_release(kp_env%cshalf)
@@ -1262,11 +1496,11 @@ CONTAINS
          CALL cp_cfm_release(kp_env%hubbard_cb)
          CALL cp_cfm_release(kp_env%hubbard_cwork)
          CALL cp_cfm_release(kp_env%lowdin_evec)
+         IF (ALLOCATED(kp_env%lowdin_sqrt)) DEALLOCATE (kp_env%lowdin_sqrt)
          CALL kp_env%hubbard_gemm%destroy()
+      END DO
 
-         DEALLOCATE (kp_env)
-
-      END IF
+      DEALLOCATE (env)
 
    END SUBROUTINE kpoint_env_release
 

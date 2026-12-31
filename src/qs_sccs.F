@@ -330,11 +330,6 @@ CONTAINS
             CALL auxbas_pw_pool%create_pw(ff)
             CALL auxbas_pw_pool%create_pw(t)
             CALL auxbas_pw_pool%create_pw(dtf)
-            f0 = sccs_control%f0
-            delta_eta = sccs_control%delta_eta
-            alpha_zeta = sccs_control%alpha_zeta
-            R_solv = sccs_control%R_solv
-            delta_zeta = sccs_control%delta_zeta
          END IF
 
          ! Relative permittivity or dielectric constant of the solvent (medium)
@@ -545,6 +540,9 @@ CONTAINS
 
          ELSE
 
+            alpha_zeta = sccs_control%alpha_zeta
+            R_solv = sccs_control%R_solv
+            delta_zeta = sccs_control%delta_zeta
             lxyz(:) = REAL(u%pw_grid%bounds(1, :), dp)
             uxyz(:) = REAL(u%pw_grid%bounds(2, :), dp)
 !$OMP PARALLEL DO DEFAULT(NONE) &
@@ -578,9 +576,11 @@ CONTAINS
             CALL pw_scale(u, 1.0_dp/ff%array(0, 0, 0))
             CALL pw_func_u_convolution(poisson_env=poisson_env, func=s, convolution=ff, u=u)
 
+            f0 = sccs_control%f0
+            delta_eta = sccs_control%delta_eta
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             PRIVATE(i,j,k) &
-!$OMP             SHARED(lb,para_env,ub, delta_eta, f0, epsilon_solvent) &
+!$OMP             SHARED(lb, ub, delta_eta, f0, epsilon_solvent) &
 !$OMP             SHARED(ff, t, dtf, eps_elec, rho_tot_zero, rho_solute, s)
             DO k = lb(3), ub(3)
                DO j = lb(2), ub(2)
@@ -627,8 +627,7 @@ CONTAINS
 
 !$OMP PARALLEL DO DEFAULT(NONE) &
 !$OMP             PRIVATE(i,j,k) &
-!$OMP             SHARED(lb,para_env,ub, delta_eta, f0, epsilon_solvent) &
-!$OMP             SHARED(ff, t, dtf, eps_elec, rho_tot_zero, rho_solute, s)
+!$OMP             SHARED(lb, ub, eps_elec)
             DO k = lb(3), ub(3)
                DO j = lb(2), ub(2)
                   DO i = lb(1), ub(1)
@@ -682,8 +681,7 @@ CONTAINS
 
          ! Initialise the total charge density in r-space rho_tot with rho_tot_zero + rho_iter_zero
          CALL auxbas_pw_pool%create_pw(rho_tot)
-         CALL pw_copy(rho_tot_zero, rho_tot)
-         CALL pw_axpy(rho_pw_r_sccs, rho_tot)
+         CALL pw_axpy(rho_tot, rho_tot_zero, rho_pw_r_sccs)
 
          CALL auxbas_pw_pool%create_pw(phi_tot)
          CALL pw_zero(phi_tot)
@@ -1338,8 +1336,7 @@ CONTAINS
          DO i = 1, 3
             n(:) = 0
             n(i) = 1
-            CALL pw_copy(work_g1d(1), work_g1d(2))
-            CALL pw_derive(work_g1d(2), n(:))
+            CALL pw_derive(work_g1d(2), work_g1d(1), n(:))
             CALL pw_transfer(work_g1d(2), df(i))
          END DO
       CASE DEFAULT

@@ -29,7 +29,7 @@ MODULE cube_utils
 
    PUBLIC :: init_cube_info, destroy_cube_info, &
              return_cube, return_cube_max_iradius, return_cube_nonortho, &
-             compute_cube_center
+             return_cube_cutoff, compute_cube_center
 
    TYPE :: cube_ptr
       INTEGER, POINTER, DIMENSION(:) :: p => NULL()
@@ -169,6 +169,57 @@ CONTAINS
 
    END SUBROUTINE return_cube
 
+! **************************************************************************************************
+!> \brief Cutoff radius of the grid library for orthorhombic tasks in eighths of the grid
+!>        spacing h: the radius plus half of h, rounded up (grid_sphere_index in
+!>        grid/common/grid_sphere_cache.h).
+!> \param radius ...
+!> \param h ...
+!> \return ...
+! **************************************************************************************************
+   PURE FUNCTION cube_cutoff_index(radius, h) RESULT(res)
+      REAL(KIND=dp), INTENT(IN)                          :: radius, h
+      INTEGER                                            :: res
+
+      res = CEILING((radius + 0.5_dp*h)*8.0_dp/h)
+
+   END FUNCTION cube_cutoff_index
+
+! **************************************************************************************************
+!> \brief Bounds of the cube that the grid library visits for a task of the given radius,
+!>        i.e., of its cutoff radius (same rule as the halos sized by init_cube_info).
+!> \param info ...
+!> \param radius ...
+!> \param rp ...
+!> \param lb_cube ...
+!> \param ub_cube ...
+! **************************************************************************************************
+   SUBROUTINE return_cube_cutoff(info, radius, rp, lb_cube, ub_cube)
+
+      TYPE(cube_info_type), INTENT(IN)                   :: info
+      REAL(KIND=dp), INTENT(IN)                          :: radius, rp(3)
+      INTEGER, INTENT(OUT)                               :: lb_cube(3), ub_cube(3)
+
+      INTEGER                                            :: imr
+      REAL(KIND=dp)                                      :: hmin
+
+      IF (info%orthorhombic) THEN
+         imr = (cube_cutoff_index(radius, info%drmin) + 7)/8
+         IF (imr > info%max_radius) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "The required radius is too large to match the maxradius "// &
+                          "in cube info when calling return_cube_cutoff")
+         END IF
+         lb_cube(:) = info%lb_cube(:, imr)
+         ub_cube(:) = info%ub_cube(:, imr)
+      ELSE
+         ! radius plus half the smallest grid spacing (grid_sphere_cutoff)
+         hmin = MIN(NORM2(info%dh(:, 1)), NORM2(info%dh(:, 2)), NORM2(info%dh(:, 3)))
+         CALL return_cube_nonortho(info, radius + 0.5_dp*hmin, lb_cube, ub_cube, rp)
+      END IF
+
+   END SUBROUTINE return_cube_cutoff
+
    ! this is the integer max radius of the cube
 ! **************************************************************************************************
 !> \brief ...
@@ -244,20 +295,17 @@ CONTAINS
          !
          ! could still be wrong (maybe needs an additional +1 to account for off-gridpoint rp's)
          !
-         ! cutoff radius of the grid library about the center: radius plus half the
-         ! shortest lattice vector, rounded up to an eighth (grid/common/grid_sphere_cache.h)
+         ! cutoff radius of the grid library (see return_cube_cutoff)
          hmin = MIN(NORM2(dh(:, 1)), NORM2(dh(:, 2)), NORM2(dh(:, 3)))
-         radius = REAL(CEILING((max_radius + 0.5_dp*hmin)*8.0_dp/hmin), dp)*hmin/8.0_dp
-         info%max_rad_ga = radius ! largest radius mapped
-         CALL return_cube_nonortho(info, radius, lb, ub, rp)
+         info%max_rad_ga = max_radius + 0.5_dp*hmin ! largest radius mapped
+         CALL return_cube_nonortho(info, info%max_rad_ga, lb, ub, rp)
          info%max_radius = MAX(MAXVAL(ABS(lb)), MAXVAL(ABS(ub)))
 
       ELSE
 
          ! this info is specialized to orthogonal grids
-         ! cutoff radius of the grid library: radius plus half the smallest grid
-         ! spacing, rounded up to an eighth (see grid/common/grid_sphere_cache.h)
-         imr = CEILING(REAL(CEILING((max_radius + 0.5_dp*drmin)*8.0_dp/drmin), dp)/8.0_dp)
+         ! cutoff radius of the grid library in grid spacings (see cube_cutoff_index)
+         imr = (cube_cutoff_index(max_radius, drmin) + 7)/8
          info%max_radius = imr
          dzi = 1.0_dp/dr(3)
          dyi = 1.0_dp/dr(2)

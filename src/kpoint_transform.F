@@ -22,9 +22,7 @@ MODULE kpoint_transform
                                               cp_fm_struct_release,&
                                               cp_fm_struct_retain,&
                                               cp_fm_struct_type
-   USE cp_fm_types,                     ONLY: cp_fm_p_type,&
-                                              cp_fm_type
-   USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit
+   USE cp_fm_types,                     ONLY: cp_fm_type
    USE input_constants,                 ONLY: rskp_backend_fft,&
                                               rskp_backend_gemm
    USE kinds,                           ONLY: dp,&
@@ -33,11 +31,12 @@ MODULE kpoint_transform
                                               cell_to_k_grid_prepare,&
                                               cell_to_k_grid_release,&
                                               cell_to_k_grid_work_type,&
-                                              lattice_fft_profile_type
+                                              k_grid_to_cell_execute,&
+                                              k_grid_to_cell_prepare,&
+                                              k_grid_to_cell_release,&
+                                              k_grid_to_cell_work_type
    USE local_gemm_api,                  ONLY: local_gemm_ctxt_type
-   USE machine,                         ONLY: m_walltime
    USE mathconstants,                   ONLY: twopi,&
-                                              z_one,&
                                               z_zero
    USE message_passing,                 ONLY: mp_para_env_type
    USE qs_neighbor_list_types,          ONLY: get_iterator_info,&
@@ -50,7 +49,7 @@ MODULE kpoint_transform
    USE util,                            ONLY: locate,&
                                               sort
 
-!$ USE omp_lib, ONLY: omp_get_max_threads, omp_get_thread_num, omp_get_num_threads
+!$ USE omp_lib, ONLY: omp_get_max_threads, omp_get_thread_num
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -58,8 +57,6 @@ MODULE kpoint_transform
    CHARACTER(LEN=*), PARAMETER, PRIVATE :: moduleN = 'kpoint_transform'
    INTEGER(KIND=int_8), PARAMETER :: fft_batch_bytes = 32_int_8*1024_int_8**2
    INTEGER(KIND=int_8), PARAMETER :: rskp_panel_bytes = 64_int_8*1024_int_8**2
-   CHARACTER(LEN=14), PARAMETER :: fft_profile_stages(9) = [CHARACTER(LEN=14) :: &
-                   'initialize', 'geometry', 'buffers', 'grid-fill', 'FFT-X/plan', 'FFT-Y/plan', 'FFT-Z/plan', 'extract', 'release']
    INTEGER(KIND=int_8), PARAMETER, PRIVATE :: rskp_gemm_bytes = 1000_int_8*1024_int_8**2, &
                                               dbcsr_batch_bytes = 1000_int_8*1024_int_8**2
    PUBLIC :: k_grid_to_cell_phase_type
@@ -73,10 +70,24 @@ MODULE kpoint_transform
    PUBLIC :: rskp_transform_evaluate, rskp_transform_release
    PUBLIC :: rskp_transform
    PUBLIC :: cell_to_k_sparse_fft, k_grid_to_cell_contract, rskp_phase_factors, rskp_work_matrix
-   PUBLIC :: k_grid_to_cell_phase_prepare
+   PUBLIC :: k_grid_to_cell_phase_prepare, k_grid_to_cell_contract_fft
    PUBLIC :: cell_to_k_transform
 
-   ! Unweighted one-dimensional phases for one symmetry group's local k domain.
+   ! Borrowed storage for one Bloch matrix in either direction of the transform.
+   TYPE, PUBLIC :: kp_matrix_view_type
+      TYPE(cp_fm_struct_type), POINTER :: matrix_struct => NULL()
+      REAL(dp), CONTIGUOUS, POINTER :: re(:, :) => NULL()
+      COMPLEX(dp), CONTIGUOUS, POINTER :: z(:, :) => NULL()
+   END TYPE kp_matrix_view_type
+
+   ! Source of one target AO pair for a symmetry operation. A zero row means no contribution.
+   TYPE, PUBLIC :: k_grid_to_cell_block_type
+      INTEGER :: pair(2) = 0, offset(2) = 0, shift(3) = 0
+      LOGICAL :: trans = .FALSE., time_reversal = .FALSE.
+      REAL(dp), POINTER :: left(:, :) => NULL(), right(:, :) => NULL()
+   END TYPE k_grid_to_cell_block_type
+
+   ! Unweighted one-dimensional phases for the local star members.
    TYPE :: k_grid_to_cell_phase_type
       INTEGER :: first(4) = 1
       INTEGER, ALLOCATABLE :: coordinate(:)
@@ -89,6 +100,7 @@ MODULE kpoint_transform
       INTEGER, ALLOCATABLE, DIMENSION(:) :: col, col_offset, group_start, image, row, row_offset
       INTEGER, ALLOCATABLE, DIMENSION(:, :) :: cell
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:) :: symmetry_sign
+      REAL(KIND=dp), ALLOCATABLE :: add_weight(:) ! Optional multiplier per output block
    END TYPE kp_transform_plan_type
 
    ! Numerical plans borrow no FM, DBCSR or SCF objects.
@@ -116,18 +128,18 @@ MODULE kpoint_transform
       INTEGER, ALLOCATABLE :: row_size(:), col_size(:), first(:)
       INTEGER, ALLOCATABLE :: send_entry(:), send_first(:), scount(:, :), rcount(:, :), &
                               sdisp(:, :), rdisp(:, :), send_element(:)
-      REAL(KIND=dp), ALLOCATABLE :: send_values(:), recv_values(:)
+      ! Single-rank groups: the values of all ranks cut into nearly equally long pieces, one per rank
+      INTEGER, ALLOCATABLE :: piece_size(:), piece_first(:)
    END TYPE rskp_route_type
 
    ! One source row: backend payload plus the source identity used by adapters.
    TYPE rskp_values_type
       REAL(KIND=dp), ALLOCATABLE :: packed(:)
       LOGICAL, ALLOCATABLE :: active(:, :)
-      ! Unscaled canonical elements by local k; mirrors and FM padding are not stored.
+      ! Canonical elements by local k; mirrors and FM padding are not stored.
       COMPLEX(KIND=dp), ALLOCATABLE :: fft_values(:, :)
       TYPE(dbcsr_p_type), POINTER :: source(:, :) => NULL()
       INTEGER :: matrix_row = 0, mirror_sign = 1
-      COMPLEX(KIND=dp) :: scale = z_one
    END TYPE rskp_values_type
 
    ! Slot-free owner for captured source rows sharing one target-local R-to-K map.
@@ -154,38 +166,26 @@ CONTAINS
 !> \param values_k complex transformed matrices
 !> \param backend GEMM or FFT
 !> \param accumulate add this image panel to an existing output
-!> \param profile_fft print local FFT stage times on the logger rank, without MPI collectives
-!> \param profile_label identify the caller operation in the optional FFT profile
 ! **************************************************************************************************
-   SUBROUTINE cell_to_k_transform(values_rs, cells, xkp, nkp_grid, values_k, backend, accumulate, &
-                                  profile_fft, profile_label)
+   SUBROUTINE cell_to_k_transform(values_rs, cells, xkp, nkp_grid, values_k, backend, accumulate)
       REAL(KIND=dp), INTENT(IN)                          :: values_rs(:, :, :)
       INTEGER, INTENT(IN)                                :: cells(:, :)
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
       INTEGER, INTENT(IN)                                :: nkp_grid(3)
       COMPLEX(KIND=dp), INTENT(INOUT)                    :: values_k(:, :, :)
       INTEGER, INTENT(IN)                                :: backend
-      LOGICAL, INTENT(IN), OPTIONAL                      :: accumulate, profile_fft
-      CHARACTER(LEN=*), INTENT(IN), OPTIONAL             :: profile_label
+      LOGICAL, INTENT(IN), OPTIONAL                      :: accumulate
 
       INTEGER :: column, count, first_column, first_row, handle, i, image, kfirst, last, &
-         last_column, matrix_rows, nk, nphase, nrow, ntile, nworkers, odd, offset, omp_limit, &
-         panels(4), pos, row, sense, start, unit_nr, width
+         last_column, matrix_rows, nk, nphase, nrow, ntile, nworkers, odd, offset, panels(4), pos, &
+         row, sense, start, width
       INTEGER(KIND=int_8)                                :: cache_bytes, ifirst, nvalues, &
                                                             worker_bytes
-      LOGICAL                                            :: active(4), add, measure_fft
-      REAL(KIND=dp)                                      :: profile_started, started
+      LOGICAL                                            :: active(4), add
       REAL(KIND=dp), ALLOCATABLE                         :: factors(:, :), packed(:), RESULT(:, :)
-      TYPE(lattice_fft_profile_type), ALLOCATABLE        :: fft_profile
       TYPE(rskp_backend_plan_type)                       :: plan
 
       CALL timeset('cell_to_k_transform', handle)
-      measure_fft = .FALSE.
-      IF (PRESENT(profile_fft)) measure_fft = profile_fft .AND. backend == rskp_backend_fft
-      IF (measure_fft) THEN
-         ALLOCATE (fft_profile)
-         profile_started = m_walltime()
-      END IF
       CPASSERT(SIZE(cells, 1) == 3 .AND. SIZE(xkp, 1) == 3)
       CPASSERT(SIZE(cells, 2) == SIZE(values_rs, 3))
       CPASSERT(SIZE(values_k, 1) == SIZE(values_rs, 1))
@@ -196,15 +196,13 @@ CONTAINS
       IF (PRESENT(accumulate)) add = accumulate
       ! A nonempty FFT overwrites its output; GEMM and empty image sums need zeros.
       IF (.NOT. add .AND. (backend /= rskp_backend_fft .OR. SIZE(values_rs, KIND=int_8) == 0)) values_k = z_zero
-      IF (measure_fft) fft_profile%seconds(1) = m_walltime() - profile_started
       IF (SIZE(values_rs, KIND=int_8) == 0 .OR. nk == 0) THEN
          CALL timestop(handle)
          RETURN
       END IF
       SELECT CASE (backend)
       CASE (rskp_backend_fft)
-         CALL cell_to_k_grid_fft(values_rs, cells, xkp, nkp_grid, values_k, &
-                                 require_fft=.TRUE., accumulate=add, profile=fft_profile)
+         CALL cell_to_k_grid_fft(values_rs, cells, xkp, nkp_grid, values_k, require_fft=.TRUE., accumulate=add)
       CASE (rskp_backend_gemm)
          nvalues = SIZE(values_rs, 1, KIND=int_8)*SIZE(values_rs, 2, KIND=int_8)
          matrix_rows = SIZE(values_rs, 1)
@@ -286,30 +284,6 @@ CONTAINS
       CASE DEFAULT
          CPABORT('Unknown R-to-K backend')
       END SELECT
-      IF (measure_fft) THEN
-         started = m_walltime() - profile_started
-         unit_nr = cp_logger_get_default_io_unit()
-         omp_limit = 1
-!$       omp_limit = omp_get_max_threads()
-         IF (unit_nr > 0) THEN
-            WRITE (unit_nr, '(T2,A)') 'R2K_FFT_PROFILE| Local panels; logger-rank wall seconds, no MPI reduction'
-            IF (PRESENT(profile_label)) WRITE (unit_nr, '(T2,A,A)') 'R2K_FFT_PROFILE| operation: ', TRIM(profile_label)
-            WRITE (unit_nr, '(T2,A,3I10)') 'R2K_FFT_PROFILE| source shape: ', SHAPE(values_rs)
-            WRITE (unit_nr, '(T2,A,6I8)') 'R2K_FFT_PROFILE| grid / padded: ', nkp_grid, fft_profile%nfft
-            WRITE (unit_nr, '(T2,A,2I16,2I8)') 'R2K_FFT_PROFILE| elements/batches/tile min/max: ', &
-               fft_profile%elements, fft_profile%batches, fft_profile%tile_min, fft_profile%tile_max
-            WRITE (unit_nr, '(T2,A,I8,2L3)') 'R2K_FFT_PROFILE| FFT OpenMP limit / input,output contiguous: ', &
-               omp_limit, IS_CONTIGUOUS(values_rs), IS_CONTIGUOUS(values_k)
-            IF (fft_profile%pair_major) WRITE (unit_nr, '(T2,A)') &
-               'R2K_FFT_PROFILE| FFT-X/plan reports full 3D batched FFT (Y/Z entries zero)'
-            WRITE (unit_nr, '(T2,A)') &
-               'R2K_FFT_PROFILE| grid-fill/extract use size-gated OpenMP; FFT axes include one-shot planning'
-            DO i = 1, SIZE(fft_profile_stages)
-               WRITE (unit_nr, '(T2,A,A14,F14.6)') 'R2K_FFT_PROFILE| ', fft_profile_stages(i), fft_profile%seconds(i)
-            END DO
-            WRITE (unit_nr, '(T2,A,F14.6)') 'R2K_FFT_PROFILE| total         ', started
-         END IF
-      END IF
       CALL timestop(handle)
    END SUBROUTINE cell_to_k_transform
 
@@ -438,10 +412,9 @@ CONTAINS
 !> \param nkp_grid regular-grid dimensions
 !> \param kp_dist optional global k ranges by inter-group rank; omit for a world target
 !> \param mirror_sign transpose parity (+1 Hermitian, -1 anti-Hermitian)
-!> \param scale complex prefactor applied to direct and mirrored contributions
 ! **************************************************************************************************
    SUBROUTINE rskp_transform_prepare(prepared, source, source_rows, source_sab, cell_to_index, target_struct, &
-                                     world, group, inter, backend, xkp, nkp_grid, kp_dist, mirror_sign, scale)
+                                     world, group, inter, backend, xkp, nkp_grid, kp_dist, mirror_sign)
 
       TYPE(rskp_prepared_transform_type), INTENT(INOUT)  :: prepared
       TYPE(dbcsr_p_type), POINTER                        :: source(:, :)
@@ -456,7 +429,6 @@ CONTAINS
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
       INTEGER, INTENT(IN)                                :: nkp_grid(3)
       INTEGER, INTENT(IN), OPTIONAL                      :: kp_dist(:, :), mirror_sign
-      COMPLEX(KIND=dp), INTENT(IN), OPTIONAL             :: scale
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'rskp_transform_prepare'
 
@@ -513,7 +485,7 @@ CONTAINS
          CALL cell_to_k_backend_prepare(prepared%route, phase_xkp, nkp_grid, max_backend_bytes)
       END IF
       DO irow = 1, SIZE(source_rows)
-         CALL rskp_capture(source, source_rows(irow), prepared%route, prepared%values(irow), mirror_sign, scale)
+         CALL rskp_capture(source, source_rows(irow), prepared%route, prepared%values(irow), mirror_sign)
       END DO
       IF (backend == rskp_backend_fft) THEN
          nk_local = SIZE(xkp, 2)
@@ -537,7 +509,7 @@ CONTAINS
    END SUBROUTINE rskp_transform_prepare
 
 ! **************************************************************************************************
-!> \brief Evaluate one k point directly into an FM, split-FM or CFM target.
+!> \brief Evaluate one k point directly into a real or complex FM.
 !>        The handle owns mutable scratch; concurrent evaluations need separate handles.
 !>        Evaluation uses the batch backend with width one and no communication.
 !>        Groups that do not own the requested global k point leave outputs unchanged.
@@ -545,26 +517,22 @@ CONTAINS
 !> \param source_index one-based source row index supplied at preparation
 !> \param k global k-point index
 !> \param xkp full global k-point coordinates
-!> \param fm_re real output matrix for split-FM storage
-!> \param fm_im optional imaginary output matrix for split-FM storage
+!> \param fm_re real output matrix
 !> \param cfm optional complex full-matrix output
 ! **************************************************************************************************
-   SUBROUTINE rskp_transform_evaluate(prepared, source_index, k, xkp, fm_re, fm_im, cfm)
+   SUBROUTINE rskp_transform_evaluate(prepared, source_index, k, xkp, fm_re, cfm)
       TYPE(rskp_prepared_transform_type), INTENT(INOUT)  :: prepared
       INTEGER, INTENT(IN)                                :: source_index, k
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
-      TYPE(cp_fm_type), INTENT(INOUT), OPTIONAL, TARGET  :: fm_re, fm_im
+      TYPE(cp_fm_type), INTENT(INOUT), OPTIONAL, TARGET  :: fm_re
       TYPE(cp_cfm_type), INTENT(INOUT), OPTIONAL, TARGET :: cfm
 
-      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: batch(:, :, :)
-      INTEGER                                            :: first_local, ncomp
-      LOGICAL                                            :: target_layout_matches
-      TYPE(cp_fm_p_type)                                 :: output(1, 2)
+      INTEGER                                            :: first_local
+      TYPE(kp_matrix_view_type)                          :: output(1)
 
       CPASSERT(ALLOCATED(prepared%values))
       CPASSERT(source_index >= 1 .AND. source_index <= SIZE(prepared%values))
       CPASSERT(PRESENT(fm_re) .NEQV. PRESENT(cfm))
-      CPASSERT(.NOT. PRESENT(fm_im) .OR. PRESENT(fm_re))
       CPASSERT(ALLOCATED(prepared%work))
       CPASSERT(k >= 1 .AND. k <= SIZE(xkp, 2))
       first_local = k
@@ -574,21 +542,14 @@ CONTAINS
          first_local = k - prepared%kp_dist(1, prepared%route%inter%mepos + 1) + 1
       END IF
       IF (PRESENT(cfm)) THEN
-         target_layout_matches = cp_fm_struct_equivalent(cfm%matrix_struct, prepared%route%matrix_struct)
-         CPASSERT(target_layout_matches)
-         batch(1:SIZE(cfm%local_data, 1), 1:SIZE(cfm%local_data, 2), 1:1) => cfm%local_data
-         CALL cell_to_k_backend_evaluate_batch(prepared%values(source_index), prepared%route, &
-                                               xkp(:, k:k), first_local, prepared%work, batch=batch)
+         output(1)%matrix_struct => cfm%matrix_struct
+         output(1)%z => cfm%local_data
       ELSE
-         output(1, 1)%matrix => fm_re
-         ncomp = 1
-         IF (PRESENT(fm_im)) THEN
-            output(1, 2)%matrix => fm_im
-            ncomp = 2
-         END IF
-         CALL cell_to_k_backend_evaluate_batch(prepared%values(source_index), prepared%route, &
-                                               xkp(:, k:k), first_local, prepared%work, output=output(:, 1:ncomp))
+         output(1)%matrix_struct => fm_re%matrix_struct
+         output(1)%re => fm_re%local_data
       END IF
+      CALL cell_to_k_backend_evaluate_batch(prepared%values(source_index), prepared%route, &
+                                            xkp(:, k:k), first_local, prepared%work, output)
    END SUBROUTINE rskp_transform_evaluate
 
 ! **************************************************************************************************
@@ -612,14 +573,14 @@ CONTAINS
    END SUBROUTINE rskp_transform_release
 
 ! **************************************************************************************************
-!> \brief Transform all real-space spin rows to a full k-grid in distributed DBCSR matrices.
+!> \brief Transform real-space spin rows to selected k points in distributed DBCSR matrices.
 !>        The real and imaginary output blocks retain their caller-provided sparsity and
 !>        distribution. GEMM contracts all images of an AO block together; FFT transforms
 !>        element tiles while reusing one prepared lattice geometry.
 !> \param source real-space image matrices, by spin and image
 !> \param real_k symmetric real output matrices, by spin and k point
 !> \param imag_k antisymmetric imaginary output matrices, by spin and k point
-!> \param xkp full reciprocal grid
+!> \param xkp requested k points
 !> \param cell_to_index translation-to-image map
 !> \param sab_nl neighbor-list geometry of source
 !> \param nkp_grid dimensions of the regular reciprocal grid
@@ -627,7 +588,7 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE rskp_dbcsr_transform_batch(source, real_k, imag_k, xkp, cell_to_index, sab_nl, nkp_grid, backend)
 
-      TYPE(dbcsr_p_type), POINTER                        :: source(:, :), real_k(:, :), imag_k(:, :)
+      TYPE(dbcsr_p_type), INTENT(IN)                     :: source(:, :), real_k(:, :), imag_k(:, :)
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
       INTEGER, DIMENSION(:, :, :), POINTER               :: cell_to_index
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
@@ -860,8 +821,9 @@ CONTAINS
 !> \param nimg ...
 !> \param block_template ...
 !> \param group_entries ...
+!> \param add_weights optional multipliers in neighbor-list order, one per entry
 ! **************************************************************************************************
-   SUBROUTINE kp_transform_plan_create(plan, sab_nl, cell_to_index, nimg, block_template, group_entries)
+   SUBROUTINE kp_transform_plan_create(plan, sab_nl, cell_to_index, nimg, block_template, group_entries, add_weights)
 
       TYPE(kp_transform_plan_type), INTENT(OUT)          :: plan
       TYPE(neighbor_list_set_p_type), DIMENSION(:), &
@@ -870,6 +832,7 @@ CONTAINS
       INTEGER, INTENT(IN)                                :: nimg
       TYPE(dbcsr_type), INTENT(IN), OPTIONAL             :: block_template
       LOGICAL, INTENT(IN), OPTIONAL                      :: group_entries
+      REAL(KIND=dp), INTENT(IN), OPTIONAL                :: add_weights(:)
 
       INTEGER                                            :: i, iatom, icell, icol, igroup, irow, &
                                                             jatom, nblock
@@ -963,7 +926,14 @@ CONTAINS
             END IF
          END DO
          plan%group_start(plan%ngroup + 1) = plan%nentry + 1
-         DEALLOCATE (key, order)
+      END IF
+      IF (PRESENT(add_weights)) THEN
+         CPASSERT(do_grouping .AND. SIZE(add_weights) == plan%nentry)
+         ALLOCATE (plan%add_weight(plan%ngroup))
+         DO igroup = 1, plan%ngroup
+            ! Repeated entries used to scale the same stored block successively.
+            plan%add_weight(igroup) = PRODUCT(add_weights(order(plan%group_start(igroup):plan%group_start(igroup + 1) - 1)))
+         END DO
       END IF
 
    END SUBROUTINE kp_transform_plan_create
@@ -1030,9 +1000,8 @@ CONTAINS
                                                             nrow, p, pos, rank
       INTEGER(KIND=int_8)                                :: nr(2), ns(2), storage
       INTEGER(KIND=int_8), ALLOCATABLE                   :: recv_size(:, :), send_size(:, :)
-      INTEGER, ALLOCATABLE                               :: identities(:, :), owner(:), &
-                                                            position(:, :), send_metadata(:, :), &
-                                                            value_count(:), value_start(:)
+      INTEGER, ALLOCATABLE :: identities(:, :), owner(:), position(:, :), proc_col(:), &
+         proc_row(:), rank_first(:), send_metadata(:, :), value_count(:), value_start(:)
       INTEGER, POINTER                                   :: col_size(:), row_size(:)
       LOGICAL, ALLOCATABLE                               :: needed(:)
 
@@ -1095,12 +1064,21 @@ CONTAINS
          END DO
       END IF
       CPASSERT(ALL(owner >= 0))
+      IF (nowner > 1) THEN
+         ALLOCATE (proc_row(matrix_struct%nrow_global), proc_col(matrix_struct%ncol_global))
+         DO i = 1, SIZE(proc_row)
+            proc_row(i) = matrix_struct%g2p_row(i)
+         END DO
+         DO i = 1, SIZE(proc_col)
+            proc_col(i) = matrix_struct%g2p_col(i)
+         END DO
+      END IF
       ALLOCATE (send_size(2, 0:world%num_pe - 1), recv_size(2, 0:world%num_pe - 1))
       send_size(:, :) = 0_int_8
       DO i = 1, route%traversal%nentry
          nrow = row_size(route%traversal%row(i))
          ncol = col_size(route%traversal%col(i))
-         CALL rskp_owners(route, matrix_struct, i, needed, value_count)
+         CALL rskp_owners(route, matrix_struct, i, proc_row, proc_col, needed, value_count)
          DO p = 0, SIZE(owner) - 1
             IF (.NOT. needed(p)) CYCLE
             dest = owner(p)
@@ -1122,7 +1100,7 @@ CONTAINS
       ! Singleton groups also retain the AO-block group boundaries.
       IF (SIZE(owner) == 1) storage = storage + 4_int_8*(nr(1) + 1_int_8)
       ! Group permutations, packed offsets, direct/mirror element maps and
-      ! sorting scratch. The cropped receive buffer is shared by all slots.
+      ! sorting scratch. Include communication buffers for one capture.
       storage = storage + 52_int_8*(nr(1) + 1_int_8) + 16_int_8*nr(2)
       IF (world%num_pe > 1) storage = storage + 8_int_8*nr(2)
       IF (SIZE(owner) > 1) storage = storage + 4_int_8*ns(2)
@@ -1147,21 +1125,20 @@ CONTAINS
          route%rdisp(:, rank) = route%rdisp(:, rank - 1) + route%rcount(:, rank - 1)
       END DO
       ALLOCATE (route%send_entry(INT(ns(1))), route%send_first(INT(ns(1)) + 1), &
-                route%send_values(MERGE(0, INT(ns(2)), world%num_pe == 1)), send_metadata(8, INT(ns(1))), &
+                send_metadata(8, INT(ns(1))), &
                 position(2, 0:world%num_pe - 1), route%entry(8, nblock), &
                 route%first(nblock + 1))
       IF (SIZE(owner) > 1) ALLOCATE (route%send_element(INT(ns(2))))
-      IF (world%num_pe > 1) ALLOCATE (route%recv_values(route%nvalue))
       position(:, :) = route%sdisp
       DO i = 1, route%traversal%nentry
          nrow = row_size(route%traversal%row(i))
          ncol = col_size(route%traversal%col(i))
          IF (ALLOCATED(route%send_element)) THEN
             value_start(:) = position(2, owner)
-            CALL rskp_owners(route, matrix_struct, i, needed, value_count, &
+            CALL rskp_owners(route, matrix_struct, i, proc_row, proc_col, needed, value_count, &
                              value_start, route%send_element)
          ELSE
-            CALL rskp_owners(route, matrix_struct, i, needed, value_count)
+            CALL rskp_owners(route, matrix_struct, i, proc_row, proc_col, needed, value_count)
          END IF
          DO p = 0, SIZE(owner) - 1
             IF (.NOT. needed(p)) CYCLE
@@ -1186,6 +1163,37 @@ CONTAINS
          CALL world%alltoall(send_metadata, 8*route%scount(1, :), 8*route%sdisp(1, :), &
                              route%entry, 8*route%rcount(1, :), 8*route%rdisp(1, :))
          IF (.NOT. route%world_target) CALL inter%bcast(route%entry, 0)
+      END IF
+      IF (world%num_pe > 1 .AND. .NOT. route%world_target .AND. SIZE(owner) == 1) THEN
+         ! Every rank needs the values of all ranks. A rank owns whole blocks of atom pairs, so
+         ! in a cell with few atoms a few ranks own all values. rskp_capture therefore first gives
+         ! every rank a nearly equally long piece of all values and then lets all ranks exchange
+         ! their pieces. The value counts and offsets of the route become the ones of the first step.
+         ALLOCATE (route%piece_size(0:world%num_pe - 1), route%piece_first(0:world%num_pe), &
+                   rank_first(0:world%num_pe))
+         ! These three arrays and the buffer for one piece in rskp_capture
+         route%storage = route%storage + 12_int_8*world%num_pe + 8_int_8 + &
+                         8_int_8*(nr(2)/world%num_pe + 1_int_8)
+         rank_first(:world%num_pe - 1) = route%rdisp(2, :)
+         rank_first(world%num_pe) = route%nvalue
+         DO rank = 0, world%num_pe
+            route%piece_first(rank) = INT(nr(2)*rank/world%num_pe)
+         END DO
+         route%piece_size(:) = route%piece_first(1:) - route%piece_first(:world%num_pe - 1)
+         DO rank = 0, world%num_pe - 1
+            ! scount: values of this rank that lie in the piece of rank
+            ! rcount: values of rank that lie in the piece of this rank
+            route%scount(2, rank) = MAX(0, MIN(rank_first(world%mepos + 1), &
+                                               route%piece_first(rank + 1)) - &
+                                        MAX(rank_first(world%mepos), route%piece_first(rank)))
+            route%rcount(2, rank) = MAX(0, MIN(rank_first(rank + 1), &
+                                               route%piece_first(world%mepos + 1)) - &
+                                        MAX(rank_first(rank), route%piece_first(world%mepos)))
+         END DO
+         DO rank = 1, world%num_pe - 1
+            route%sdisp(2, rank) = route%sdisp(2, rank - 1) + route%scount(2, rank - 1)
+            route%rdisp(2, rank) = route%rdisp(2, rank - 1) + route%rcount(2, rank - 1)
+         END DO
       END IF
       route%matrix_struct => matrix_struct
       CALL cp_fm_struct_retain(route%matrix_struct)
@@ -1329,16 +1337,19 @@ CONTAINS
 !> \param route source AO block layout and neighbor traversal
 !> \param fms target FM layout within each group
 !> \param i traversal entry
+!> \param proc_row BLACS process rows by global row, unallocated for a single owner
+!> \param proc_col BLACS process columns by global column, unallocated for a single owner
 !> \param needed recipient group-local ranks, without duplicate mirror sends
 !> \param value_count cropped value counts by target rank
 !> \param value_start optional offsets into the value-index buffer
 !> \param value_index optional column-major source indices, packed by recipient
 ! **************************************************************************************************
-   SUBROUTINE rskp_owners(route, fms, i, needed, value_count, value_start, value_index)
+   SUBROUTINE rskp_owners(route, fms, i, proc_row, proc_col, needed, value_count, value_start, value_index)
 
       TYPE(rskp_route_type), INTENT(IN)                  :: route
       TYPE(cp_fm_struct_type), INTENT(IN)                :: fms
       INTEGER, INTENT(IN)                                :: i
+      INTEGER, ALLOCATABLE, INTENT(IN)                   :: proc_row(:), proc_col(:)
       LOGICAL, INTENT(OUT)                               :: needed(0:)
       INTEGER, INTENT(OUT)                               :: value_count(0:)
       INTEGER, INTENT(IN), OPTIONAL                      :: value_start(0:)
@@ -1364,10 +1375,10 @@ CONTAINS
       ! even when that rank owns both its direct and mirrored destinations.
       DO col = 0, nc - 1
          DO row = 0, nr - 1
-            direct = fms%context%blacs2mpi(fms%g2p_row(r0 + row), fms%g2p_col(c0 + col))
+            direct = fms%context%blacs2mpi(proc_row(r0 + row), proc_col(c0 + col))
             mirror = direct
             IF (mirror_block) THEN
-               mirror = fms%context%blacs2mpi(fms%g2p_row(c0 + col), fms%g2p_col(r0 + row))
+               mirror = fms%context%blacs2mpi(proc_row(c0 + col), proc_col(r0 + row))
             END IF
             value_count(direct) = value_count(direct) + 1
             IF (PRESENT(value_index)) THEN
@@ -1424,17 +1435,15 @@ CONTAINS
 !> \param matrix_row row to snapshot
 !> \param route context-owned metadata, counts and reusable packing buffer
 !> \param snapshot immutable tile-local values
-!> \param mirror_sign transpose parity of the unscaled operator (+1 or -1)
-!> \param scale complex prefactor, applied after forming direct and mirrored values
+!> \param mirror_sign transpose parity of the operator (+1 or -1)
 ! **************************************************************************************************
-   SUBROUTINE rskp_capture(source, matrix_row, route, snapshot, mirror_sign, scale)
+   SUBROUTINE rskp_capture(source, matrix_row, route, snapshot, mirror_sign)
 
       TYPE(dbcsr_p_type), POINTER                        :: source(:, :)
       INTEGER, INTENT(IN)                                :: matrix_row
       TYPE(rskp_route_type), INTENT(INOUT), TARGET       :: route
       TYPE(rskp_values_type), INTENT(OUT), TARGET        :: snapshot
       INTEGER, INTENT(IN), OPTIONAL                      :: mirror_sign
-      COMPLEX(KIND=dp), INTENT(IN), OPTIONAL             :: scale
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'rskp_capture'
 
@@ -1442,7 +1451,7 @@ CONTAINS
                                                             ncol, nrow, odd, panels(4), pos, row
       LOGICAL                                            :: found
       REAL(KIND=dp)                                      :: sense
-      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: received(:)
+      REAL(KIND=dp), ALLOCATABLE                         :: piece(:), received(:), send_values(:)
       REAL(KIND=dp), POINTER                             :: block(:, :)
       TYPE(mp_para_env_type), POINTER                    :: inter, world
 
@@ -1456,7 +1465,6 @@ CONTAINS
       snapshot%matrix_row = matrix_row
       IF (PRESENT(mirror_sign)) snapshot%mirror_sign = mirror_sign
       CPASSERT(ABS(snapshot%mirror_sign) == 1)
-      IF (PRESENT(scale)) snapshot%scale = scale
       IF (world%num_pe == 1) THEN
          ! Add each image to its fixed raw-FFT or parity-GEMM panels.
          DO iblock = 1, SIZE(route%entry, 2)
@@ -1479,9 +1487,9 @@ CONTAINS
             END DO
          END DO
       ELSE
-         received => route%recv_values
-         route%send_values(:) = 0.0_dp
-!$OMP PARALLEL DO DEFAULT(NONE) SHARED(source, matrix_row, route) &
+         ALLOCATE (send_values(SUM(route%scount(2, :))), received(route%nvalue))
+         send_values(:) = 0.0_dp
+!$OMP PARALLEL DO DEFAULT(NONE) SHARED(source, matrix_row, route, send_values) &
 !$OMP PRIVATE(iblock, i, block, found, nrow, ncol, pos, row, col, element) SCHEDULE(STATIC)
          DO iblock = 1, SIZE(route%send_entry)
             i = route%send_entry(iblock)
@@ -1496,23 +1504,28 @@ CONTAINS
                DO element = pos, route%send_first(iblock + 1) - 1
                   row = MODULO(route%send_element(element) - 1, nrow) + 1
                   col = (route%send_element(element) - 1)/nrow + 1
-                  route%send_values(element) = block(row, col)
+                  send_values(element) = block(row, col)
                END DO
                CYCLE
             END IF
             DO col = 1, ncol
                DO row = 1, nrow
-                  route%send_values(pos) = block(row, col)
+                  send_values(pos) = block(row, col)
                   pos = pos + 1
                END DO
             END DO
          END DO
 !$OMP END PARALLEL DO
-         IF (world%num_pe == 1 .OR. &
-             (.NOT. route%world_target .AND. route%group%num_pe == 1)) THEN
-            CALL world%allgatherv(route%send_values, received, route%rcount(2, :), route%rdisp(2, :))
+         IF (ALLOCATED(route%piece_size)) THEN
+            ! Every rank gets its piece of all values, then all ranks exchange their pieces
+            ! (see rskp_route_create).
+            ALLOCATE (piece(route%piece_size(world%mepos)))
+            CALL world%alltoall(send_values, route%scount(2, :), route%sdisp(2, :), &
+                                piece, route%rcount(2, :), route%rdisp(2, :))
+            CALL world%allgatherv(piece, received, route%piece_size, &
+                                  route%piece_first(:world%num_pe - 1))
          ELSE
-            CALL world%alltoall(route%send_values, route%scount(2, :), route%sdisp(2, :), &
+            CALL world%alltoall(send_values, route%scount(2, :), route%sdisp(2, :), &
                                 received, route%rcount(2, :), route%rdisp(2, :))
             IF (.NOT. route%world_target) CALL inter%bcast(received, 0)
          END IF
@@ -1560,7 +1573,6 @@ CONTAINS
       NULLIFY (snapshot%source)
       snapshot%matrix_row = 0
       snapshot%mirror_sign = 1
-      snapshot%scale = z_one
 
    END SUBROUTINE rskp_values_release
 
@@ -1586,8 +1598,8 @@ CONTAINS
 !> \param kp_dist global k-point range of each group
 !> \param inter communicator joining equivalent FM ranks across groups
 !> \param max_bytes soft workspace target, excluding retained inputs and destinations
-!> \param cache optional unscaled canonical elements by local k point
-!> \param output optional existing split-FM destinations, instead of cache
+!> \param cache optional canonical elements by local k point
+!> \param output optional final matrix destinations, instead of cache
 ! **************************************************************************************************
    SUBROUTINE cell_to_k_sparse_fft(snapshot, route, xkp, nkp_grid, kp_dist, inter, max_bytes, cache, output)
       TYPE(rskp_values_type), INTENT(IN), TARGET         :: snapshot
@@ -1598,14 +1610,14 @@ CONTAINS
       INTEGER(KIND=int_8), INTENT(IN)                    :: max_bytes
       COMPLEX(KIND=dp), CONTIGUOUS, INTENT(OUT), &
          OPTIONAL                                        :: cache(:, :)
-      TYPE(cp_fm_p_type), INTENT(IN), OPTIONAL           :: output(:, :)
+      TYPE(kp_matrix_view_type), INTENT(IN), OPTIONAL    :: output(:)
 
       COMPLEX(KIND=dp), ALLOCATABLE, TARGET              :: received(:), transformed(:, :, :)
       COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: canonical(:, :), send(:)
-      INTEGER                                            :: element, first, group, i, igroup, ik, &
-                                                            last, my_peer, nelem, nimages, nk, &
-                                                            nlocal, npeers, ntile, nwave, offset, &
-                                                            start, width
+      INTEGER                                            :: element, first, group, igroup, ik, last, &
+                                                            my_peer, nelem, nimages, nk, nlocal, &
+                                                            npeers, ntile, nwave, offset, start, &
+                                                            width
       INTEGER(KIND=int_8)                                :: available, fixed_bytes, ngrid, &
                                                             per_element, workspace_bytes
       INTEGER, ALLOCATABLE                               :: ranges(:, :), rcount(:), rdisp(:), &
@@ -1624,9 +1636,11 @@ CONTAINS
       ELSE
          nlocal = SIZE(output, 1)
          DO ik = 1, nlocal
-            DO i = 1, SIZE(output, 2)
-               output(ik, i)%matrix%local_data(:, :) = 0.0_dp
-            END DO
+            IF (ASSOCIATED(output(ik)%z)) THEN
+               output(ik)%z(:, :) = z_zero
+            ELSE
+               output(ik)%re(:, :) = 0.0_dp
+            END IF
          END DO
       END IF
       npeers = 1
@@ -1698,7 +1712,7 @@ CONTAINS
                IF (PRESENT(cache)) THEN
                   cache(start:start + ntile - 1, :) = canonical
                ELSE
-                  CALL cell_to_k_scatter(canonical, start, route, snapshot%mirror_sign, snapshot%scale, output=output)
+                  CALL cell_to_k_scatter(canonical, start, route, snapshot%mirror_sign, output)
                END IF
             END DO
             DEALLOCATE (transformed, received)
@@ -1707,66 +1721,50 @@ CONTAINS
    END SUBROUTINE cell_to_k_sparse_fft
 
 ! **************************************************************************************************
-!> \brief Scatter unscaled canonical element tiles into caller-owned dense destinations.
-!>        The caller clears the destinations once. Mirror parity applies before complex scaling.
+!> \brief Scatter canonical element tiles into caller-owned dense destinations.
+!>        The caller clears the destinations once.
 !> \param values canonical elements by local k point
 !> \param first_element first canonical element in the route
 !> \param route immutable destination offsets
 !> \param mirror_sign transpose parity
-!> \param scale complex output prefactor
-!> \param batch optional complex matrix batch
-!> \param output optional split-FM destinations instead of batch
+!> \param output destination views for this k-point tile
 ! **************************************************************************************************
-   SUBROUTINE cell_to_k_scatter(values, first_element, route, mirror_sign, scale, batch, output)
+   SUBROUTINE cell_to_k_scatter(values, first_element, route, mirror_sign, output)
       COMPLEX(KIND=dp), INTENT(IN)                       :: values(:, :)
       INTEGER, INTENT(IN)                                :: first_element
       TYPE(rskp_route_type), INTENT(IN)                  :: route
       INTEGER, INTENT(IN)                                :: mirror_sign
-      COMPLEX(KIND=dp), INTENT(IN)                       :: scale
-      COMPLEX(KIND=dp), CONTIGUOUS, INTENT(INOUT), &
-         OPTIONAL, TARGET                                :: batch(:, :, :)
-      TYPE(cp_fm_p_type), INTENT(IN), OPTIONAL           :: output(:, :)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: output(:)
 
-      COMPLEX(KIND=dp)                                   :: value
-      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: dense(:, :)
-      INTEGER                                            :: element, i, ic, k
+      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: dense(:)
+      INTEGER                                            :: element, i, k
       INTEGER(KIND=int_8)                                :: dest
-      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: real_values(:)
+      REAL(KIND=dp), CONTIGUOUS, POINTER                 :: re(:)
 
-      CPASSERT(PRESENT(batch) .NEQV. PRESENT(output))
-      IF (PRESENT(batch)) THEN
-         CPASSERT(SIZE(batch, 3) == SIZE(values, 2))
-         dense(1:SIZE(batch, 1, KIND=int_8)*SIZE(batch, 2, KIND=int_8), 1:SIZE(batch, 3)) => batch
-         DO k = 1, SIZE(values, 2)
-!$OMP SIMD PRIVATE(element,dest,value)
+      CPASSERT(SIZE(output) == SIZE(values, 2))
+      DO k = 1, SIZE(values, 2)
+         IF (ASSOCIATED(output(k)%z)) THEN
+            dense(1:SIZE(output(k)%z, KIND=int_8)) => output(k)%z
+!$OMP SIMD PRIVATE(element,dest)
             DO i = 1, SIZE(values, 1)
                element = first_element + i - 1
                dest = route%element_offset(1, element)
-               IF (dest > 0) dense(dest, k) = scale*values(i, k)
+               IF (dest > 0) dense(dest) = values(i, k)
                dest = route%element_offset(2, element)
-               value = REAL(mirror_sign, dp)*CONJG(values(i, k))
-               IF (dest > 0) dense(dest, k) = scale*value
+               IF (dest > 0) dense(dest) = REAL(mirror_sign, dp)*CONJG(values(i, k))
             END DO
-         END DO
-      ELSE
-         CPASSERT(SIZE(output, 1) == SIZE(values, 2))
-         CPASSERT(SIZE(output, 2) >= 1 .AND. SIZE(output, 2) <= 2)
-         DO k = 1, SIZE(values, 2)
-            DO ic = 1, SIZE(output, 2)
-               real_values(1:SIZE(output(k, ic)%matrix%local_data, KIND=int_8)) => output(k, ic)%matrix%local_data
-!$OMP SIMD PRIVATE(element,dest,value)
-               DO i = 1, SIZE(values, 1)
-                  element = first_element + i - 1
-                  dest = route%element_offset(1, element)
-                  value = scale*values(i, k)
-                  IF (dest > 0) real_values(dest) = MERGE(REAL(value, dp), AIMAG(value), ic == 1)
-                  dest = route%element_offset(2, element)
-                  value = scale*(REAL(mirror_sign, dp)*CONJG(values(i, k)))
-                  IF (dest > 0) real_values(dest) = MERGE(REAL(value, dp), AIMAG(value), ic == 1)
-               END DO
+         ELSE
+            re(1:SIZE(output(k)%re, KIND=int_8)) => output(k)%re
+!$OMP SIMD PRIVATE(element,dest)
+            DO i = 1, SIZE(values, 1)
+               element = first_element + i - 1
+               dest = route%element_offset(1, element)
+               IF (dest > 0) re(dest) = REAL(values(i, k), dp)
+               dest = route%element_offset(2, element)
+               IF (dest > 0) re(dest) = REAL(mirror_sign, dp)*REAL(values(i, k), dp)
             END DO
-         END DO
-      END IF
+         END IF
+      END DO
    END SUBROUTINE cell_to_k_scatter
 
 ! **************************************************************************************************
@@ -2010,9 +2008,9 @@ CONTAINS
 !>        Packed input belongs to the snapshot and is shared by every k tile.
 !> \param route borrowed local AO-element layout
 !> \param nk local k-point count
-!> \param ncomp contraction components for split-FM outputs (two for a complex source scale)
+!> \param ncomp contraction components for preallocated outputs (two for a complex output)
 !> \param nworkers requested workers, reduced to fit the workspace
-!> \param nmatrices retained complex operator tiles; zero writes existing split-FM outputs
+!> \param nmatrices retained complex operator tiles; zero writes existing matrix views
 !> \param max_bytes shared-phase, worker-scratch and output-tile budget
 !> \param width k points per worker
 !> \param work_size real scratch elements per worker
@@ -2053,48 +2051,28 @@ CONTAINS
 !> \param xkp coordinates for this k tile
 !> \param first_k first index in the route-local phase table
 !> \param work caller-owned real phase and result scratch
-!> \param batch optional complex output (row, column, k point), including padding
-!> \param output optional existing split-FM destinations (k point, component)
+!> \param output destination views for this k-point tile
 ! **************************************************************************************************
-   SUBROUTINE cell_to_k_gemm_batch(snapshot, route, xkp, first_k, work, batch, output)
+   SUBROUTINE cell_to_k_gemm_batch(snapshot, route, xkp, first_k, work, output)
       TYPE(rskp_values_type), INTENT(IN), TARGET         :: snapshot
       TYPE(rskp_route_type), INTENT(IN)                  :: route
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
       INTEGER, INTENT(IN)                                :: first_k
       REAL(KIND=dp), CONTIGUOUS, INTENT(INOUT), TARGET   :: work(:)
-      COMPLEX(KIND=dp), CONTIGUOUS, INTENT(OUT), &
-         OPTIONAL, TARGET                                :: batch(:, :, :)
-      TYPE(cp_fm_p_type), INTENT(IN), OPTIONAL           :: output(:, :)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: output(:)
 
       COMPLEX(KIND=dp)                                   :: value
-      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: complex_values(:, :)
-      INTEGER                                            :: element, first, ic, igroup, j, ld, nc, &
-                                                            nelem, nphase, width
+      COMPLEX(KIND=dp), CONTIGUOUS, POINTER              :: complex_values(:)
+      INTEGER                                            :: element, first, igroup, j, nc, nelem, &
+                                                            nphase, width
       INTEGER(KIND=int_8)                                :: dest, nfactor
       REAL(KIND=dp), CONTIGUOUS, POINTER                 :: factors(:, :), real_values(:), &
                                                             RESULT(:, :)
 
       CPASSERT(route%transform%backend == rskp_backend_gemm)
-      CPASSERT(PRESENT(batch) .NEQV. PRESENT(output))
       width = SIZE(xkp, 2)
-      ld = route%matrix_struct%local_leading_dimension
-      nc = 2
-      IF (PRESENT(batch)) THEN
-         CPASSERT(SIZE(batch, 1) == route%matrix_struct%local_leading_dimension)
-         CPASSERT(SIZE(batch, 2) >= route%ncol .AND. SIZE(batch, 3) == width)
-         batch = z_zero
-         complex_values(1:SIZE(batch, 1, KIND=int_8)*SIZE(batch, 2), 1:width) => batch
-      ELSE
-         nc = SIZE(output, 2)
-         CPASSERT(SIZE(output, 1) == width .AND. (nc == 1 .OR. nc == 2))
-         DO j = 1, width
-            DO ic = 1, nc
-               CPASSERT(SIZE(output(j, ic)%matrix%local_data, 1) == ld)
-               output(j, ic)%matrix%local_data = 0.0_dp
-            END DO
-         END DO
-         IF (AIMAG(snapshot%scale) /= 0.0_dp) nc = 2
-      END IF
+      IF (width == 0) RETURN
+      nc = MERGE(2, 1, ASSOCIATED(output(1)%z))
       DO igroup = 1, SIZE(route%transform%phase_count, 2)
          first = route%element_first(igroup)
          nelem = route%element_first(igroup + 1) - first
@@ -2109,40 +2087,24 @@ CONTAINS
                                                    route%transform%packed_first(igroup + 1) - 1), &
                                    route%transform, igroup, xkp, first_k, factors, RESULT, snapshot%active(:, igroup))
          DO j = 1, width
-            IF (PRESENT(batch)) THEN
+            IF (ASSOCIATED(output(j)%z)) THEN
+               complex_values(1:SIZE(output(j)%z, KIND=int_8)) => output(j)%z
 !$OMP SIMD PRIVATE(dest,value)
                DO element = first, route%element_first(igroup + 1) - 1
                   value = CMPLX(RESULT(element - first + 1, j), RESULT(element - first + 1, width + j), KIND=dp)
                   dest = route%element_offset(1, element)
-                  IF (dest > 0) complex_values(dest, j) = snapshot%scale*value
+                  IF (dest > 0) complex_values(dest) = value
                   dest = route%element_offset(2, element)
-                  IF (dest > 0) complex_values(dest, j) = snapshot%scale*REAL(snapshot%mirror_sign, dp)*CONJG(value)
+                  IF (dest > 0) complex_values(dest) = REAL(snapshot%mirror_sign, dp)*CONJG(value)
                END DO
             ELSE
-               DO ic = 1, SIZE(output, 2)
-                  real_values(1:SIZE(output(j, ic)%matrix%local_data, KIND=int_8)) => output(j, ic)%matrix%local_data
-!$OMP SIMD PRIVATE(dest,value)
-                  DO element = first, route%element_first(igroup + 1) - 1
-                     dest = route%element_offset(1, element)
-                     IF (AIMAG(snapshot%scale) == 0.0_dp) THEN
-                        IF (dest > 0) real_values(dest) = REAL(snapshot%scale, dp)* &
-                                                          RESULT(element - first + 1, j + (ic - 1)*width)
-                     ELSE
-                        value = snapshot%scale*CMPLX(RESULT(element - first + 1, j), &
-                                                     RESULT(element - first + 1, width + j), dp)
-                        IF (dest > 0) real_values(dest) = MERGE(REAL(value, dp), AIMAG(value), ic == 1)
-                     END IF
-                     dest = route%element_offset(2, element)
-                     IF (AIMAG(snapshot%scale) == 0.0_dp) THEN
-                        IF (dest > 0) real_values(dest) = REAL(snapshot%scale, dp)*REAL(snapshot%mirror_sign, dp)* &
-                                                          MERGE(1.0_dp, -1.0_dp, ic == 1)* &
-                                                          RESULT(element - first + 1, j + (ic - 1)*width)
-                     ELSE
-                        value = snapshot%scale*REAL(snapshot%mirror_sign, dp)* &
-                                CMPLX(RESULT(element - first + 1, j), -RESULT(element - first + 1, width + j), dp)
-                        IF (dest > 0) real_values(dest) = MERGE(REAL(value, dp), AIMAG(value), ic == 1)
-                     END IF
-                  END DO
+               real_values(1:SIZE(output(j)%re, KIND=int_8)) => output(j)%re
+!$OMP SIMD PRIVATE(dest)
+               DO element = first, route%element_first(igroup + 1) - 1
+                  dest = route%element_offset(1, element)
+                  IF (dest > 0) real_values(dest) = RESULT(element - first + 1, j)
+                  dest = route%element_offset(2, element)
+                  IF (dest > 0) real_values(dest) = REAL(snapshot%mirror_sign, dp)*RESULT(element - first + 1, j)
                END DO
             END IF
          END DO
@@ -2158,67 +2120,49 @@ CONTAINS
 !> \param xkp reciprocal coordinates for this k tile
 !> \param first_local first k index in the route-local domain
 !> \param work caller-owned GEMM scratch; unused by the FFT backend
-!> \param batch complex output tile (row, column, k point)
-!> \param output optional split-FM output tile (k point, component), instead of batch
+!> \param output destination views for this k-point tile
 ! **************************************************************************************************
-   SUBROUTINE cell_to_k_backend_evaluate_batch(snapshot, route, xkp, first_local, work, batch, output)
+   SUBROUTINE cell_to_k_backend_evaluate_batch(snapshot, route, xkp, first_local, work, output)
       TYPE(rskp_values_type), INTENT(IN), TARGET         :: snapshot
       TYPE(rskp_route_type), INTENT(IN)                  :: route
       REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :)
       INTEGER, INTENT(IN)                                :: first_local
       REAL(KIND=dp), CONTIGUOUS, INTENT(INOUT), TARGET   :: work(:)
-      COMPLEX(KIND=dp), CONTIGUOUS, INTENT(OUT), &
-         OPTIONAL                                        :: batch(:, :, :)
-      TYPE(cp_fm_p_type), INTENT(IN), OPTIONAL           :: output(:, :)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: output(:)
 
-      INTEGER                                            :: ic, j, width
-      LOGICAL                                            :: compatible
+      INTEGER                                            :: j, width
 
-      CPASSERT(PRESENT(batch) .NEQV. PRESENT(output))
       width = SIZE(xkp, 2)
-      IF (PRESENT(output)) THEN
-         CPASSERT(SIZE(output, 1) == width)
-         CPASSERT(SIZE(output, 2) >= 1 .AND. SIZE(output, 2) <= 2)
-         DO j = 1, width
-            DO ic = 1, SIZE(output, 2)
-               compatible = cp_fm_struct_equivalent(output(j, ic)%matrix%matrix_struct, route%matrix_struct)
-               CPASSERT(compatible)
-            END DO
-         END DO
-      END IF
+      CPASSERT(SIZE(output) == width)
+      DO j = 1, width
+         CPASSERT(cp_fm_struct_equivalent(output(j)%matrix_struct, route%matrix_struct))
+         IF (ASSOCIATED(output(j)%z)) THEN
+            output(j)%z(:, :) = z_zero
+         ELSE
+            output(j)%re(:, :) = 0.0_dp
+         END IF
+      END DO
       SELECT CASE (route%transform%backend)
       CASE (rskp_backend_gemm)
-         CALL cell_to_k_gemm_batch(snapshot, route, xkp, first_local, work, batch=batch, output=output)
+         CALL cell_to_k_gemm_batch(snapshot, route, xkp, first_local, work, output)
       CASE (rskp_backend_fft)
          CPASSERT(ALLOCATED(snapshot%fft_values))
          CPASSERT(first_local >= 1)
          CPASSERT(first_local + width - 1 <= SIZE(snapshot%fft_values, 2))
-         IF (PRESENT(batch)) THEN
-            CPASSERT(SIZE(batch, 1) == route%matrix_struct%local_leading_dimension)
-            CPASSERT(SIZE(batch, 2) >= route%ncol)
-            CPASSERT(SIZE(batch, 3) == width)
-            batch = z_zero
-         ELSE
-            DO j = 1, width
-               DO ic = 1, SIZE(output, 2)
-                  output(j, ic)%matrix%local_data(:, :) = 0.0_dp
-               END DO
-            END DO
-         END IF
          CALL cell_to_k_scatter(snapshot%fft_values(:, first_local:first_local + width - 1), 1, route, &
-                                snapshot%mirror_sign, snapshot%scale, batch=batch, output=output)
+                                snapshot%mirror_sign, output)
       CASE DEFAULT
          CPABORT("Unknown R-to-K backend")
       END SELECT
    END SUBROUTINE cell_to_k_backend_evaluate_batch
 
 ! **************************************************************************************************
-!> \brief Tabulate distinct absolute translation coordinates for a group's local k points.
+!> \brief Tabulate distinct absolute translation coordinates for the local k points.
 !>        All AO pairs share these unweighted phases. Zero coordinates are exact;
 !>        negative coordinates use the same cosine and the opposite sine.
 !> \param table owned axis-coordinate dictionary and phases
 !> \param cells globally available image translations
-!> \param xkp this symmetry group's local contribution coordinates
+!> \param xkp local contribution coordinates
 !> \param nworkers maximum number of OpenMP workers
 ! **************************************************************************************************
    SUBROUTINE k_grid_to_cell_phase_prepare(table, cells, xkp, nworkers)
@@ -2280,72 +2224,277 @@ CONTAINS
    END SUBROUTINE k_grid_to_cell_phase_prepare
 
 ! **************************************************************************************************
-!> \brief Weighted K-to-R contraction of one AO block, before spatial rotations and MPI.
-!>        The caller supplies the atom mapping and image multiplicities. Phases include
-!>        the gauge shift, time reversal and conjugation of a transposed source block.
-!> \param source borrowed local matrices by k point, real/imaginary component and spin
-!> \param tiles local FM intervals (first/last row and column) by atom, k, component and spin
-!> \param ikp_index local source indices for this symmetry contribution
+!> \brief Gather one local Bloch block in the target orientation for GEMM or FFT.
+!> \param source borrowed matrix for one k point and spin
+!> \param tile local row and column intervals by atom
+!> \param block source pair, gauge and rotations
+!> \param block_shape target AO block dimensions
+!> \param xkp coordinates of the star member
+!> \param packed flattened real and optional imaginary columns
+!> \param work reusable rotation buffer private to the calling thread
+! **************************************************************************************************
+   SUBROUTINE pack_density_block(source, tile, block, block_shape, xkp, packed, work)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: source
+      INTEGER, INTENT(IN)                                :: tile(:, :)
+      TYPE(k_grid_to_cell_block_type), INTENT(IN)        :: block
+      INTEGER, INTENT(IN)                                :: block_shape(2)
+      REAL(dp), INTENT(IN)                               :: xkp(3)
+      REAL(dp), INTENT(OUT)                              :: packed(:, :)
+      REAL(dp), ALLOCATABLE, INTENT(INOUT)               :: work(:)
+
+      INTEGER                                            :: first, i, j, last, nrow, offset(2), &
+                                                            pair(2), pos, start
+      REAL(dp)                                           :: gauge(2, 2), imag_part, real_part
+      TYPE(cp_fm_struct_type), POINTER                   :: fms
+
+      packed(:, :) = 0.0_dp
+      pair = block%pair
+      IF (pair(1) == 0) RETURN
+      offset = block%offset
+      nrow = MERGE(block_shape(2), block_shape(1), block%trans)
+      first = tile(1, pair(1))
+      last = tile(2, pair(1))
+      IF (first > last) RETURN
+      fms => source%matrix_struct
+      DO j = tile(3, pair(2)), tile(4, pair(2))
+         start = (fms%col_indices(j) - offset(2))*nrow + 1 - offset(1)
+         IF (fms%row_indices(last) - fms%row_indices(first) == last - first) THEN
+            pos = start + fms%row_indices(first)
+            IF (ASSOCIATED(source%z)) THEN
+               DO i = first, last
+                  packed(pos + i - first, 1) = REAL(source%z(i, j), dp)
+                  packed(pos + i - first, 2) = AIMAG(source%z(i, j))
+               END DO
+            ELSE
+               packed(pos:pos + last - first, 1) = source%re(first:last, j)
+            END IF
+         ELSE
+            DO i = first, last
+               pos = start + fms%row_indices(i)
+               IF (ASSOCIATED(source%z)) THEN
+                  packed(pos, 1) = REAL(source%z(i, j), dp)
+                  packed(pos, 2) = AIMAG(source%z(i, j))
+               ELSE
+                  packed(pos, 1) = source%re(i, j)
+               END IF
+            END DO
+         END IF
+      END DO
+
+      IF (.NOT. ASSOCIATED(block%left)) RETURN
+      CALL rskp_phase_factors(block%shift, xkp, block%time_reversal, SIZE(packed, 2) == 1, gauge)
+      IF (block%trans) gauge(2, :) = -gauge(2, :)
+      IF (SIZE(packed, 2) == 1) THEN
+         packed(:, 1) = gauge(1, 1)*packed(:, 1)
+      ELSE
+         DO i = 1, SIZE(packed, 1)
+            real_part = packed(i, 1)
+            imag_part = packed(i, 2)
+            packed(i, 1) = gauge(1, 1)*real_part + gauge(1, 2)*imag_part
+            packed(i, 2) = gauge(2, 1)*real_part + gauge(2, 2)*imag_part
+         END DO
+      END IF
+      IF (.NOT. ALLOCATED(work)) ALLOCATE (work(SIZE(packed, 1)))
+      DO j = 1, SIZE(packed, 2)
+         CALL rotate_density_columns(packed(:, j), block%left, block%trans, work)
+         CALL rotate_density_columns(work, block%right, .FALSE., packed(:, j))
+      END DO
+   END SUBROUTINE pack_density_block
+
+! **************************************************************************************************
+!> \brief Transform a regular subset of star members in the common target AO basis.
+!> \param source borrowed local matrices by k point and spin
+!> \param tiles local FM intervals by atom, k point and spin
+!> \param ikp_index local source indices
+!> \param xkp reciprocal coordinates for these contributions
+!> \param weight k-point weights including symmetry multiplicities
+!> \param images translations, real multiplicities and imaginary sign sums
+!> \param slots operation index of each star member
+!> \param blocks source block and rotation for each operation
+!> \param block_shape target AO block dimensions
+!> \param nkp_grid regular reciprocal-grid dimensions
+!> \param sums flattened target blocks by spin
+!> \param nworkers maximum number of OpenMP workers
+! **************************************************************************************************
+   SUBROUTINE k_grid_to_cell_contract_fft(source, tiles, ikp_index, xkp, weight, images, slots, blocks, &
+                                          block_shape, nkp_grid, sums, nworkers)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: source(:, :)
+      INTEGER, INTENT(IN)                                :: tiles(:, :, :, :), ikp_index(:)
+      REAL(dp), CONTIGUOUS, INTENT(IN)                   :: xkp(:, :)
+      REAL(dp), INTENT(IN)                               :: weight(:)
+      INTEGER, INTENT(IN)                                :: images(:, :), slots(:)
+      TYPE(k_grid_to_cell_block_type), INTENT(IN)        :: blocks(0:)
+      INTEGER, INTENT(IN)                                :: block_shape(2), nkp_grid(3)
+      REAL(dp), INTENT(INOUT)                            :: sums(:, :)
+      INTEGER, INTENT(IN)                                :: nworkers
+
+      COMPLEX(dp), ALLOCATABLE                           :: values_k(:, :, :)
+      INTEGER                                            :: batch, first, i, ikp, image, ispin, j, &
+                                                            k, last, nc, ncell, nelement, nimage, &
+                                                            nk, nthreads
+      INTEGER, ALLOCATABLE                               :: cells(:, :)
+      REAL(dp)                                           :: coeff, mult
+      REAL(dp), ALLOCATABLE                              :: elem(:, :), values_rs(:, :, :), work(:)
+      TYPE(k_grid_to_cell_work_type)                     :: fft_work
+
+      nk = SIZE(ikp_index)
+      nelement = block_shape(1)*block_shape(2)
+      nimage = SIZE(images, 2)
+      IF (nelement == 0 .OR. nimage == 0 .OR. nk == 0) RETURN
+      nc = MERGE(2, 1, ASSOCIATED(source(1, 1)%z))
+
+      ! Gauge, time reversal and transposition are already applied during packing.
+      ! Only images with both orientations need an additional sample at -R.
+      ncell = nimage
+      IF (nc == 2) ncell = ncell + COUNT(ABS(images(5, :)) /= images(4, :))
+      ALLOCATE (cells(3, ncell), values_rs(nelement, 1, ncell))
+      cells(:, 1:nimage) = images(1:3, :)
+      IF (nc == 2) THEN
+         j = nimage
+         DO image = 1, nimage
+            IF (images(5, image) < 0) cells(:, image) = -cells(:, image)
+            IF (ABS(images(5, image)) /= images(4, image)) THEN
+               j = j + 1
+               cells(:, j) = -cells(:, image)
+            END IF
+         END DO
+      END IF
+
+      ! Bound the packed spectrum independently of the lattice FFT workspace.
+      batch = INT(MIN(INT(nk, int_8), MAX(1_int_8, fft_batch_bytes/(16_int_8*nelement))))
+      ALLOCATE (values_k(nelement, 1, batch))
+      DO first = 1, nk, batch
+         last = MIN(first + batch - 1, nk)
+         CALL k_grid_to_cell_prepare(fft_work, xkp(:, first:last), nkp_grid, cells, &
+                                     weights=weight(first:last), allow_incomplete=.TRUE.)
+         nthreads = MIN(nworkers, last - first + 1)
+         DO ispin = 1, SIZE(source, 2)
+!$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(nthreads) IF(nthreads > 1) &
+!$OMP SHARED(source,tiles,ikp_index,xkp,slots,blocks,block_shape,values_k,first,last,ispin,nelement,nc) &
+!$OMP PRIVATE(ikp,elem,work)
+            ALLOCATE (elem(nelement, nc))
+!$OMP DO SCHEDULE(STATIC)
+            DO k = first, last
+               ikp = ikp_index(k)
+               CALL pack_density_block(source(ikp, ispin), tiles(:, :, ikp, ispin), blocks(slots(k)), &
+                                       block_shape, xkp(:, k), elem, work)
+               IF (nc == 1) THEN
+                  values_k(:, 1, k - first + 1) = CMPLX(elem(:, 1), 0.0_dp, dp)
+               ELSE
+                  values_k(:, 1, k - first + 1) = CMPLX(elem(:, 1), elem(:, 2), dp)
+               END IF
+            END DO
+!$OMP END DO NOWAIT
+            DEALLOCATE (elem)
+            IF (ALLOCATED(work)) DEALLOCATE (work)
+!$OMP END PARALLEL
+            CALL k_grid_to_cell_execute(fft_work, values_k(:, :, 1:last - first + 1), &
+                                        values_real=values_rs, require_fft=.TRUE.)
+            j = nimage
+            DO image = 1, nimage
+               i = (image - 1)*nelement
+               mult = REAL(images(4, image), dp)
+               IF (nc == 2 .AND. ABS(images(5, image)) /= images(4, image)) THEN
+                  j = j + 1
+                  coeff = 0.5_dp*(mult - REAL(ABS(images(5, image)), dp))
+                  sums(i + 1:i + nelement, ispin) = sums(i + 1:i + nelement, ispin) + coeff*values_rs(:, 1, j)
+                  mult = mult - coeff
+               END IF
+               sums(i + 1:i + nelement, ispin) = sums(i + 1:i + nelement, ispin) + mult*values_rs(:, 1, image)
+            END DO
+         END DO
+         CALL k_grid_to_cell_release(fft_work)
+      END DO
+   END SUBROUTINE k_grid_to_cell_contract_fft
+
+! **************************************************************************************************
+!> \brief Apply a shell-block diagonal AO rotation and store the result transposed.
+!>        Two passes give L P R^T using one temporary block. Skip only exact zeros
+!>        so rotations within a shell need no numerical screening threshold.
+!> \param input flattened input matrix
+!> \param rotation left rotation
+!> \param trans transpose input before applying the rotation
+!> \param output flattened transpose of the rotated matrix
+! **************************************************************************************************
+   PURE SUBROUTINE rotate_density_columns(input, rotation, trans, output)
+      REAL(dp), INTENT(IN)                               :: input(:), rotation(:, :)
+      LOGICAL, INTENT(IN)                                :: trans
+      REAL(dp), INTENT(OUT)                              :: output(:)
+
+      INTEGER                                            :: first, i, j, last, m, n
+
+      m = SIZE(rotation, 1)
+      n = SIZE(input)/m
+      output(:) = 0.0_dp
+      DO i = 1, m
+         first = (i - 1)*n + 1
+         last = i*n
+         DO j = 1, m
+            IF (rotation(i, j) == 0.0_dp) CYCLE
+            IF (trans) THEN
+               output(first:last) = output(first:last) + rotation(i, j)*input((j - 1)*n + 1:j*n)
+            ELSE
+               output(first:last) = output(first:last) + rotation(i, j)*input(j::m)
+            END IF
+         END DO
+      END DO
+   END SUBROUTINE rotate_density_columns
+
+! **************************************************************************************************
+!> \brief Contract one target AO pair across all contributing operations and k points.
+!>        Rotate each packed column once, before applying the image-dependent phases.
+!> \param source borrowed local matrices by k point and spin
+!> \param tiles local FM intervals (first/last row and column) by atom, k point and spin
+!> \param ikp_index local source indices for the star members
 !> \param xkp reciprocal coordinates for these contributions
 !> \param weight original k-point weights, including symmetry multiplicity
 !> \param images translations, real multiplicities and imaginary sign sums
-!> \param source_pair source AO atom pair
-!> \param block_shape source AO row and column sizes
-!> \param block_offset global first row and column of the source block
-!> \param shift column-minus-row gauge shift
-!> \param time_reversal conjugate the source before applying its gauge phase
-!> \param trans conjugate the imaginary contribution on transposition
-!> \param phase_table group-local unweighted one-dimensional phases
-!> \param sums allocated flattened source blocks by image and spin
+!> \param slots operation index of each star member
+!> \param blocks source block and rotation for each operation
+!> \param block_shape target AO row and column sizes
+!> \param phase_table unweighted one-dimensional phases
+!> \param sums flattened target blocks by spin, including any FFT contributions
 !> \param gemm_ctx worker-owned host GEMM contexts
 ! **************************************************************************************************
-   SUBROUTINE k_grid_to_cell_contract(source, tiles, ikp_index, xkp, weight, images, source_pair, &
-                                      block_shape, block_offset, shift, time_reversal, trans, &
-                                      phase_table, sums, gemm_ctx)
-      TYPE(cp_fm_p_type), INTENT(IN)                     :: source(:, :, :)
-      INTEGER, INTENT(IN)                                :: tiles(:, :, :, :, :), ikp_index(:)
-      REAL(KIND=dp), INTENT(IN)                          :: xkp(:, :), weight(:)
-      INTEGER, INTENT(IN)                                :: images(:, :), source_pair(2), &
-                                                            block_shape(2), block_offset(2), &
-                                                            shift(3)
-      LOGICAL, INTENT(IN)                                :: time_reversal, trans
+   SUBROUTINE k_grid_to_cell_contract(source, tiles, ikp_index, xkp, weight, images, slots, blocks, &
+                                      block_shape, phase_table, sums, gemm_ctx)
+      TYPE(kp_matrix_view_type), INTENT(IN)              :: source(:, :)
+      INTEGER, INTENT(IN)                                :: tiles(:, :, :, :), ikp_index(:)
+      REAL(KIND=dp), CONTIGUOUS, INTENT(IN)              :: xkp(:, :)
+      REAL(KIND=dp), INTENT(IN)                          :: weight(:)
+      INTEGER, INTENT(IN)                                :: images(:, :), slots(:)
+      TYPE(k_grid_to_cell_block_type), INTENT(IN)        :: blocks(0:)
+      INTEGER, INTENT(IN)                                :: block_shape(2)
       TYPE(k_grid_to_cell_phase_type), INTENT(IN)        :: phase_table
-      REAL(KIND=dp), ALLOCATABLE, INTENT(INOUT)          :: sums(:, :, :)
+      REAL(KIND=dp), INTENT(INOUT)                       :: sums(:, :)
       TYPE(local_gemm_ctxt_type), INTENT(INOUT)          :: gemm_ctx(:)
 
-      INTEGER(KIND=int_8), PARAMETER                     :: max_elements = 1048576_int_8
+      INTEGER(KIND=int_8), PARAMETER :: max_scratch_elements = 134217728_int_8, &
+         min_scratch_elements = 1048576_int_8, serial_work = 1048576_int_8
 
-      INTEGER :: a, actual_workers, axis, b, batch, column, first, i, ic, ifirst, ii, ikp, ilast, &
-         image, ispin, ix, iy, iz, j, jj, k, last, nc, nclass, nelement, nimage, nrow, nsine, &
-         nspin, nworkers, pos, thread
+      INTEGER :: a, axis, b, batch, c1, c2, column, first, i, ibatch, igroup, ikp, image, irange, &
+         ispin, itask, ix, iy, iz, izero, j, k, k1, k2, last, nbatch, nc, nclass, ncolumns, ncos, &
+         nelement, ngroup, nimage, nk, nrange, nsine, nspin, nworkers, pos, slot, thread
+      INTEGER(KIND=int_8)                                :: batch_elements, scratch_elements
       INTEGER, ALLOCATABLE                               :: cells(:, :), image_class(:), &
-                                                            phase_index(:, :), sine_index(:)
-      LOGICAL                                            :: contributes, has_zero, identity_gauge, &
-                                                            real_only, zero_shift
-      REAL(KIND=dp)                                      :: cosine_xy, sine, sine_xy, sx, sy, sz
-      REAL(KIND=dp), ALLOCATABLE :: beta(:), gauge(:), gauge_factors(:, :, :), packed(:, :), &
-         phases(:, :), reduced(:, :, :, :), zero_sum(:, :, :)
-      TYPE(cp_fm_type), POINTER                          :: matrix
+                                                            phase_index(:, :), sine_class(:), &
+                                                            sine_index(:)
+      LOGICAL                                            :: has_zero, real_only
+      LOGICAL, ALLOCATABLE                               :: contributes(:, :)
+      REAL(KIND=dp)                                      :: beta, cosine_xy, sine, sine_xy, sx, sy, &
+                                                            sz
+      REAL(KIND=dp), ALLOCATABLE                         :: packed(:, :, :), range_phases(:, :), &
+                                                            reduced(:, :, :, :), work(:)
 
       CPASSERT(SIZE(gemm_ctx) > 0)
-      nc = SIZE(source, 2)
-      nspin = SIZE(source, 3)
-      real_only = nc == 1
-      CPASSERT(nc == 1 .OR. nc == 2)
+      real_only = .NOT. ASSOCIATED(source(1, 1)%z)
+      nc = MERGE(1, 2, real_only)
+      nspin = SIZE(source, 2)
       CPASSERT(SIZE(xkp, 2) == SIZE(ikp_index) .AND. SIZE(weight) == SIZE(ikp_index))
       CPASSERT(SIZE(phase_table%cosine, 1) == SIZE(ikp_index))
-      a = source_pair(1)
-      b = source_pair(2)
       nelement = block_shape(1)*block_shape(2)
       nimage = SIZE(images, 2)
-      IF (ALLOCATED(sums)) THEN
-         IF (ANY(SHAPE(sums) /= [nelement, nimage, nspin])) DEALLOCATE (sums)
-      END IF
-      IF (.NOT. ALLOCATED(sums)) ALLOCATE (sums(nelement, nimage, nspin))
-      IF (nelement == 0 .OR. nimage == 0 .OR. SIZE(ikp_index) == 0) THEN
-         sums = 0.0_dp
-         RETURN
-      END IF
+      IF (nelement == 0 .OR. nimage == 0 .OR. SIZE(ikp_index) == 0) RETURN
       CALL rskp_image_classes(images(1:3, :), image_class, cells)
       nclass = SIZE(cells, 2)
       has_zero = ANY(image_class == 0)
@@ -2375,151 +2524,186 @@ CONTAINS
             phase_index(axis, image) = pos
          END DO
       END DO
-      zero_shift = ALL(shift == 0)
-      identity_gauge = zero_shift .AND. .NOT. time_reversal
-      nworkers = MIN(SIZE(gemm_ctx), SIZE(ikp_index))
-      ! Split K for parallelism and an 8 MiB packed/phase scratch target per worker.
-      ! N retains the complete canonical image set; no image-based task limit applies.
-      batch = MIN(512, 1 + (SIZE(ikp_index) - 1)/nworkers)
-      batch = MAX(1, MIN(batch, INT(max_elements/(INT(nc, int_8)*INT(nelement, int_8) + &
-                                                  INT(nclass + nsine, int_8)))))
-      nworkers = MIN(nworkers, 1 + (SIZE(ikp_index) - 1)/batch)
-      actual_workers = 1
-      ALLOCATE (reduced(nelement, nclass + nsine, nspin, nworkers))
-      IF (has_zero) ALLOCATE (zero_sum(nelement, nspin, nworkers), source=0.0_dp)
+      nk = SIZE(ikp_index)
+      ! Output columns: the image classes, the zero cell (phase weight(k)), then the sine columns of the classes
+      ncos = nclass + MERGE(1, 0, has_zero)
+      izero = nclass + 1
+      ncolumns = ncos + nsine
+      ! A thread computes a range of at least 16 output columns, so that GEMM stays efficient; small blocks run on one
+      ! thread. All threads share one output and one batch of k-points, whose scratch is about 1/8 of the output,
+      ! within 8 MiB and 1 GiB (more only when 32 k-points do not fit). With fewer column ranges than threads, the
+      ! k-points of a batch are split into groups of at least 16, each with its own output (at most nworkers copies
+      ! of the output); the batch then grows within 1 GiB so that every thread gets a group.
+      nworkers = SIZE(gemm_ctx)
+      IF (INT(nelement, int_8)*INT(ncolumns, int_8)*INT(nk, int_8) < serial_work) nworkers = 1
+      nrange = MIN(nworkers, MAX(1, ncolumns/16))
+      batch_elements = INT(nc, int_8)*INT(nelement, int_8)*INT(nspin, int_8) + INT(ncolumns, int_8)
+      scratch_elements = MIN(max_scratch_elements, MAX(min_scratch_elements, &
+                                                       INT(nelement, int_8)*INT(ncolumns, int_8)*INT(nspin, int_8)/8))
+      batch = INT(MIN(INT(nk, int_8), MAX(32_int_8, scratch_elements/batch_elements, &
+                                          MIN(16_int_8*INT(nworkers/nrange, int_8), &
+                                              max_scratch_elements/batch_elements))))
+      ! Batches of equal size, so that the last one is not much smaller than the others
+      nbatch = (nk - 1)/batch + 1
+      batch = (nk - 1)/nbatch + 1
+      nbatch = (nk - 1)/batch + 1
+      ! Batches and spins in which this rank owns part of the block; the others add nothing
+      ALLOCATE (contributes(nbatch, nspin), source=.FALSE.)
+      DO ispin = 1, nspin
+         DO k = 1, nk
+            slot = slots(k)
+            a = blocks(slot)%pair(1)
+            b = blocks(slot)%pair(2)
+            IF (a == 0) CYCLE
+            ikp = ikp_index(k)
+            IF (tiles(1, a, ikp, ispin) <= tiles(2, a, ikp, ispin) .AND. &
+                tiles(3, b, ikp, ispin) <= tiles(4, b, ikp, ispin)) THEN
+               contributes((k - 1)/batch + 1, ispin) = .TRUE.
+            END IF
+         END DO
+      END DO
+      IF (.NOT. ANY(contributes)) RETURN
+      ! Sine column s of the output belongs to the image class sine_class(s)
+      ALLOCATE (sine_class(nsine))
+      DO image = 1, nclass
+         IF (sine_index(image) > 0) sine_class(sine_index(image)) = image
+      END DO
+      ! A task is a column range and a k group; no group is empty, so the first contributing batch of a spin sets every
+      ! output with beta = 0. Every GEMM argument is contiguous, so GEMM works on the arrays in place.
+      ngroup = MIN(nworkers/nrange, MAX(1, batch/16))
+      ALLOCATE (reduced(nelement, ncolumns, nspin, ngroup), packed(nelement, nc*batch, nspin))
 !$OMP PARALLEL DEFAULT(NONE) NUM_THREADS(nworkers) IF(nworkers > 1) &
-!$OMP SHARED(source,tiles,ikp_index,xkp,weight,A,b,block_shape,block_offset,shift,time_reversal, &
-!$OMP        nelement,nspin,nclass,nsine,nc,batch,cells,sine_index,identity_gauge,real_only,has_zero, &
-!$OMP        phase_table,phase_index,zero_shift, &
-!$OMP        reduced,zero_sum,gemm_ctx,actual_workers) &
-!$OMP PRIVATE(thread,packed,phases,beta,gauge,gauge_factors,first,last,image,k,ispin, &
-!$OMP         contributes,ikp,ic,ifirst,ilast,column,matrix,nrow,j,jj,ii,i, &
-!$OMP         ix,iy,iz,sx,sy,sz,cosine_xy,sine_xy)
+!$OMP SHARED(source,tiles,ikp_index,xkp,weight,slots,blocks,block_shape, &
+!$OMP        nelement,nspin,ncos,izero,ncolumns,nc,nk,batch,cells,sine_class, &
+!$OMP        has_zero,phase_table,phase_index,nrange,ngroup, &
+!$OMP        reduced,packed,contributes,nbatch,gemm_ctx) &
+!$OMP PRIVATE(thread,first,last,image,k,ispin,ikp,column,work, &
+!$OMP         i,j,ix,iy,iz,sx,sy,sz,cosine_xy,sine_xy,itask,irange,igroup,c1,c2,k1,k2, &
+!$OMP         ibatch,beta,range_phases)
       thread = 1
 !$    thread = omp_get_thread_num() + 1
-!$OMP MASTER
-!$    actual_workers = omp_get_num_threads()
-!$OMP END MASTER
-      ALLOCATE (beta(nspin), source=0.0_dp)
-      CALL rskp_work_matrix(packed, nelement, nc*batch)
-      CALL rskp_work_matrix(phases, batch, nclass + nsine)
-      IF (.NOT. identity_gauge .AND. nc == 2) ALLOCATE (gauge(nelement))
-      IF (.NOT. identity_gauge) ALLOCATE (gauge_factors(2, 2, batch))
+      ALLOCATE (range_phases((batch - 1)/ngroup + 1, (ncolumns - 1)/nrange + 1))
+      DO ibatch = 1, nbatch
+         first = (ibatch - 1)*batch + 1
+         last = MIN(first + batch - 1, nk)
+         IF (.NOT. ANY(contributes(ibatch, :))) CYCLE
+         ! Gather the locally owned part of the block at every k-point of the batch for all spins and apply its gauge
+         ! phase; a shorter last batch is padded with zero columns, so that every GEMM sums over the full batch
 !$OMP DO SCHEDULE(STATIC)
-      DO first = 1, SIZE(ikp_index), batch
-         last = MIN(first + batch - 1, SIZE(ikp_index))
-         DO image = 1, nclass
-            ix = phase_index(1, image)
-            iy = phase_index(2, image)
-            iz = phase_index(3, image)
-            sx = REAL(SIGN(1, cells(1, image)), dp)
-            sy = REAL(SIGN(1, cells(2, image)), dp)
-            sz = REAL(SIGN(1, cells(3, image)), dp)
-!$OMP SIMD PRIVATE(cosine_xy,sine_xy)
-            DO k = first, last
-               cosine_xy = phase_table%cosine(k, ix)*phase_table%cosine(k, iy) - &
-                           sx*sy*phase_table%sine(k, ix)*phase_table%sine(k, iy)
-               sine_xy = sx*phase_table%sine(k, ix)*phase_table%cosine(k, iy) + &
-                         sy*phase_table%cosine(k, ix)*phase_table%sine(k, iy)
-               phases(k - first + 1, image) = weight(k)*( &
-                                              cosine_xy*phase_table%cosine(k, iz) - sine_xy*sz*phase_table%sine(k, iz))
-               IF (sine_index(image) > 0) THEN
-                  phases(k - first + 1, nclass + sine_index(image)) = weight(k)*( &
-                                                           sine_xy*phase_table%cosine(k, iz) + cosine_xy*sz*phase_table%sine(k, iz))
-               END IF
-            END DO
-         END DO
-         IF (.NOT. identity_gauge) THEN
-            DO k = first, last
-               IF (zero_shift) THEN
-                  gauge_factors(:, :, k - first + 1) = 0.0_dp
-                  gauge_factors(1, 1, k - first + 1) = 1.0_dp
-                  gauge_factors(2, 2, k - first + 1) = MERGE(-1.0_dp, 1.0_dp, time_reversal)
-               ELSE
-                  CALL rskp_phase_factors(shift, xkp(:, k), time_reversal, real_only, &
-                                          gauge_factors(:, :, k - first + 1))
-               END IF
-            END DO
-         END IF
-         DO ispin = 1, nspin
-            packed = 0.0_dp
-            contributes = .FALSE.
-            DO k = first, last
-               ikp = ikp_index(k)
-               DO ic = 1, nc
-                  ifirst = tiles(1, a, ikp, ic, ispin)
-                  ilast = tiles(2, a, ikp, ic, ispin)
-                  IF (ifirst > ilast .OR. tiles(3, b, ikp, ic, ispin) > tiles(4, b, ikp, ic, ispin)) CYCLE
-                  contributes = .TRUE.
-                  column = k - first + 1 + (ic - 1)*batch
-                  matrix => source(ikp, ic, ispin)%matrix
-                  nrow = ilast - ifirst + 1
-                  DO j = tiles(3, b, ikp, ic, ispin), tiles(4, b, ikp, ic, ispin)
-                     jj = matrix%matrix_struct%col_indices(j) - block_offset(2)
-                     ii = matrix%matrix_struct%row_indices(ifirst) - block_offset(1) + 1 + jj*block_shape(1)
-                     IF (matrix%matrix_struct%row_indices(ilast) - &
-                         matrix%matrix_struct%row_indices(ifirst) == nrow - 1) THEN
-                        packed(ii:ii + nrow - 1, column) = matrix%local_data(ifirst:ilast, j)
-                     ELSE
-                        DO i = ifirst, ilast
-                           ii = matrix%matrix_struct%row_indices(i) - block_offset(1) + 1 + jj*block_shape(1)
-                           packed(ii, column) = matrix%local_data(i, j)
-                        END DO
-                     END IF
-                  END DO
-               END DO
-               column = k - first + 1
-               IF (.NOT. identity_gauge) THEN
-                  IF (nc == 1) THEN
-                     packed(:, column) = gauge_factors(1, 1, column)*packed(:, column)
-                  ELSE
-                     gauge(:) = gauge_factors(1, 1, column)*packed(:, column) + &
-                                gauge_factors(1, 2, column)*packed(:, batch + column)
-                     packed(:, batch + column) = gauge_factors(2, 1, column)*packed(:, column) + &
-                                                 gauge_factors(2, 2, column)*packed(:, batch + column)
-                     packed(:, column) = gauge
-                  END IF
-               END IF
-               IF (has_zero) zero_sum(:, ispin, thread) = zero_sum(:, ispin, thread) + weight(k)*packed(:, column)
-            END DO
-            IF (.NOT. contributes .OR. nclass == 0) CYCLE
-            CALL gemm_ctx(thread)%gemm('N', 'N', nelement, nclass, last - first + 1, 1.0_dp, &
-                                       packed, nelement, phases, batch, beta(ispin), reduced(:, :, ispin, thread), nelement)
-            IF (nsine > 0) THEN
-               CALL gemm_ctx(thread)%gemm('N', 'N', nelement, nsine, last - first + 1, 1.0_dp, &
-                                          packed(:, batch + 1:), nelement, phases(:, nclass + 1:), batch, &
-                                          beta(ispin), reduced(:, nclass + 1:, ispin, thread), nelement)
+         DO k = first, first + batch - 1
+            column = k - first + 1
+            IF (k > last) THEN
+               packed(:, column::batch, :) = 0.0_dp
+               CYCLE
             END IF
-            beta(ispin) = 1.0_dp
+            ikp = ikp_index(k)
+            DO ispin = 1, nspin
+               IF (.NOT. contributes(ibatch, ispin)) CYCLE
+               CALL pack_density_block(source(ikp, ispin), tiles(:, :, ikp, ispin), blocks(slots(k)), &
+                                       block_shape, xkp(:, k), packed(:, column::batch, ispin), work)
+            END DO
          END DO
-      END DO
 !$OMP END DO
-      ! An idle worker, or a spin with no locally owned source elements, contributes zero.
-      DO ispin = 1, nspin
-         IF (beta(ispin) == 0.0_dp) reduced(:, :, ispin, thread) = 0.0_dp
+         ! Every task computes the phases of its column range and k group once and uses them for all spins
+!$OMP DO SCHEDULE(STATIC)
+         DO itask = 0, nrange*ngroup - 1
+            irange = MOD(itask, nrange) + 1
+            igroup = itask/nrange + 1
+            c1 = (irange - 1)*ncolumns/nrange + 1
+            c2 = irange*ncolumns/nrange
+            k1 = (igroup - 1)*batch/ngroup + 1
+            k2 = igroup*batch/ngroup
+            ! Phases of the column range: classes (cosine), zero cell (weight), sine columns; zero for padded k-points
+            range_phases(:, :) = 0.0_dp
+            DO column = c1, c2
+               j = column - c1 + 1
+               IF (has_zero .AND. column == izero) THEN
+                  DO k = first + k1 - 1, MIN(first + k2 - 1, last)
+                     range_phases(k - first - k1 + 2, j) = weight(k)
+                  END DO
+                  CYCLE
+               END IF
+               image = column
+               IF (column > ncos) image = sine_class(column - ncos)
+               ix = phase_index(1, image)
+               iy = phase_index(2, image)
+               iz = phase_index(3, image)
+               sx = REAL(SIGN(1, cells(1, image)), dp)
+               sy = REAL(SIGN(1, cells(2, image)), dp)
+               sz = REAL(SIGN(1, cells(3, image)), dp)
+               DO k = first + k1 - 1, MIN(first + k2 - 1, last)
+                  cosine_xy = phase_table%cosine(k, ix)*phase_table%cosine(k, iy) - &
+                              sx*sy*phase_table%sine(k, ix)*phase_table%sine(k, iy)
+                  sine_xy = sx*phase_table%sine(k, ix)*phase_table%cosine(k, iy) + &
+                            sy*phase_table%cosine(k, ix)*phase_table%sine(k, iy)
+                  IF (column <= ncos) THEN
+                     range_phases(k - first - k1 + 2, j) = weight(k)*(cosine_xy*phase_table%cosine(k, iz) - &
+                                                                      sine_xy*sz*phase_table%sine(k, iz))
+                  ELSE
+                     range_phases(k - first - k1 + 2, j) = weight(k)*(sine_xy*phase_table%cosine(k, iz) + &
+                                                                      cosine_xy*sz*phase_table%sine(k, iz))
+                  END IF
+               END DO
+            END DO
+            DO ispin = 1, nspin
+               IF (.NOT. contributes(ibatch, ispin)) CYCLE
+               beta = MERGE(1.0_dp, 0.0_dp, ANY(contributes(1:ibatch - 1, ispin)))
+               ! Cosine and zero-cell columns use the real source, sine columns the imaginary source
+               IF (c1 <= ncos) THEN
+                  CALL gemm_ctx(thread)%gemm('N', 'N', nelement, MIN(c2, ncos) - c1 + 1, k2 - k1 + 1, 1.0_dp, &
+                                             packed(:, k1:k2, ispin), nelement, range_phases, SIZE(range_phases, 1), &
+                                             beta, reduced(:, c1:MIN(c2, ncos), ispin, igroup), nelement)
+               END IF
+               IF (c2 > ncos) THEN
+                  j = MAX(c1, ncos + 1)
+                  CALL gemm_ctx(thread)%gemm('N', 'N', nelement, c2 - j + 1, k2 - k1 + 1, 1.0_dp, &
+                                             packed(:, batch + k1:batch + k2, ispin), nelement, &
+                                             range_phases(:, j - c1 + 1:), SIZE(range_phases, 1), beta, &
+                                             reduced(:, j:c2, ispin, igroup), nelement)
+               END IF
+            END DO
+         END DO
+!$OMP END DO
       END DO
-      DEALLOCATE (beta, packed, phases)
-      IF (ALLOCATED(gauge)) DEALLOCATE (gauge)
-      IF (ALLOCATED(gauge_factors)) DEALLOCATE (gauge_factors)
+      ! Sum the outputs of the k groups; a spin without local elements was never set and is skipped
+      IF (ngroup > 1) THEN
+!$OMP DO SCHEDULE(STATIC) COLLAPSE(2)
+         DO ispin = 1, nspin
+            DO column = 1, ncolumns
+               IF (.NOT. ANY(contributes(:, ispin))) CYCLE
+               DO igroup = 2, ngroup
+                  reduced(:, column, ispin, 1) = reduced(:, column, ispin, 1) + reduced(:, column, ispin, igroup)
+               END DO
+            END DO
+         END DO
+!$OMP END DO
+      END IF
+      IF (ALLOCATED(work)) DEALLOCATE (work)
+      DEALLOCATE (range_phases)
 !$OMP END PARALLEL
-      ! Merge local k contributions before expanding multiplicities and rotating AO blocks.
-      DO thread = 2, actual_workers
-         reduced(:, :, :, 1) = reduced(:, :, :, 1) + reduced(:, :, :, thread)
-         IF (has_zero) zero_sum(:, :, 1) = zero_sum(:, :, 1) + zero_sum(:, :, thread)
-      END DO
+      DEALLOCATE (packed)
+      ! Accumulate directly into the owner batch, without a second image-sized buffer.
+!$OMP PARALLEL DO DEFAULT(NONE) COLLAPSE(2) NUM_THREADS(nworkers) IF(nworkers > 1) &
+!$OMP SHARED(nspin,nimage,nelement,image_class,images,sine_index,izero,ncos,reduced,sums,contributes) &
+!$OMP PRIVATE(i,sine,first,last)
       DO ispin = 1, nspin
          DO image = 1, nimage
+            IF (.NOT. ANY(contributes(:, ispin))) CYCLE
+            first = (image - 1)*nelement + 1
+            last = image*nelement
             i = ABS(image_class(image))
             IF (i == 0) THEN
-               sums(:, image, ispin) = REAL(images(4, image), dp)*zero_sum(:, ispin, 1)
+               sums(first:last, ispin) = sums(first:last, ispin) + REAL(images(4, image), dp)*reduced(:, izero, ispin, 1)
             ELSE
-               sums(:, image, ispin) = REAL(images(4, image), dp)*reduced(:, i, ispin, 1)
-               IF (sine_index(i) == 0) CYCLE
-               sine = REAL(images(5, image)*SIGN(1, image_class(image)), dp)*MERGE(-1.0_dp, 1.0_dp, trans)
-               sums(:, image, ispin) = sums(:, image, ispin) + sine*reduced(:, nclass + sine_index(i), ispin, 1)
+               sums(first:last, ispin) = sums(first:last, ispin) + REAL(images(4, image), dp)*reduced(:, i, ispin, 1)
+               IF (sine_index(i) > 0) THEN
+                  sine = REAL(images(5, image)*SIGN(1, image_class(image)), dp)
+                  sums(first:last, ispin) = sums(first:last, ispin) + sine*reduced(:, ncos + sine_index(i), ispin, 1)
+               END IF
             END IF
          END DO
       END DO
+!$OMP END PARALLEL DO
    END SUBROUTINE k_grid_to_cell_contract
 
 ! **************************************************************************************************

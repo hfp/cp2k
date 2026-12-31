@@ -202,6 +202,11 @@ CONTAINS
          CPABORT("Cutoff_Radius 0.0 not implemented")
       END IF
 
+      IF (sx == 0.0_dp) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
 !$OMP     PARALLEL DEFAULT(NONE) &
 !$OMP              SHARED(npoints, order, rho, norm_drho, e_0, e_rho) &
 !$OMP              SHARED(e_ndrho, epsilon_rho, epsilon_drho) &
@@ -250,7 +255,7 @@ CONTAINS
       REAL(KIND=dp)                                      :: ss, ss2, sscale, t1, t2, t3, t4, t6, t7, &
                                                             t8
 
-!$OMP     DO
+!$OMP     DO SCHEDULE(DYNAMIC, 128)
 
       DO ip = 1, npoints
          my_rho = MAX(rho(ip), 0.0_dp)
@@ -359,6 +364,11 @@ CONTAINS
          CPABORT("Cutoff_Radius 0.0 not implemented")
       END IF
 
+      IF (sx == 0.0_dp) THEN
+         CALL timestop(handle)
+         RETURN
+      END IF
+
 !$OMP     PARALLEL DEFAULT(NONE) &
 !$OMP              SHARED(npoints, order, rhoa, norm_drhoa, e_0, e_rhoa) &
 !$OMP              SHARED(epsilon_rho, epsilon_drho, sx, r) &
@@ -409,7 +419,7 @@ CONTAINS
       REAL(KIND=dp)                                      :: e_tmp, ss, ss2, sscale, t1, t2, t3, t4, &
                                                             t6, t7, t8
 
-!$OMP     DO
+!$OMP     DO SCHEDULE(DYNAMIC, 128)
 
       DO ip = 1, npoints
          my_rho = MAX(2.0_dp*rho(ip), 0.0_dp)

@@ -15,7 +15,8 @@
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
 MODULE pw_env_methods
-   USE ao_util,                         ONLY: exp_radius
+   USE ao_util,                         ONLY: exp_radius,&
+                                              exp_radius_very_extended
    USE basis_set_types,                 ONLY: get_gto_basis_set,&
                                               gto_basis_set_type
    USE cell_types,                      ONLY: cell_type
@@ -60,7 +61,8 @@ MODULE pw_env_methods
                                               section_vals_type,&
                                               section_vals_val_get
    USE kinds,                           ONLY: dp
-   USE message_passing,                 ONLY: mp_para_env_type
+   USE message_passing,                 ONLY: mp_comm_congruent,&
+                                              mp_para_env_type
    USE ps_implicit_types,               ONLY: MIXED_BC,&
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
@@ -96,8 +98,8 @@ MODULE pw_env_methods
    USE qs_dispersion_types,             ONLY: qs_dispersion_type
    USE qs_environment_types,            ONLY: get_qs_env,&
                                               qs_environment_type
-   USE qs_ionic_charge,                 ONLY: uses_augmented_gpw
    USE qs_kind_types,                   ONLY: get_qs_kind,&
+                                              has_augmented_upf,&
                                               qs_kind_type
    USE qs_rho0_types,                   ONLY: get_rho0_mpole,&
                                               rho0_mpole_type
@@ -170,12 +172,12 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'pw_env_rebuild'
 
       CHARACTER(LEN=3)                                   :: string
-      INTEGER :: blocked_id, blocked_id_input, boundary_condition, grid_span, handle, i, &
-         igrid_level, iounit, ncommensurate, ngrid_level, xc_deriv_method_id, xc_smooth_method_id
+      INTEGER :: blocked_id, boundary_condition, can_reuse, grid_span, handle, i, igrid_level, &
+         iounit, ncommensurate, ngrid_level, solver, xc_deriv_method_id, xc_smooth_method_id
       INTEGER, DIMENSION(2)                              :: distribution_layout
-      INTEGER, DIMENSION(3)                              :: higher_grid_layout
-      LOGICAL :: do_io, efg_present, linres_present, odd, set_vdw_pool, should_output, &
-         smooth_required, spherical, uf_grid, use_ref_cell
+      INTEGER, DIMENSION(3)                              :: higher_grid_layout, npts
+      LOGICAL :: do_io, efg_present, fixed_grid, linres_present, odd, reuse, set_vdw_pool, &
+         should_output, smooth_required, spherical, uf_grid, use_ref_cell
       REAL(KIND=dp)                                      :: cutilev, fine_grid_factor, rel_cutoff
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:)           :: radius
       REAL(KIND=dp), DIMENSION(:), POINTER               :: cutoff
@@ -228,7 +230,8 @@ CONTAINS
       CPASSERT(pw_env%ref_count > 0)
       CALL pw_pool_release(pw_env%vdw_pw_pool)
       CALL pw_pool_release(pw_env%xc_pw_pool)
-      CALL pw_pools_dealloc(pw_env%pw_pools)
+      CALL get_qs_env(qs_env, use_ref_cell=use_ref_cell)
+      IF (.NOT. use_ref_cell) CALL pw_pools_dealloc(pw_env%pw_pools)
       IF (ASSOCIATED(pw_env%rs_descs)) THEN
          DO i = 1, SIZE(pw_env%rs_descs)
             CALL rs_grid_release_descriptor(pw_env%rs_descs(i)%rs_desc)
@@ -253,7 +256,7 @@ CONTAINS
          END DO
          DEALLOCATE (pw_env%cube_info)
       END IF
-      NULLIFY (pw_env%pw_pools, pw_env%cube_info)
+      NULLIFY (pw_env%cube_info)
 
       ! remove fft scratch pool, as it depends on pw_env mpi group handles
       CALL init_fft_scratch_pool()
@@ -273,7 +276,6 @@ CONTAINS
       ! interpolation section
       pw_env%interp_section => section_vals_get_subs_vals(input, "DFT%MGRID%INTERPOLATOR")
 
-      CALL get_qs_env(qs_env, use_ref_cell=use_ref_cell)
       IF (use_ref_cell) THEN
          my_cell => cell_ref
       ELSE
@@ -353,11 +355,12 @@ CONTAINS
       END IF
 
       ! use input suggestion for blocked
-      blocked_id_input = dft_control%qs_control%pw_grid_opt%blocked
+      blocked_id = dft_control%qs_control%pw_grid_opt%blocked
 
       ! methods that require smoothing or nearest neighbor have to use a plane distributed setup
       ! find the xc properties (FIXME this could miss other xc sections that operate on the grid ...)
-      pw_env%real_grid_interpolation = uses_augmented_gpw(dft_control%qs_control, qs_kind_set)
+      pw_env%real_grid_interpolation = has_augmented_upf(qs_kind_set) .AND. &
+                                   (dft_control%qs_control%gpw .OR. dft_control%qs_control%gapw_xc .OR. dft_control%qs_control%gapw)
       xc_section => section_vals_get_subs_vals(input, "DFT%XC")
       xc_deriv_method_id = section_get_ival(xc_section, "XC_GRID%XC_DERIV")
       xc_smooth_method_id = section_get_ival(xc_section, "XC_GRID%XC_SMOOTH_RHO")
@@ -395,28 +398,61 @@ CONTAINS
          smooth_required = smooth_required .OR. .TRUE.
       END IF
 
+      distribution_layout = dft_control%qs_control%pw_grid_opt%distribution_layout
+      ! QMMM and smoothing require a plane distribution.
+      IF (qs_env%qmmm .OR. smooth_required) distribution_layout = [para_env%num_pe, 1]
+
+      set_vdw_pool = .FALSE.
+      IF (ASSOCIATED(dispersion_env)) THEN
+         IF (dispersion_env%type == xc_vdw_fun_nonloc) THEN
+            IF (dispersion_env%pw_cutoff > 0._dp) set_vdw_pool = .TRUE.
+         END IF
+      END IF
+
+      ! A fixed reference determines the Miller indices and their order. Reuse
+      ! the entire hierarchy or none of it: coarse grids refer to the first one.
+      CALL section_vals_val_get(poisson_section, "POISSON_SOLVER", i_val=solver)
+      fixed_grid = use_ref_cell .AND. .NOT. PRESENT(external_para_env) .AND. &
+                   .NOT. ASSOCIATED(super_ref_grid) .AND. .NOT. set_vdw_pool .AND. &
+                   .NOT. qs_env%qmmm .AND. ANY(solver == [pw_poisson_periodic, pw_poisson_analytic, pw_poisson_multipole])
+      reuse = .FALSE.
+      IF (fixed_grid) THEN
+         IF (ASSOCIATED(pw_env%pw_pools)) THEN
+            reuse = pw_env%grid_solver == solver .AND. ALL(pw_env%grid_ref_hmat == my_cell%hmat) .AND. &
+                    ALL(pw_env%grid_layout == distribution_layout) .AND. pw_env%grid_blocked == blocked_id .AND. &
+                    SIZE(pw_env%pw_pools) == ngrid_level .AND. pw_env%ref_count == 1
+         END IF
+         IF (reuse) THEN
+            DO i = 1, ngrid_level
+               ASSOCIATE (grid => pw_env%pw_pools(i)%pool%pw_grid)
+                  IF (grid%cutoff /= cutoff(i) .OR. grid%grid_span /= grid_span .OR. &
+                      (grid%spherical .NEQV. spherical)) reuse = .FALSE.
+                  IF (grid%para%group%compare(para_env) > mp_comm_congruent) reuse = .FALSE.
+                  npts = pw_grid_init_setup(my_cell%hmat, cutoff=cutoff(i), spherical=spherical, odd=odd, &
+                                            fft_usage=.TRUE., ncommensurate=ncommensurate, icommensurate=i, &
+                                            ref_grid=pw_env%pw_pools(1)%pool%pw_grid)
+                  IF (ANY(grid%npts /= npts)) reuse = .FALSE.
+               END ASSOCIATE
+               IF (.NOT. reuse) EXIT
+            END DO
+         END IF
+         ! All ranks must take the same branch around the collective grid creation.
+         can_reuse = MERGE(1, 0, reuse)
+         CALL para_env%min(can_reuse)
+         reuse = can_reuse == 1
+      END IF
+      pw_env%grid_solver = MERGE(solver, -1, fixed_grid)
+      pw_env%grid_ref_hmat = my_cell%hmat
+      pw_env%grid_layout = distribution_layout
+      pw_env%grid_blocked = blocked_id
+
       DO igrid_level = 1, ngrid_level
          cutilev = cutoff(igrid_level)
-
-         ! the whole of QS seems to work fine with either blocked/non-blocked distribution in g-space
-         ! the default choice should be made free
-         blocked_id = blocked_id_input
-
-         distribution_layout = dft_control%qs_control%pw_grid_opt%distribution_layout
-
-         ! qmmm does not support a ray distribution
-         ! FIXME ... check if a plane distributed lower grid is sufficient
-         IF (qs_env%qmmm) THEN
-            distribution_layout = [para_env%num_pe, 1]
-         END IF
-
-         ! If splines are required
-         ! FIXME.... should only be true for the highest grid
-         IF (smooth_required) THEN
-            distribution_layout = [para_env%num_pe, 1]
-         END IF
-
-         IF (igrid_level == 1) THEN
+         IF (reuse) THEN
+            pw_grid => pw_env%pw_pools(igrid_level)%pool%pw_grid
+            CALL pw_grid_retain(pw_grid)
+            IF (igrid_level == 1) old_pw_grid => pw_grid
+         ELSE IF (igrid_level == 1) THEN
             IF (ASSOCIATED(old_pw_grid)) THEN
                CALL pw_grid_create(pw_grid, para_env, my_cell%hmat, grid_span=grid_span, &
                                    cutoff=cutilev, &
@@ -456,6 +492,7 @@ CONTAINS
 
       END DO
 
+      CALL pw_pools_dealloc(pw_env%pw_pools)
       pw_env%pw_pools => pw_pools
 
       ! init auxbas_grid
@@ -473,13 +510,16 @@ CONTAINS
          CALL pw_env%xc_pw_pool%retain()
       END IF
 
-      ! init vdw_pool
-      set_vdw_pool = .FALSE.
-      IF (ASSOCIATED(dispersion_env)) THEN
-         IF (dispersion_env%type == xc_vdw_fun_nonloc) THEN
-            IF (dispersion_env%pw_cutoff > 0._dp) set_vdw_pool = .TRUE.
-         END IF
+      ! Share auxbas_pool when the nonlocal vdW grid matches its effective discretization
+      ! and distribution; clearing set_vdw_pool also avoids calling pw_grid_change twice
+      ! on the shared grid for use_ref_cell.
+      IF (set_vdw_pool) THEN
+         set_vdw_pool = dispersion_env%pw_cutoff /= cutoff(pw_env%auxbas_grid) .OR. &
+                        ncommensurate /= 0 .OR. ASSOCIATED(super_ref_grid) .OR. &
+                        pw_pools(pw_env%auxbas_grid)%pool%pw_grid%para%blocked
       END IF
+
+      ! init vdw_pool
       IF (set_vdw_pool) THEN
          CPASSERT(ASSOCIATED(old_pw_grid))
          IF (.NOT. ASSOCIATED(vdw_ref_grid)) vdw_ref_grid => old_pw_grid
@@ -508,10 +548,14 @@ CONTAINS
       END IF
       ! poisson_section => section_vals_get_subs_vals(input, "DFT%POISSON")
 
-      CALL pw_poisson_read_parameters(poisson_section, poisson_params)
-      CALL pw_poisson_set(pw_env%poisson_env, cell_hmat=my_cell%hmat, pw_pools=pw_env%pw_pools, &
-                          parameters=poisson_params, mt_super_ref_pw_grid=mt_super_ref_grid, &
-                          dct_pw_grid=dct_pw_grid, use_level=pw_env%auxbas_grid)
+      ! Reused grids still have the previous metric. Set up Poisson only after
+      ! pw_grid_change below has installed the current cell.
+      IF (.NOT. reuse) THEN
+         CALL pw_poisson_read_parameters(poisson_section, poisson_params)
+         CALL pw_poisson_set(pw_env%poisson_env, cell_hmat=my_cell%hmat, pw_pools=pw_env%pw_pools, &
+                             parameters=poisson_params, mt_super_ref_pw_grid=mt_super_ref_grid, &
+                             dct_pw_grid=dct_pw_grid, use_level=pw_env%auxbas_grid)
+      END IF
       CALL pw_grid_release(mt_super_ref_grid)
       CALL pw_grid_release(dct_pw_grid)
 !
@@ -794,17 +838,19 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'compute_max_radius'
       CHARACTER(LEN=8), DIMENSION(10), PARAMETER :: sbas = ["ORB     ", "AUX     ", "RI_AUX  ", &
          "MAO     ", "HARRIS  ", "RI_HXC  ", "RI_K    ", "LRI_AUX ", "RHOIN   ", "NUC     "]
-      CHARACTER(LEN=8), DIMENSION(5), PARAMETER :: &
-         pbas = ["ORB     ", "AUX_FIT ", "MAO     ", "HARRIS  ", "NUC     "]
+      CHARACTER(LEN=8), DIMENSION(6), PARAMETER :: &
+         pbas = ["ORB     ", "AUX_FIT ", "MAO     ", "HARRIS  ", "NUC     ", "ORB_SOFT"]
       REAL(KIND=dp), PARAMETER                           :: safety_factor = 1.015_dp
 
       INTEGER :: handle, ibasis_set_type, igrid_level, igrid_zet0_s, ikind, ipgf, iset, ishell, &
          jkind, jpgf, jset, jshell, la, lb, lgrid_level, ngrid_level, nkind, nseta, nsetb
       INTEGER, DIMENSION(:), POINTER                     :: npgfa, npgfb, nshella, nshellb
       INTEGER, DIMENSION(:, :), POINTER                  :: lshella, lshellb
-      REAL(KIND=dp)                                      :: alpha, core_charge, eps_gvg, eps_rho, &
-                                                            max_rpgf0_s, maxradius, zet0_h, zetp
-      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: zeta, zetb
+      LOGICAL                                            :: accurate_soft
+      REAL(KIND=dp)                                      :: alpha, core_charge, eps_gvg, &
+                                                            eps_product, eps_rho, max_rpgf0_s, &
+                                                            maxradius, zet0_h, zetp
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: rpgfa, rpgfb, zeta, zetb
       TYPE(cneo_potential_type), POINTER                 :: cneo_potential
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(gto_basis_set_type), POINTER                  :: orb_basis_set
@@ -824,6 +870,7 @@ CONTAINS
 
       eps_rho = dft_control%qs_control%eps_rho_rspace
       eps_gvg = dft_control%qs_control%eps_gvg_rspace
+      accurate_soft = dft_control%qs_control%gapw .AND. has_augmented_upf(qs_kind_set)
 
       IF (dft_control%qs_control%gapw) THEN
          CALL get_qs_env(qs_env=qs_env, rho0_mpole=rho0_mpole)
@@ -892,22 +939,29 @@ CONTAINS
          END DO
          ! loop over basis sets that are used in product function grid collocation
          DO ibasis_set_type = 1, SIZE(pbas)
+            IF (pbas(ibasis_set_type) == "ORB_SOFT" .AND. .NOT. accurate_soft) CYCLE
+            eps_product = eps_rho
+            IF (pbas(ibasis_set_type) == "ORB_SOFT") THEN
+               ! Match the charge-metric task tolerance in qs_create_task_list.
+               ! Distributed halos and cached sphere bounds need the same range.
+               eps_product = MIN(eps_rho, EPSILON(1.0_dp))
+            END IF
             DO ikind = 1, nkind
                qs_kind => qs_kind_set(ikind)
                NULLIFY (orb_basis_set)
                CALL get_qs_kind(qs_kind=qs_kind, &
                                 basis_set=orb_basis_set, basis_type=pbas(ibasis_set_type))
                IF (.NOT. ASSOCIATED(orb_basis_set)) CYCLE
-               CALL get_gto_basis_set(gto_basis_set=orb_basis_set, &
-                                      npgf=npgfa, nset=nseta, zet=zeta, l=lshella, nshell=nshella)
+               CALL get_gto_basis_set(gto_basis_set=orb_basis_set, npgf=npgfa, nset=nseta, zet=zeta, &
+                                      l=lshella, nshell=nshella, pgf_radius=rpgfa)
 
                DO jkind = 1, nkind
                   qs_kind => qs_kind_set(jkind)
                   CALL get_qs_kind(qs_kind=qs_kind, &
                                    basis_set=orb_basis_set, basis_type=pbas(ibasis_set_type))
                   IF (.NOT. ASSOCIATED(orb_basis_set)) CYCLE
-                  CALL get_gto_basis_set(gto_basis_set=orb_basis_set, &
-                                         npgf=npgfb, nset=nsetb, zet=zetb, l=lshellb, nshell=nshellb)
+                  CALL get_gto_basis_set(gto_basis_set=orb_basis_set, npgf=npgfb, nset=nsetb, zet=zetb, &
+                                         l=lshellb, nshell=nshellb, pgf_radius=rpgfb)
                   DO iset = 1, nseta
                   DO ipgf = 1, npgfa(iset)
                   DO ishell = 1, nshella(iset)
@@ -919,10 +973,12 @@ CONTAINS
                         lb = lshellb(jshell, jset) + la
                         lgrid_level = gaussian_gridlevel(pw_env%gridlevel_info, zetp)
                         IF (lgrid_level == igrid_level) THEN
-                           ! density (scale is at most 2)
-                           maxradius = MAX(maxradius, exp_radius(lb, zetp, eps_rho, 2.0_dp, rlow=maxradius))
+                           ! density, with the radius of the task list at every distance of the two atoms
+                           maxradius = product_radius_all_distances(la, zeta(ipgf, iset), lshellb(jshell, jset), &
+                                                                    zetb(jpgf, jset), rpgfa(ipgf, iset) + rpgfb(jpgf, jset), &
+                                                                    eps_product, maxradius)
                            ! tau, properties?
-                           maxradius = MAX(maxradius, exp_radius(lb + 1, zetp, eps_rho, 2.0_dp, rlow=maxradius))
+                           maxradius = MAX(maxradius, exp_radius(lb + 1, zetp, eps_product, 2.0_dp, rlow=maxradius))
                            ! potential
                            maxradius = MAX(maxradius, exp_radius(lb, zetp, eps_gvg, 2.0_dp, rlow=maxradius))
                            ! forces
@@ -946,6 +1002,48 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE compute_max_radius
+
+! **************************************************************************************************
+!> \brief Largest radius that the task list computes with exp_radius_very_extended for the product of
+!>        two primitive Gaussians, over all distances of the two atoms up to max_dab
+!> \param la angular momentum of the primitive Gaussian at atom a
+!> \param zeta exponent of the primitive Gaussian at atom a
+!> \param lb angular momentum of the primitive Gaussian at atom b
+!> \param zetb exponent of the primitive Gaussian at atom b
+!> \param max_dab largest distance of the two atoms for which the task list maps the product
+!> \param eps threshold of the density
+!> \param rlow radius returned if it is larger
+!> \return radius
+!> \note On an interval [dab_0, dab_1] of the distance, the polynomial of exp_radius_very_extended has its
+!>       largest coefficients at dab_1 and the prefactor EXP(-zeta*zetb/(zeta + zetb)*dab**2) is largest at
+!>       dab_0, so the radius with both is an upper bound on the whole interval.
+! **************************************************************************************************
+   FUNCTION product_radius_all_distances(la, zeta, lb, zetb, max_dab, eps, rlow) RESULT(radius)
+      INTEGER, INTENT(IN)                                :: la
+      REAL(KIND=dp), INTENT(IN)                          :: zeta
+      INTEGER, INTENT(IN)                                :: lb
+      REAL(KIND=dp), INTENT(IN)                          :: zetb, max_dab, eps, rlow
+      REAL(KIND=dp)                                      :: radius
+
+      INTEGER, PARAMETER                                 :: ndab = 50
+
+      INTEGER                                            :: idab
+      REAL(KIND=dp)                                      :: dab_0, dab_1, zetp
+      REAL(KIND=dp), DIMENSION(3)                        :: ra, rb
+
+      zetp = zeta + zetb
+      ra = 0.0_dp
+      radius = rlow
+      DO idab = 1, ndab
+         dab_0 = max_dab*REAL(idab - 1, KIND=dp)/REAL(ndab, KIND=dp)
+         dab_1 = max_dab*REAL(idab, KIND=dp)/REAL(ndab, KIND=dp)
+         rb = [0.0_dp, 0.0_dp, dab_1]
+         radius = MAX(radius, exp_radius_very_extended(la, la, lb, lb, ra=ra, rb=rb, rp=zetb/zetp*rb, zetp=zetp, &
+                                                       eps=eps, prefactor=EXP(-zeta*zetb/zetp*dab_0**2), &
+                                                       cutoff=1.0_dp))
+      END DO
+
+   END FUNCTION product_radius_all_distances
 
 ! **************************************************************************************************
 !> \brief Initialize the super-reference grid for Tuckerman or xc

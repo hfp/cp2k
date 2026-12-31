@@ -323,8 +323,7 @@ CONTAINS
                   CALL dbcsr_create(matrix=p_xyz(1)%matrix, &
                                     name="p_xyz", &
                                     dist=dbcsr_dist, matrix_type=dbcsr_type_antisymmetric, &
-                                    row_blk_size=row_blk_sizes, col_blk_size=row_blk_sizes, &
-                                    mutable_work=.TRUE.)
+                                    row_blk_size=row_blk_sizes, col_blk_size=row_blk_sizes)
                   CALL cp_dbcsr_alloc_block_from_nbl(p_xyz(1)%matrix, sab_orb)
                   CALL dbcsr_set(p_xyz(1)%matrix, 0.0_dp)
                   DO i = 2, 3
@@ -578,11 +577,9 @@ CONTAINS
                                                             lrow, nao, newdim, nmo, nspin, re
       LOGICAL                                            :: double_col, double_row
       REAL(KIND=dp)                                      :: alpha, max_alpha
-      TYPE(cp_fm_struct_type), POINTER                   :: newstruct, newstruct1, tmp_fm_struct
+      TYPE(cp_fm_struct_type), POINTER                   :: newstruct, newstruct1
       TYPE(cp_fm_type)                                   :: work, work1, work2
       TYPE(cp_fm_type), DIMENSION(:), POINTER            :: mos_new
-
-      NULLIFY (tmp_fm_struct)
 
       CALL timeset(routineN, handle)
 
@@ -625,14 +622,9 @@ CONTAINS
 
          CALL cp_fm_release(work)
 
-         CALL cp_fm_struct_create(tmp_fm_struct, nrow_global=nmo, ncol_global=nmo, &
-                                  para_env=delta_mos(re)%matrix_struct%para_env, &
-                                  context=delta_mos(re)%matrix_struct%context)
-         CALL cp_fm_struct_double(newstruct1, &
-                                  tmp_fm_struct, &
-                                  delta_mos(re)%matrix_struct%context, &
-                                  double_col, &
-                                  double_row)
+         ! same distribution of the columns as work1, the blocks of a square matrix can be smaller
+         CALL cp_fm_struct_create(newstruct1, template_fmstruct=newstruct, nrow_global=nmo, &
+                                  square_blocks=.FALSE.)
 
          CALL cp_fm_create(work, matrix_struct=newstruct1)
          CALL cp_fm_create(work2, matrix_struct=newstruct1)
@@ -655,7 +647,6 @@ CONTAINS
          CALL cp_fm_release(work)
          CALL cp_fm_release(work1)
          CALL cp_fm_release(work2)
-         CALL cp_fm_struct_release(tmp_fm_struct)
          CALL cp_fm_struct_release(newstruct)
          CALL cp_fm_struct_release(newstruct1)
 
@@ -1414,6 +1405,15 @@ CONTAINS
                field_results(k, :) = CMPLX(delta_vec(k), 0.0, KIND=dp)
             END DO
          ELSE
+            ! FT[E - E(0)] treats E as on before the first time; a GAUSSIAN traced past T0 = 5 SIGMA passes (E(0)/E_max 3.7e-6)
+            IF (MAXVAL(ABS(fields(:, 1))) > 1.0E-5_dp*MAXVAL(ABS(fields))) THEN
+               CALL cp_warn(__LOCATION__, &
+                            "The DFT%EFIELD is on at the first time of the moments trace (above 1e-5 of its "// &
+                            "largest value there), or the trace ends before the field's peak. "// &
+                            "PRINT%POLARIZABILITY divides by the transform of the field minus that first value "// &
+                            "and is then unreliable. Start the field from zero, for example with GAUSSIAN_ENV%T0 "// &
+                            "of at least five SIGMA, and raise MOTION%MD%STEPS past its peak.")
+            END IF
             ! Do explicit FT
             CALL multi_fft(times, fields, field_results, &
                            damping_opt=damping, t0_opt=t0, subtract_initial_opt=.TRUE.)

@@ -140,7 +140,8 @@ OPTIONS:
                           Default = native
   --gpu-ver               Select the target GPU architecture for compiling.
                           Available options are: K20X, K40, K80, P100, V100,
-                          A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250, and no.
+                          A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250, Mi300,
+                          and no.
                           This option determines the value of nvcc -arch flag.
                           Default = no
   --libint-lmax           Maximum supported angular momentum by libint if the
@@ -218,7 +219,8 @@ Specific options of --with-PKG:
                           Default = system
   --with-cmake            CMake utilities.
                           Default = install
-  --with-ninja            Ninja utilities.
+  --with-ninja            Ninja build system, which is required by build_cp2k.sh
+                          on Linux.
                           Default = install
   --with-openmpi          Use OpenMPI library for parallel versions of
                           newly installed dependencies and CP2K.
@@ -259,10 +261,10 @@ Specific options of --with-PKG:
                           support also enables libtorch and installs Skala.
                           Default = no
   --with-skala-ftorch     Enable Skala neural network density functional
-                          via ftorch. This also installs Skala and libtorch. 
+                          via ftorch. This also installs Skala and libtorch.
                           Use either this option or --with-gauxc, not both.
-                          Default = no 
-  --with-eigen            Enable Eigen3; required by libint and SIRIUS.
+                          Default = no
+  --with-eigen            Enable Eigen; required by libint, LibFCI and SIRIUS.
                           Default = no
   --with-libint           Enable libint for two-body molecular integrals in
                           Hartree-Fock and hybrid functional calculations.
@@ -297,6 +299,9 @@ Specific options of --with-PKG:
                           This does not include other DeepModeling utilities
                           like DP-GEN or dpdata.
                           Default = no
+  --with-prokyon          Enable interface to Prokyon library for on-the-fly
+                          machine learning of interatomic potentials.
+                          Default = install
   --with-gsl              Enable the GNU scientific library (GSL).
                           This package is required for PLUMED and SIRIUS.
                           Default = install
@@ -367,7 +372,7 @@ Specific options of --with-PKG:
   --with-cusolvermp       NVIDIA cusolverMp: CUDA library for distributed dense
                           linear algebra.
                           Default = no
-  --with-libgint          Enable the use of libGint for the calculation of the 
+  --with-libgint          Enable the use of libGint for the calculation of the
                           Hartree-Fock exchange on (nvidia) GPUs.
                           Default = no
 
@@ -432,7 +437,7 @@ math_list="mkl acml openblas"
 lib_list="fftw eigen libint libxc gauxc libxsmm libxs libxstream cosma scalapack
           elpa dbcsr cusolvermp plumed spfft spla gsl spglib hdf5 libvdwxc sirius
           libvori libtorch deepmd ace dftd4 tblite pugixml libsmeagol fmt trexio
-          libfci greenx gmp mcl libgint skala_ftorch libwignernj"
+          libfci greenx gmp mcl libgint skala_ftorch libwignernj prokyon"
 package_list="${tool_list} ${mpi_list} ${math_list} ${lib_list}"
 # ------------------------------------------------------------------------
 
@@ -476,12 +481,13 @@ with_libvori="__INSTALL__"
 with_skala_ftorch="__DONTUSE__"
 with_libwignernj="__INSTALL__"
 with_libtorch="__DONTUSE__"
-with_ninja="__DONTUSE__"
+with_ninja="__INSTALL__"
 with_dftd4="__DONTUSE__"
 with_tblite="__INSTALL__"
 with_libsmeagol="__DONTUSE__"
 with_mcl="__DONTUSE__"
 with_libgint="__DONTUSE__"
+with_prokyon="__INSTALL__"
 # the math and mpi libraries are chosen by their respective modes.
 # default math library settings, MATH_MODE picks the math library
 # to use, and with_* defines the default method of installation if it
@@ -674,13 +680,13 @@ Otherwise use option no."
     --gpu-ver=*)
       user_input="${1#*=}"
       case "${user_input}" in
-        K20X | K40 | K80 | P100 | V100 | A100 | H100 | B200 | GB10 | A40 | Mi50 | Mi100 | Mi250 | no)
+        K20X | K40 | K80 | P100 | V100 | A100 | H100 | B200 | GB10 | A40 | Mi50 | Mi100 | Mi250 | Mi300 | no)
           export GPUVER="${user_input}"
           ;;
         *)
           echo "ERROR: Invalid value for --gpu-ver found."
           echo "Currently only one of the following options is supported:
-            K20X, K40, K80, P100, V100, A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250.
+            K20X, K40, K80, P100, V100, A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250, Mi300.
 Otherwise use option no."
           exit 1
           ;;
@@ -858,6 +864,9 @@ Otherwise use option no."
       ;;
     --with-ace*)
       with_ace=$(read_with "${1}")
+      ;;
+    --with-prokyon*)
+      with_prokyon=$(read_with "${1}")
       ;;
     --with-plumed*)
       with_plumed=$(read_with "${1}")
@@ -1183,7 +1192,7 @@ elif [ "${with_sirius}" = "__DONTUSE__" ]; then
   [ "${GPUVER}" = "no" ] && with_spla="__DONTUSE__"
 fi
 
-if [ "${with_libint}" = "__INSTALL__" ]; then
+if [ "${with_libint}" = "__INSTALL__" ] || [ "${with_libfci}" = "__INSTALL__" ]; then
   [ "${with_eigen}" = "__DONTUSE__" ] && with_eigen="__INSTALL__"
 fi
 
@@ -1293,13 +1302,16 @@ case ${GPUVER} in
   Mi250)
     export ARCH_NUM="gfx90a"
     ;;
+  Mi300)
+    export ARCH_NUM="gfx942"
+    ;;
   no)
     export ARCH_NUM="no"
     ;;
   *)
     echo "ERROR: Invalid value for --gpu-ver found."
     echo "Currently only one of the following options is supported:
-      K20X, K40, K80, P100, V100, A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250.
+      K20X, K40, K80, P100, V100, A100, H100, B200, GB10, A40, Mi50, Mi100, Mi250, Mi300.
 Otherwise use option no."
     exit 1
     ;;
@@ -1640,6 +1652,14 @@ watch out for the --preset option; with --target-cpu=native used here, it's
 strongly recommended to specify a corresponding "native-*" preset based on the
 compiler and architecture should be specified.
 EOF
+  if [ "${with_ninja}" = "__DONTUSE__" ] && ! command -v ninja > /dev/null 2>&1; then
+    cat << EOF
+
+Note: build_cp2k.sh requires Ninja, which was not found. Either re-run this
+script without --with-ninja=no or install Ninja with the package manager of
+your system (e.g. package ninja-build).
+EOF
+  fi
 fi
 
 #EOF

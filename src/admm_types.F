@@ -18,7 +18,8 @@ MODULE admm_types
    USE bibliography,                    ONLY: Guidon2010,&
                                               cite_reference
    USE cp_blacs_env,                    ONLY: cp_blacs_env_type
-   USE cp_control_types,                ONLY: admm_control_type
+   USE cp_control_types,                ONLY: admm_control_type,&
+                                              dft_control_type
    USE cp_dbcsr_api,                    ONLY: dbcsr_p_type
    USE cp_dbcsr_operations,             ONLY: dbcsr_deallocate_matrix_set
    USE cp_fm_struct,                    ONLY: cp_fm_struct_create,&
@@ -63,6 +64,7 @@ MODULE admm_types
 
    IMPLICIT NONE
    PRIVATE
+   PUBLIC :: admm_xc_factors, check_admm_response
    PUBLIC :: admm_env_create, admm_env_release, admm_type, admm_gapw_r3d_rs_type, set_admm_env, &
              get_admm_env
 
@@ -93,10 +95,9 @@ MODULE admm_types
 ! **************************************************************************************************
 !> \brief stores some data used in wavefunction fitting
 !> \param S overlap matrix for auxiliary fit basis set
-!> \param P overlap matrix for mixed aux_fit/orb basis set
-!> \param A contains inv(S)*P
-!> \param B contains transpose(P)*inv(S)*P = transpose(P)*A
-!> \param lambda contains transpose(mo_coeff_aux_fit)*B*mo_coeff_aux_fit
+!> \param Q overlap matrix for mixed aux_fit/orb basis set
+!> \param A contains inv(S)*Q
+!> \param lambda contains the overlap of the projected orbitals
 !> \param lambda_inv_sqrt contains inv(SQRT(lambda))
 !> \param R contains eigenvectors of lambda
 !> \param work_aux_aux temporary matrix
@@ -123,18 +124,13 @@ MODULE admm_types
                                                   S => Null(), &
                                                   Q => Null(), &
                                                   A => Null(), &
-                                                  B => Null(), &
                                                   work_orb_orb => Null(), &
                                                   work_orb_orb2 => Null(), &
-                                                  work_orb_orb3 => Null(), &
                                                   work_aux_orb => Null(), &
                                                   work_aux_orb2 => Null(), &
-                                                  work_aux_orb3 => Null(), &
                                                   work_aux_aux => Null(), &
                                                   work_aux_aux2 => Null(), &
-                                                  work_aux_aux3 => Null(), &
-                                                  work_aux_aux4 => Null(), &
-                                                  work_aux_aux5 => Null()
+                                                  work_aux_aux3 => Null()
 
       TYPE(cp_fm_type), DIMENSION(:), &
          POINTER                                :: lambda => Null(), &
@@ -155,9 +151,7 @@ MODULE admm_types
                                                    M => Null(), &
                                                    M_purify => Null(), &
                                                    P_to_be_purified => Null(), &
-                                                   lambda_inv2 => Null(), &
                                                    C_hat => Null(), &
-                                                   P_tilde => Null(), &
                                                    ks_to_be_merged => Null(), &
                                                    scf_work_aux_fit => Null()
       TYPE(eigvals_p_type), DIMENSION(:), &
@@ -202,6 +196,33 @@ MODULE admm_types
    END TYPE admm_type
 
 CONTAINS
+
+! **************************************************************************************************
+!> \brief Spin factors for explicit derivatives of the auxiliary exchange correction.
+!> \param admm_env ADMM environment
+!> \return Factors for the two spin channels
+! **************************************************************************************************
+   PURE FUNCTION admm_xc_factors(admm_env) RESULT(factors)
+      TYPE(admm_type), INTENT(IN)                        :: admm_env
+      REAL(KIND=dp), DIMENSION(2)                        :: factors
+
+      factors = 1.0_dp
+      IF (admm_env%do_admms) factors = admm_env%gsi(1:2)**(2.0_dp/3.0_dp)
+      IF (admm_env%do_admmp) factors = admm_env%gsi(1:2)**2
+   END FUNCTION admm_xc_factors
+
+! **************************************************************************************************
+!> \brief Response derivatives do not include the spin-dependent ADMM normalization terms.
+!> \param dft_control ground-state DFT settings
+! **************************************************************************************************
+   SUBROUTINE check_admm_response(dft_control)
+      TYPE(dft_control_type), INTENT(IN)                 :: dft_control
+
+      IF (.NOT. dft_control%do_admm .OR. dft_control%nspins /= 2) RETURN
+      IF (dft_control%admm_control%scaling_model == do_admm_exch_scaling_merlot) THEN
+         CPABORT("Response forces and stress are not implemented for UKS ADMMS/ADMMP")
+      END IF
+   END SUBROUTINE check_admm_response
 
 ! **************************************************************************************************
 !> \brief creates ADMM environment, initializes the basic types
@@ -261,32 +282,25 @@ CONTAINS
                                ncol_global=nao_orb, &
                                para_env=para_env)
 
-      NULLIFY (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, admm_env%B, &
-               admm_env%work_orb_orb, admm_env%work_orb_orb2, admm_env%work_orb_orb3, &
-               admm_env%work_aux_orb, admm_env%work_aux_orb2, admm_env%work_aux_orb3, &
-               admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3, &
-               admm_env%work_aux_aux4, admm_env%work_aux_aux5)
-      ALLOCATE (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, admm_env%B, &
-                admm_env%work_orb_orb, admm_env%work_orb_orb2, admm_env%work_orb_orb3, &
-                admm_env%work_aux_orb, admm_env%work_aux_orb2, admm_env%work_aux_orb3, &
-                admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3, &
-                admm_env%work_aux_aux4, admm_env%work_aux_aux5)
+      NULLIFY (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, &
+               admm_env%work_orb_orb, admm_env%work_orb_orb2, &
+               admm_env%work_aux_orb, admm_env%work_aux_orb2, &
+               admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3)
+      ALLOCATE (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, &
+                admm_env%work_orb_orb, admm_env%work_orb_orb2, &
+                admm_env%work_aux_orb, admm_env%work_aux_orb2, &
+                admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3)
       CALL cp_fm_create(admm_env%S, fm_struct_aux_aux, name="aux_fit_overlap")
       CALL cp_fm_create(admm_env%S_inv, fm_struct_aux_aux, name="aux_fit_overlap_inv")
       CALL cp_fm_create(admm_env%Q, fm_struct_aux_orb, name="mixed_overlap")
       CALL cp_fm_create(admm_env%A, fm_struct_aux_orb, name="work_A")
-      CALL cp_fm_create(admm_env%B, fm_struct_orb_orb, name="work_B")
       CALL cp_fm_create(admm_env%work_orb_orb, fm_struct_orb_orb, name="work_orb_orb")
       CALL cp_fm_create(admm_env%work_orb_orb2, fm_struct_orb_orb, name="work_orb_orb")
-      CALL cp_fm_create(admm_env%work_orb_orb3, fm_struct_orb_orb, name="work_orb_orb3")
       CALL cp_fm_create(admm_env%work_aux_orb, fm_struct_aux_orb, name="work_aux_orb")
       CALL cp_fm_create(admm_env%work_aux_orb2, fm_struct_aux_orb, name="work_aux_orb2")
-      CALL cp_fm_create(admm_env%work_aux_orb3, fm_struct_aux_orb, name="work_aux_orb3")
       CALL cp_fm_create(admm_env%work_aux_aux, fm_struct_aux_aux, name="work_aux_aux")
       CALL cp_fm_create(admm_env%work_aux_aux2, fm_struct_aux_aux, name="work_aux_aux2")
       CALL cp_fm_create(admm_env%work_aux_aux3, fm_struct_aux_aux, name="work_aux_aux3")
-      CALL cp_fm_create(admm_env%work_aux_aux4, fm_struct_aux_aux, name="work_aux_aux4")
-      CALL cp_fm_create(admm_env%work_aux_aux5, fm_struct_aux_aux, name="work_aux_aux5")
 
       ALLOCATE (admm_env%lambda_inv(nspins))
       ALLOCATE (admm_env%lambda(nspins))
@@ -309,9 +323,7 @@ CONTAINS
       ALLOCATE (admm_env%mo_derivs_tmp(nspins))
       ALLOCATE (admm_env%H_corr(nspins))
       ALLOCATE (admm_env%ks_to_be_merged(nspins))
-      ALLOCATE (admm_env%lambda_inv2(nspins))
       ALLOCATE (admm_env%C_hat(nspins))
-      ALLOCATE (admm_env%P_tilde(nspins))
 
       DO ispin = 1, nspins
          CALL get_mo_set(mos(ispin), mo_coeff=mo_coeff, nmo=nmo)
@@ -350,9 +362,7 @@ CONTAINS
          CALL cp_fm_create(admm_env%work_aux_nmo(ispin), fm_struct_aux_nmo, name="work_aux_nmo")
          CALL cp_fm_create(admm_env%work_aux_nmo2(ispin), fm_struct_aux_nmo, name="work_aux_nmo2")
          CALL cp_fm_create(admm_env%mo_derivs_tmp(ispin), fm_struct_orb_nmo, name="mo_derivs_tmp")
-         CALL cp_fm_create(admm_env%lambda_inv2(ispin), fm_struct_nmo_nmo, name="lambda_inv2")
          CALL cp_fm_create(admm_env%C_hat(ispin), fm_struct_aux_nmo, name="C_hat")
-         CALL cp_fm_create(admm_env%P_tilde(ispin), fm_struct_aux_aux, name="P_tilde")
          CALL cp_fm_create(admm_env%ks_to_be_merged(ispin), fm_struct_orb_orb, name="KS_to_be_merged")
 
          ALLOCATE (admm_env%eigvals_lambda(ispin)%eigvals)
@@ -438,29 +448,21 @@ CONTAINS
       CALL cp_fm_release(admm_env%S_inv)
       CALL cp_fm_release(admm_env%Q)
       CALL cp_fm_release(admm_env%A)
-      CALL cp_fm_release(admm_env%B)
       CALL cp_fm_release(admm_env%work_orb_orb)
       CALL cp_fm_release(admm_env%work_orb_orb2)
-      CALL cp_fm_release(admm_env%work_orb_orb3)
       CALL cp_fm_release(admm_env%work_aux_aux)
       CALL cp_fm_release(admm_env%work_aux_aux2)
       CALL cp_fm_release(admm_env%work_aux_aux3)
-      CALL cp_fm_release(admm_env%work_aux_aux4)
-      CALL cp_fm_release(admm_env%work_aux_aux5)
       CALL cp_fm_release(admm_env%work_aux_orb)
       CALL cp_fm_release(admm_env%work_aux_orb2)
-      CALL cp_fm_release(admm_env%work_aux_orb3)
-      DEALLOCATE (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, admm_env%B, &
-                  admm_env%work_orb_orb, admm_env%work_orb_orb2, admm_env%work_orb_orb3, &
-                  admm_env%work_aux_orb, admm_env%work_aux_orb2, admm_env%work_aux_orb3, &
-                  admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3, &
-                  admm_env%work_aux_aux4, admm_env%work_aux_aux5)
+      DEALLOCATE (admm_env%S, admm_env%S_inv, admm_env%Q, admm_env%A, &
+                  admm_env%work_orb_orb, admm_env%work_orb_orb2, &
+                  admm_env%work_aux_orb, admm_env%work_aux_orb2, &
+                  admm_env%work_aux_aux, admm_env%work_aux_aux2, admm_env%work_aux_aux3)
       CALL cp_fm_release(admm_env%lambda)
       CALL cp_fm_release(admm_env%lambda_inv)
       CALL cp_fm_release(admm_env%lambda_inv_sqrt)
-      CALL cp_fm_release(admm_env%lambda_inv2)
       CALL cp_fm_release(admm_env%C_hat)
-      CALL cp_fm_release(admm_env%P_tilde)
       CALL cp_fm_release(admm_env%R)
       CALL cp_fm_release(admm_env%R_purify)
       CALL cp_fm_release(admm_env%H)
@@ -477,7 +479,6 @@ CONTAINS
       CALL cp_fm_release(admm_env%work_aux_nmo2)
       CALL cp_fm_release(admm_env%mo_derivs_tmp)
       CALL cp_fm_release(admm_env%ks_to_be_merged)
-      CALL cp_fm_release(admm_env%lambda_inv2)
       DO ispin = 1, SIZE(admm_env%eigvals_lambda)
          DEALLOCATE (admm_env%eigvals_lambda(ispin)%eigvals%data)
          DEALLOCATE (admm_env%eigvals_P_to_be_purified(ispin)%eigvals%data)

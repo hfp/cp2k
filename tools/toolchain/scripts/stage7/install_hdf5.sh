@@ -6,8 +6,8 @@
 [ "${BASH_SOURCE[0]}" ] && SCRIPT_NAME="${BASH_SOURCE[0]}" || SCRIPT_NAME=$0
 SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_NAME")/.." && pwd -P)"
 
-hdf5_ver="2.3.0"
-hdf5_sha256="cd462ef0578927ae75f9e010a806b0dd28f19152db2abf6919cb94f9d5b9b8b0"
+hdf5_ver="2.3.1"
+hdf5_sha256="83775fe2e37f50d49ad4b18a60a86158fe2641b2473cb209206f8da042aa86bc"
 
 source "${SCRIPT_DIR}"/common_vars.sh
 source "${SCRIPT_DIR}"/tool_kit.sh
@@ -60,19 +60,21 @@ case "$with_hdf5" in
   *)
     echo "==================== Linking HDF5 to user paths ===================="
     pkg_install_dir="${with_hdf5}"
-    HDF5_LIBDIR="${pkg_install_dir}/lib"
-    [ -d "${pkg_install_dir}/lib64" ] && HDF5_LIBDIR="${pkg_install_dir}/lib64"
-    check_dir "${HDF5_LIBDIR}"
     check_dir "${pkg_install_dir}/include"
     ;;
 esac
 if [ "${with_hdf5}" != "__DONTUSE__" ]; then
   if [ "${with_hdf5}" != "__SYSTEM__" ]; then
+    HDF5_LIBDIR="${pkg_install_dir}/lib"
+    if compgen -G "${pkg_install_dir}/lib64/libhdf5.*" > /dev/null; then
+      HDF5_LIBDIR="${pkg_install_dir}/lib64"
+    fi
+    check_dir "${HDF5_LIBDIR}"
     cat << EOF > "${BUILDDIR}/setup_hdf5"
-prepend_path LD_LIBRARY_PATH "${pkg_install_dir}/lib"
-prepend_path LD_RUN_PATH "${pkg_install_dir}/lib"
-prepend_path LIBRARY_PATH "${pkg_install_dir}/lib"
-prepend_path PKG_CONFIG_PATH "${pkg_install_dir}/lib/pkgconfig"
+prepend_path LD_LIBRARY_PATH "${HDF5_LIBDIR}"
+prepend_path LD_RUN_PATH "${HDF5_LIBDIR}"
+prepend_path LIBRARY_PATH "${HDF5_LIBDIR}"
+prepend_path PKG_CONFIG_PATH "${HDF5_LIBDIR}/pkgconfig"
 prepend_path CMAKE_PREFIX_PATH "${pkg_install_dir}"
 EOF
   fi

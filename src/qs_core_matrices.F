@@ -74,21 +74,19 @@ MODULE qs_core_matrices
    USE core_ppl,                        ONLY: build_core_ppl
    USE core_ppnl,                       ONLY: build_core_ppnl
    USE cp_control_types,                ONLY: dft_control_type
-   USE cp_dbcsr_api,                    ONLY: dbcsr_add,&
-                                              dbcsr_iterator_blocks_left,&
-                                              dbcsr_iterator_next_block,&
-                                              dbcsr_iterator_start,&
-                                              dbcsr_iterator_stop,&
-                                              dbcsr_iterator_type,&
-                                              dbcsr_p_type,&
-                                              dbcsr_type
+   USE cp_dbcsr_api,                    ONLY: &
+        dbcsr_add, dbcsr_filter, dbcsr_iterator_blocks_left, dbcsr_iterator_next_block, &
+        dbcsr_iterator_start, dbcsr_iterator_stop, dbcsr_iterator_type, dbcsr_p_type, dbcsr_type
    USE cp_log_handling,                 ONLY: cp_get_default_logger,&
                                               cp_logger_get_default_unit_nr,&
                                               cp_logger_type
    USE ec_env_types,                    ONLY: energy_correction_type
    USE input_constants,                 ONLY: do_ppl_analytic,&
+                                              do_ppl_grid,&
+                                              rel_dkh,&
                                               rel_none,&
-                                              rel_trans_atom
+                                              rel_x2c,&
+                                              rel_zora
    USE kinds,                           ONLY: default_string_length,&
                                               dp
    USE kpoint_types,                    ONLY: get_kpoint_info,&
@@ -110,6 +108,7 @@ MODULE qs_core_matrices
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE virial_methods,                  ONLY: one_third_sum_diag
    USE virial_types,                    ONLY: virial_type
+   USE x2c_relativistic_hamiltonian,    ONLY: add_x2c_correction_to_kinetic_matrix
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -258,6 +257,10 @@ CONTAINS
       ! virial
       CALL get_qs_env(qs_env=qs_env, virial=virial)
       use_virial = virial%pv_availability .AND. (.NOT. virial%pv_numer)
+      IF (use_virial .AND. dft_control%qs_control%do_ppl_method == do_ppl_grid) THEN
+         CPWARN("CORE_PPL GRID does not support analytical stress. Using ANALYTIC instead.")
+         dft_control%qs_control%do_ppl_method = do_ppl_analytic
+      END IF
       ! lri/gpw
       use_lrigpw = .FALSE.
 
@@ -341,7 +344,7 @@ CONTAINS
                                    virial, calculate_forces, use_virial, nder, &
                                    qs_kind_set, atomic_kind_set, particle_set, &
                                    sab_orb, sac_ppl, nimages, cell_to_index, my_basis_type, &
-                                   deltaR=deltaR, atcore=atcore)
+                                   deltaR=deltaR, atcore=atcore, cache=qs_env%ecp_projections, rules=qs_env%ecp_rules)
                IF (debfor) THEN
                   fodeb(1:3) = force(1)%gth_ppl(1:3, 1) - fodeb(1:3)
                   CALL para_env%sum(fodeb)
@@ -517,6 +520,12 @@ CONTAINS
                                    sab_nl=sab_nl, calculate_forces=calculate_forces, &
                                    matrixkp_p=matrix_p, ext_kpoints=ext_kpoints, &
                                    nderivative=nderivative, eps_filter=eps_filter)
+      ELSE IF (qs_env%rel_control%rel_method == rel_x2c) THEN
+         ! X2C adds its correction to every block of sab_nl: filtered after the correction below
+         CALL build_kinetic_matrix(ks_env, matrixkp_t=matrixkp_t, matrix_t=matrix_t, &
+                                   matrix_name=matrix_name, basis_type=my_basis_type, &
+                                   sab_nl=sab_nl, calculate_forces=calculate_forces, &
+                                   matrixkp_p=matrix_p, nderivative=nderivative)
       ELSE
          CALL build_kinetic_matrix(ks_env, matrixkp_t=matrixkp_t, matrix_t=matrix_t, &
                                    matrix_name=matrix_name, basis_type=my_basis_type, &
@@ -537,41 +546,56 @@ CONTAINS
             'STRESS| P*dT', one_third_sum_diag(stdeb), det_3x3(stdeb)
       END IF
 
+      ! scalar-relativistic correction of the kinetic energy; for forces matrix_p(1, :) is still
+      ! the density matrix summed over the spins
+      SELECT CASE (qs_env%rel_control%rel_method)
+      CASE (rel_none)
+      CASE (rel_dkh, rel_zora)
+         ! on-site blocks of every atom from the free atom
+         CALL get_qs_env(qs_env=qs_env, qs_kind_set=qs_kind_set, atomic_kind_set=atomic_kind_set)
+         IF (ext_kp) THEN
+            ic = ext_kpoints%cell_to_index(0, 0, 0)
+         ELSE
+            nimages = dft_control%nimages
+            IF (nimages == 1) THEN
+               ic = 1
+            ELSE
+               CALL get_ks_env(ks_env=ks_env, kpoints=kpoints)
+               CALL get_kpoint_info(kpoint=kpoints, cell_to_index=cell_to_index)
+               ic = cell_to_index(0, 0, 0)
+            END IF
+         END IF
+         IF (my_basis_type /= "ORB") THEN
+            CPABORT("Basis mismatch for relativistic correction")
+         END IF
+         IF (PRESENT(matrixkp_t)) THEN
+            CALL build_atomic_relmat(matrixkp_t(1, ic)%matrix, atomic_kind_set, qs_kind_set)
+         ELSE IF (PRESENT(matrix_t)) THEN
+            CALL build_atomic_relmat(matrix_t(1)%matrix, atomic_kind_set, qs_kind_set)
+         END IF
+      CASE (rel_x2c)
+         ! X2C of the whole system
+         IF (ext_kp .OR. my_basis_type /= "ORB" .OR. .NOT. PRESENT(matrixkp_t)) THEN
+            CPABORT("X2C needs the kinetic energy matrix of the orbital basis")
+         END IF
+         IF (calculate_forces) THEN
+            CALL add_x2c_correction_to_kinetic_matrix(qs_env, matrixkp_t(1, :), sab_nl, matrix_p)
+         ELSE
+            CALL add_x2c_correction_to_kinetic_matrix(qs_env, matrixkp_t(1, :), sab_nl)
+         END IF
+         IF (PRESENT(eps_filter)) THEN
+            DO img = 1, dft_control%nimages
+               CALL dbcsr_filter(matrixkp_t(1, img)%matrix, eps_filter)
+            END DO
+         END IF
+      END SELECT
+
       IF (calculate_forces) THEN
          IF (SIZE(matrix_p, 1) == 2) THEN
             DO img = 1, SIZE(matrix_p, 2)
                CALL dbcsr_add(matrix_p(1, img)%matrix, matrix_p(2, img)%matrix, &
                               alpha_scalar=1.0_dp, beta_scalar=-1.0_dp)
             END DO
-         END IF
-      END IF
-
-      ! relativistic atomic correction to kinetic energy
-      IF (qs_env%rel_control%rel_method /= rel_none) THEN
-         IF (qs_env%rel_control%rel_transformation == rel_trans_atom) THEN
-            CALL get_qs_env(qs_env=qs_env, qs_kind_set=qs_kind_set, atomic_kind_set=atomic_kind_set)
-            IF (ext_kp) THEN
-               ic = ext_kpoints%cell_to_index(0, 0, 0)
-            ELSE
-               nimages = dft_control%nimages
-               IF (nimages == 1) THEN
-                  ic = 1
-               ELSE
-                  CALL get_ks_env(ks_env=ks_env, kpoints=kpoints)
-                  CALL get_kpoint_info(kpoint=kpoints, cell_to_index=cell_to_index)
-                  ic = cell_to_index(0, 0, 0)
-               END IF
-            END IF
-            IF (my_basis_type /= "ORB") THEN
-               CPABORT("Basis mismatch for relativistic correction")
-            END IF
-            IF (PRESENT(matrixkp_t)) THEN
-               CALL build_atomic_relmat(matrixkp_t(1, ic)%matrix, atomic_kind_set, qs_kind_set)
-            ELSE IF (PRESENT(matrix_t)) THEN
-               CALL build_atomic_relmat(matrix_t(1)%matrix, atomic_kind_set, qs_kind_set)
-            END IF
-         ELSE
-            CPABORT("Relativistic corrections of this type are currently not implemented")
          END IF
       END IF
 

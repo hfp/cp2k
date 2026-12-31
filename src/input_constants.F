@@ -236,12 +236,6 @@ MODULE input_constants
                                                eht_guess = 11, &
                                                external_density_guess = 12
 
-   ! Minimum tracking linear response SCF initialization modes
-   INTEGER, PARAMETER, PUBLIC               :: mtlr_initialization_unresolved = 0, &
-                                               mtlr_atomic_perturbations = 1, &
-                                               mtlr_reference_from_atomic = 2, &
-                                               mtlr_reference_from_restart = 3
-
    ! Projection formulas for the maximum overlap method
    INTEGER, PARAMETER, PUBLIC               :: momproj_norm = 0, &
                                                momproj_sum = 1
@@ -494,8 +488,7 @@ MODULE input_constants
                                                do_loc_direct = 3, &
                                                do_loc_l1_norm_sd = 4, &
                                                do_loc_scdm = 5, &
-                                               do_loc_gapo = 6, &
-                                               do_loc_cs = 7
+                                               do_loc_gapo = 6
 
    INTEGER, PARAMETER, PUBLIC               :: do_loc_cpo_atomic = 0, &
                                                do_loc_cpo_restart = 1, &
@@ -668,15 +661,10 @@ MODULE input_constants
    ! Input constants for relativistic calculations
    INTEGER, PARAMETER, PUBLIC               :: rel_none = 0, &
                                                rel_dkh = 1, &
-                                               rel_zora = 2
-   INTEGER, PARAMETER, PUBLIC               :: rel_zora_full = 100, &
-                                               rel_zora_mp = 101, &
+                                               rel_zora = 2, &
+                                               rel_x2c = 3
+   INTEGER, PARAMETER, PUBLIC               :: rel_zora_mp = 101, &
                                                rel_sczora_mp = 102
-   INTEGER, PARAMETER, PUBLIC               :: rel_trans_full = 0, &
-                                               rel_trans_molecule = 1, &
-                                               rel_trans_atom = 2
-   INTEGER, PARAMETER, PUBLIC               :: rel_pot_full = 0, &
-                                               rel_pot_erfc = 1
 
    INTEGER, PARAMETER, PUBLIC               :: do_add = 1, &
                                                do_remove = 2
@@ -1031,10 +1019,12 @@ MODULE input_constants
 
    INTEGER, PARAMETER, PUBLIC               :: rtp_method_tddft = 1, &
                                                rtp_method_bse = 2, &
-                                               rtp_method_bse_linearized = 3
+                                               rtp_method_bse_linearized = 3, &
+                                               rtp_method_sbe = 4
 
    INTEGER, PARAMETER, PUBLIC               :: rtp_bse_ham_ks = 1, &
-                                               rtp_bse_ham_gw = 2
+                                               rtp_bse_ham_gw = 2, &
+                                               rtp_bse_ham_ks_free = 3
 
    INTEGER, PARAMETER, PUBLIC               :: rtp_bse_kernel_ri_default = 0, &
                                                rtp_bse_kernel_ri_rs = 1, &
@@ -1051,6 +1041,11 @@ MODULE input_constants
                                                rtp_bse_screening_bare = 2, &
                                                rtp_bse_screening_alpha = 3, &
                                                rtp_bse_screening_none = 4
+
+   INTEGER, PARAMETER, PUBLIC               :: sbe_kpoints_mpack = 1, &
+                                               sbe_kpoints_kset = 2, &
+                                               sbe_kpoints_kset_mpack = 3, & ! binary OR
+                                               sbe_kpoints_general = 4
 
    ! how to solve polarizable force fields
    INTEGER, PARAMETER, PUBLIC               :: do_fist_pol_none = 1, &
@@ -1198,8 +1193,6 @@ MODULE input_constants
                                                kp_weights_W_auto = 11, &
                                                kp_weights_W_uniform = 12, &
                                                kp_weights_W_tailored = 13, &
-                                               gw_gf_mic = 14, &
-                                               gw_gf_gamma = 15, &
                                                soc_none = 16, &
                                                soc_lda = 17, &
                                                soc_pbe = 18, &
@@ -1207,15 +1200,17 @@ MODULE input_constants
                                                int_ldos_y = 20, &
                                                int_ldos_z = 21, &
                                                int_ldos_none = 22, &
-                                               tensor_small_cell_full_kp = 31, &
-                                               tensor_large_cell_Gamma = 32, &
+                                               tensor_kp = 31, &
+                                               tensor_Gamma = 32, &
                                                G0W0 = 35, &
                                                evGW0 = 36, &
                                                evGW = 37, &
                                                ri_rs_non_periodic = 38, &
-                                               ri_rs_large_cell_Gamma = 39, &
-                                               ri_rs_small_cell_full_kp = 41, &
-                                               tensor_static_cohsex = 40
+                                               ri_rs_Gamma = 39, &
+                                               ri_rs_kp = 41, &
+                                               tensor_Gamma_static_cohsex = 40, &
+                                               ri_rs_non_periodic_static_cohsex = 42, &
+                                               ri_rs_Gamma_static_cohsex = 43
 
    INTEGER, PARAMETER, PUBLIC               :: cohsex_off = 0, &
                                                cohsex_diagonal = 1, &
@@ -1253,7 +1248,7 @@ MODULE input_constants
 
    ! Active space external solvers
    INTEGER, PARAMETER, PUBLIC               :: no_solver = 200, &
-                                               qiskit_solver = 201, &
+                                               socket_solver = 201, &
                                                fci_solver = 202
 
    ! callgraph parameters
@@ -1362,7 +1357,9 @@ MODULE input_constants
    INTEGER, PARAMETER, PUBLIC               :: casci_canonical = 100, &
                                                wannier_projection = 101, &
                                                mao_projection = 102, &
-                                               manual_selection = 103
+                                               manual_selection = 103, &
+                                               avas_selection = 104, &
+                                               iao_projection = 105
    INTEGER, PARAMETER, PUBLIC               :: eri_method_full_gpw = 1, &
                                                eri_method_gpw_ht = 2
    INTEGER, PARAMETER, PUBLIC               :: eri_operator_coulomb = 1, &
@@ -1525,5 +1522,10 @@ MODULE input_constants
 
    INTEGER, PARAMETER, PUBLIC               :: smeagol_runtype_bulktransport = 0, &
                                                smeagol_runtype_emtransport = 1
+
+   ! DFT%SOC%METHOD: source of the spin-orbit matrices
+   INTEGER, PARAMETER, PUBLIC               :: soc_method_none = 0, &
+                                               soc_method_gth = 1, &
+                                               soc_method_x2c = 2
 
 END MODULE input_constants

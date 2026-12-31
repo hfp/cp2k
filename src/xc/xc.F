@@ -62,7 +62,8 @@ MODULE xc
                                   xc_derivative_type
    USE xc_derivatives, ONLY: xc_functionals_eval, &
                              xc_functionals_get_needs
-   USE skala_model_selection, ONLY: xc_section_uses_gauxc
+   USE skala_model_selection, ONLY: skala_functionals_kinetic_energy_density,&
+                                    xc_section_uses_gauxc
 #if defined(__LIBXC)
    USE xc_libxc, ONLY: libxc_set_backend
 #endif
@@ -108,6 +109,7 @@ CONTAINS
                                        lsd=lsd, &
                                        calc_potential=.FALSE.)
       res = (needs%tau_spin .OR. needs%tau)
+      IF (.NOT. res) res = skala_functionals_kinetic_energy_density(xc_fun_section)
 
    END FUNCTION xc_uses_kinetic_energy_density
 
@@ -463,6 +465,7 @@ CONTAINS
 !> \param compute_virial ...
 !> \param virial_xc ...
 !> \param exc_r the value of the xc functional in the real space
+!> \param exchange_virial_scale spin factors for the gradient virial of separable exchange
 !> \par History
 !>      JGH (13-Jun-2002): adaptation to new functionals
 !>      Fawzi (11.2002): drho_g(1:3)->drho_g
@@ -477,7 +480,7 @@ CONTAINS
 !>      energy should be kept consistent with xc_exc_calc
 ! **************************************************************************************************
    SUBROUTINE xc_vxc_pw_create(vxc_rho, vxc_tau, exc, rho_r, rho_g, tau, xc_section, weights, &
-                               pw_pool, compute_virial, virial_xc, exc_r)
+                               pw_pool, compute_virial, virial_xc, exc_r, exchange_virial_scale)
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: vxc_rho, vxc_tau
       REAL(KIND=dp), INTENT(OUT)                         :: exc
       TYPE(pw_r3d_rs_type), DIMENSION(:), POINTER        :: rho_r
@@ -489,6 +492,7 @@ CONTAINS
       LOGICAL                                            :: compute_virial
       REAL(KIND=dp), DIMENSION(3, 3), INTENT(OUT)        :: virial_xc
       TYPE(pw_r3d_rs_type), INTENT(INOUT), OPTIONAL      :: exc_r
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN), OPTIONAL  :: exchange_virial_scale
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'xc_vxc_pw_create'
       INTEGER, DIMENSION(2), PARAMETER :: &
@@ -502,6 +506,7 @@ CONTAINS
          has_laplace, has_rho, has_tau, lsd, use_virial
       REAL(KIND=dp)                                      :: density_smooth_cut_range, drho_cutoff, &
                                                             rho_cutoff
+      REAL(KIND=dp), DIMENSION(2)                        :: virial_scale
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: deriv_data, norm_drho, norm_drho_spin, &
                                                             rho, rhoa, rhob
       TYPE(pw_c1d_gs_type)                               :: tmp_g, vxc_g
@@ -529,6 +534,10 @@ CONTAINS
 
       use_virial = compute_virial
       virial_xc = 0.0_dp
+      ! The ADMM exchange correction is spin separable. Its potential must remain
+      ! unscaled for the subsequent derivative of the charge normalization.
+      virial_scale = 1.0_dp
+      IF (PRESENT(exchange_virial_scale)) virial_scale = exchange_virial_scale
 
       bo = rho_r(1)%pw_grid%bounds_local
       npoints = (bo(2, 1) - bo(1, 1) + 1)*(bo(2, 2) - bo(1, 2) + 1)*(bo(2, 3) - bo(1, 3) + 1)
@@ -568,6 +577,9 @@ CONTAINS
       END IF
 
       deriv_att => xc_dset_get_derivative(deriv_set, [deriv_norm_drho])
+      IF (PRESENT(exchange_virial_scale)) THEN
+         CPASSERT(.NOT. has_laplace)
+      END IF
       IF (ASSOCIATED(deriv_att)) THEN
          CALL xc_derivative_get(deriv_att, deriv_data=deriv_data)
 
@@ -578,6 +590,10 @@ CONTAINS
          CALL xc_rho_set_recover_pw(rho_set, pw_grid, pw_pool, dealloc_pw_to_deriv_rho, drho=pw_to_deriv_rho)
 
          CPASSERT(ASSOCIATED(deriv_data))
+         ! PBE allocates the total-gradient derivative even when correlation is disabled.
+         IF (PRESENT(exchange_virial_scale) .AND. lsd) THEN
+            CPASSERT(ALL(deriv_data == 0.0_dp))
+         END IF
          IF (use_virial) THEN
             CALL pw_pool%create_pw(virial_pw)
             CALL pw_zero(virial_pw)
@@ -592,6 +608,7 @@ CONTAINS
                   virial_xc(jdir, idir) = virial_xc(idir, jdir)
                END DO
             END DO
+            IF (.NOT. lsd) virial_xc = virial_scale(1)*virial_xc
             CALL pw_pool%give_back_pw(virial_pw)
          END IF ! use_virial
          DO idir = 1, 3
@@ -641,7 +658,7 @@ CONTAINS
                      virial_pw%array(:, :, :) = pw_to_deriv(idir)%array(:, :, :)*deriv_data(:, :, :)
 !$OMP END PARALLEL WORKSHARE
                      DO jdir = 1, idir
-                        virial_xc(idir, jdir) = virial_xc(idir, jdir) - pw_grid%dvol* &
+                        virial_xc(idir, jdir) = virial_xc(idir, jdir) - virial_scale(ispin)*pw_grid%dvol* &
                                                 accurate_dot_product(virial_pw%array(:, :, :), &
                                                                      pw_to_deriv(jdir)%array(:, :, :))
                         virial_xc(jdir, idir) = virial_xc(idir, jdir)
@@ -2215,7 +2232,9 @@ CONTAINS
 
          IF (gradient_f) THEN
             CALL xc_rho_set_get(rho_set, drhoa=drhoa, drhob=drhob, &
-                                norm_drho=norm_drho, norm_drhoa=norm_drhoa, norm_drhob=norm_drhob)
+                                norm_drhoa=norm_drhoa, norm_drhob=norm_drhob)
+            ! |∇ρ| is not available for functionals of |∇ρ_α| and |∇ρ_β| only, e.g. BECKE88
+            CALL xc_rho_set_get(rho_set, norm_drho=norm_drho, can_return_null=.TRUE.)
             IF (do_spinflip) THEN
                CALL xc_rho_set_get(rho1_set, drhoa=drho1a)
                CALL calc_drho_from_a(drho1, drho1a)
@@ -2240,7 +2259,9 @@ CONTAINS
             IF (.NOT. do_spinflip) THEN
                CALL multiply_by_max_norm_cut_over_norm(dra1dra, norm_drhoa, gradient_cut)
                CALL multiply_by_max_norm_cut_over_norm(drb1drb, norm_drhob, gradient_cut)
-               CALL multiply_by_max_norm_cut_over_norm(dr1dr, norm_drho, gradient_cut)
+               IF (ASSOCIATED(norm_drho)) THEN
+                  CALL multiply_by_max_norm_cut_over_norm(dr1dr, norm_drho, gradient_cut)
+               END IF
             END IF
 
             ALLOCATE (v_drhoa(nspins), v_drhob(nspins))

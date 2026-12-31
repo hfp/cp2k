@@ -41,7 +41,8 @@ MODULE hfx_admm_utils
                                               dbcsr_set,&
                                               dbcsr_type,&
                                               dbcsr_type_no_symmetry
-   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl
+   USE cp_dbcsr_cp2k_link,              ONLY: cp_dbcsr_alloc_block_from_nbl,&
+                                              dbcsr_nbl_pattern_type
    USE cp_dbcsr_operations,             ONLY: cp_dbcsr_m_by_n_from_row_template,&
                                               dbcsr_allocate_matrix_set
    USE cp_fm_pool_types,                ONLY: cp_fm_pool_p_type
@@ -60,11 +61,14 @@ MODULE hfx_admm_utils
    USE external_potential_types,        ONLY: copy_potential
    USE hfx_derivatives,                 ONLY: derivatives_four_center
    USE hfx_energy_potential,            ONLY: integrate_four_center
+   USE hfx_four_center_kp,              ONLY: four_center_exchange_kp
    USE hfx_pw_methods,                  ONLY: pw_hfx
    USE hfx_ri,                          ONLY: hfx_ri_update_forces,&
                                               hfx_ri_update_ks
    USE hfx_ri_kp,                       ONLY: hfx_ri_update_forces_kp,&
                                               hfx_ri_update_ks_kp
+   USE hfx_ri_rs_gamma,                 ONLY: hfx_ri_rs_gamma_update_ks
+   USE hfx_ri_rs_kp,                    ONLY: hfx_ri_rs_kp_update_ks
    USE hfx_types,                       ONLY: hfx_type
    USE input_constants,                 ONLY: &
         do_admm_aux_exch_func_bee, do_admm_aux_exch_func_bee_libxc, do_admm_aux_exch_func_default, &
@@ -72,9 +76,8 @@ MODULE hfx_admm_utils
         do_admm_aux_exch_func_opt, do_admm_aux_exch_func_opt_libxc, do_admm_aux_exch_func_pbex, &
         do_admm_aux_exch_func_pbex_libxc, do_admm_aux_exch_func_sx_libxc, &
         do_admm_basis_projection, do_admm_charge_constrained_projection, do_admm_purify_none, &
-        do_potential_coulomb, do_potential_id, do_potential_long, do_potential_mix_cl, &
-        do_potential_mix_cl_trunc, do_potential_short, do_potential_truncated, &
-        xc_funct_no_shortcut, xc_none
+        do_potential_coulomb, do_potential_long, do_potential_mix_cl, do_potential_mix_cl_trunc, &
+        do_potential_short, do_potential_truncated, xc_funct_no_shortcut, xc_none
    USE input_section_types,             ONLY: section_vals_duplicate,&
                                               section_vals_get,&
                                               section_vals_get_subs_vals,&
@@ -91,7 +94,6 @@ MODULE hfx_admm_utils
                                               set_2d_pointer
    USE kpoint_types,                    ONLY: get_kpoint_info,&
                                               kpoint_type
-   USE mathlib,                         ONLY: erfc_cutoff
    USE message_passing,                 ONLY: mp_para_env_type
    USE molecule_types,                  ONLY: molecule_type
    USE particle_types,                  ONLY: particle_type
@@ -136,7 +138,10 @@ MODULE hfx_admm_utils
    USE qs_rho_types,                    ONLY: qs_rho_create,&
                                               qs_rho_get,&
                                               qs_rho_type
+   USE qs_upf_inverse_scf,              ONLY: qs_upf_inverse_scf_active
    USE rt_propagation_types,            ONLY: rt_prop_type
+   USE skala_model_selection,           ONLY: describe_skala_backend,&
+                                              skala_model_info_type
    USE task_list_methods,               ONLY: generate_qs_task_list
    USE task_list_types,                 ONLY: allocate_task_list,&
                                               deallocate_task_list
@@ -173,7 +178,7 @@ CONTAINS
       INTEGER                                            :: handle, ispin, n_rep_hf, nao_aux_fit, &
                                                             natoms, nelectron, nmo
       LOGICAL                                            :: calc_forces, do_kpoints, &
-                                                            s_mstruct_changed, use_virial
+                                                            s_mstruct_changed
       REAL(dp)                                           :: maxocc
       TYPE(admm_type), POINTER                           :: admm_env
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
@@ -187,11 +192,10 @@ CONTAINS
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
       TYPE(section_vals_type), POINTER                   :: hfx_sections, input, xc_section
-      TYPE(virial_type), POINTER                         :: virial
 
       CALL timeset(routineN, handle)
 
-      NULLIFY (admm_env, hfx_sections, mos, mos_aux_fit, para_env, virial, &
+      NULLIFY (admm_env, hfx_sections, mos, mos_aux_fit, para_env, &
                mo_coeff_aux_fit, xc_section, ks_env, dft_control, input, &
                qs_kind_set, mo_coeff_b, aux_fit_fm_struct, blacs_env)
 
@@ -204,7 +208,6 @@ CONTAINS
                       ks_env=ks_env, &
                       dft_control=dft_control, &
                       input=input, &
-                      virial=virial, &
                       do_kpoints=do_kpoints)
 
       calc_forces = .FALSE.
@@ -230,7 +233,9 @@ CONTAINS
                                      admm_env=admm_env)
 
          ! Initialize the GAPW data types
-         IF (dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc) THEN
+         ! UPF exchange uses the same atom grids and augmentation data as its primary density.
+         IF ((dft_control%qs_control%gapw .OR. dft_control%qs_control%gapw_xc) .AND. &
+             .NOT. qs_upf_inverse_scf_active(qs_env%ks_env)) THEN
             CALL init_admm_gapw(qs_env)
          END IF
 
@@ -322,14 +327,16 @@ CONTAINS
                   CPABORT("Only BASIS_PROJECTION and CHARGE_CONSTRAINED_PROJECTION implemented for KP")
                END IF
                IF (admm_env%do_admms .OR. admm_env%do_admmp .OR. admm_env%do_admmq) THEN
-                  IF (use_real_wfn) CPABORT("Only KP-HFX ADMM2 is implemented with REAL wavefunctions")
+                  IF (use_real_wfn .AND. .NOT. qs_upf_inverse_scf_active(qs_env%ks_env)) THEN
+                     CPABORT("Only KP-HFX ADMM2 is implemented with REAL wavefunctions")
+                  END IF
                END IF
 
                CALL kpoint_initialize_mos(kpoints, admm_env%mos_aux_fit, for_aux_fit=.TRUE.)
 
                CALL mpools_get(kpoints%mpools_aux_fit, ao_mo_fm_pools=ao_mo_fm_pools_aux_fit)
                DO ik = 1, SIZE(kpoints%kp_aux_env)
-                  mos_aux_fit_kp => kpoints%kp_aux_env(ik)%kpoint_env%mos
+                  mos_aux_fit_kp => kpoints%kp_aux_env(ik)%mos
                   ikk = kpoints%kp_range(1) + ik - 1
                   DO ispin = 1, SIZE(mos_aux_fit_kp)
                      ! No sparse matrix representation of k-point MO vectors.
@@ -374,16 +381,6 @@ CONTAINS
 
       IF (admm_env%do_gapw .AND. dft_control%do_admm_dm) THEN
          CPABORT("GAPW ADMM not implemented for MCWEENY or NONE_DM purification.")
-      END IF
-
-      !ADMMS and ADMMP stress tensors only available for close-shell systesms, because virial cannot
-      !be scaled by gsi spin component wise
-      use_virial = virial%pv_availability .AND. (.NOT. virial%pv_numer)
-      IF (use_virial .AND. admm_env%do_admms .AND. dft_control%nspins == 2) THEN
-         CPABORT("ADMMS stress tensor is only available for closed-shell systems")
-      END IF
-      IF (use_virial .AND. admm_env%do_admmp .AND. dft_control%nspins == 2) THEN
-         CPABORT("ADMMP stress tensor is only available for closed-shell systems")
       END IF
 
       IF (dft_control%do_admm_dm .AND. .NOT. ASSOCIATED(admm_env%admm_dm)) THEN
@@ -511,6 +508,7 @@ CONTAINS
       TYPE(mp_para_env_type), POINTER                    :: para_env
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: admm_kind_set, qs_kind_set
       TYPE(section_vals_type), POINTER                   :: input
+      TYPE(skala_model_info_type)                        :: admm_model_info
 
       NULLIFY (admm_kind_set, aux_fit_basis, atomic_kind_set, aux_fit_soft_basis, &
                dft_control, input, orb_basis, para_env, qs_kind_set, soft_basis)
@@ -563,9 +561,12 @@ CONTAINS
          CALL add_basis_set_to_container(admm_kind_set(ikind)%basis_sets, orb_basis, "ORB")
       END DO
 
-      !Create the corresponding soft basis set (and projectors)
+      !Create the corresponding soft basis set (and projectors); the aux XC section determines
+      !the pseudopotential GAPW representation, not the primary functional.
+      admm_model_info = describe_skala_backend(admm_env%xc_section_aux)
       CALL init_gapw_basis_set(admm_kind_set, dft_control%qs_control, input, &
-                               modify_qs_control=.FALSE.)
+                               modify_qs_control=.FALSE., &
+                               gapw_representation=admm_model_info%gapw_representation)
 
       !Make sure the basis and the projectors are well initialized
       CALL init_interaction_radii(dft_control%qs_control, admm_kind_set)
@@ -602,11 +603,10 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER :: routineN = 'admm_init_hamiltonians'
 
-      INTEGER                                            :: handle, hfx_pot, ikind, nkind
+      INTEGER                                            :: handle, ikind, nkind
       LOGICAL                                            :: do_kpoints, mic, molecule_only
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: aux_fit_present, orb_present
-      REAL(dp)                                           :: eps_schwarz, omega, pdist, roperator, &
-                                                            subcells
+      REAL(dp)                                           :: pdist, roperator, subcells
       REAL(dp), ALLOCATABLE, DIMENSION(:)                :: aux_fit_radius, orb_radius
       REAL(dp), ALLOCATABLE, DIMENSION(:, :)             :: pair_radius
       TYPE(atomic_kind_type), DIMENSION(:), POINTER      :: atomic_kind_set
@@ -624,7 +624,7 @@ CONTAINS
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
       TYPE(qs_kind_type), DIMENSION(:), POINTER          :: qs_kind_set
       TYPE(qs_ks_env_type), POINTER                      :: ks_env
-      TYPE(section_vals_type), POINTER                   :: hfx_sections, neighbor_list_section
+      TYPE(section_vals_type), POINTER                   :: neighbor_list_section
 
       NULLIFY (particle_set, cell, kpoints, distribution_1d, distribution_2d, molecule_set, &
                atomic_kind_set, dft_control, neighbor_list_section, aux_fit_basis_set, orb_basis_set, &
@@ -685,24 +685,8 @@ CONTAINS
       !In case of K-points, we need to add the HFX potential range to sab_aux_fit, because it is used
       !to populate AUX density and KS matrices
       roperator = 0.0_dp
-      IF (do_kpoints) THEN
-         hfx_sections => section_vals_get_subs_vals(qs_env%input, "DFT%XC%HF")
-         CALL section_vals_val_get(hfx_sections, "INTERACTION_POTENTIAL%POTENTIAL_TYPE", i_val=hfx_pot)
-
-         SELECT CASE (hfx_pot)
-         CASE (do_potential_id)
-            roperator = 0.0_dp
-         CASE (do_potential_truncated)
-            CALL section_vals_val_get(hfx_sections, "INTERACTION_POTENTIAL%CUTOFF_RADIUS", r_val=roperator)
-         CASE (do_potential_mix_cl_trunc)
-            CALL section_vals_val_get(hfx_sections, "INTERACTION_POTENTIAL%CUTOFF_RADIUS", r_val=roperator)
-         CASE (do_potential_short)
-            CALL section_vals_val_get(hfx_sections, "INTERACTION_POTENTIAL%OMEGA", r_val=omega)
-            CALL section_vals_val_get(hfx_sections, "SCREENING%EPS_SCHWARZ", r_val=eps_schwarz)
-            CALL erfc_cutoff(eps_schwarz, omega, roperator)
-         CASE DEFAULT
-            CPABORT("HFX potential not available for K-points (NYI)")
-         END SELECT
+      IF (do_kpoints .AND. ASSOCIATED(qs_env%x_data)) THEN
+         roperator = qs_env%x_data(1, 1)%potential_parameter%cutoff_radius
       END IF
 
       CALL pair_radius_setup(aux_fit_present, aux_fit_present, aux_fit_radius, aux_fit_radius, pair_radius, pdist)
@@ -910,6 +894,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'admm_alloc_ks_matrices'
 
       INTEGER                                            :: handle, ic, ispin
+      TYPE(dbcsr_nbl_pattern_type)                       :: pattern
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_ks_aux_fit_dft_kp, &
                                                             matrix_ks_aux_fit_hfx_kp, &
                                                             matrix_ks_aux_fit_kp, &
@@ -936,20 +921,17 @@ CONTAINS
             ALLOCATE (matrix_ks_aux_fit_kp(ispin, ic)%matrix)
             CALL dbcsr_create(matrix_ks_aux_fit_kp(ispin, ic)%matrix, template=matrix_s_aux_fit_kp(1, ic)%matrix, &
                               name="KOHN-SHAM_MATRIX for ADMM")
-            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_kp(ispin, ic)%matrix, admm_env%sab_aux_fit)
-            CALL dbcsr_set(matrix_ks_aux_fit_kp(ispin, ic)%matrix, 0.0_dp)
+            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_kp(ispin, ic)%matrix, admm_env%sab_aux_fit, pattern)
 
             ALLOCATE (matrix_ks_aux_fit_dft_kp(ispin, ic)%matrix)
             CALL dbcsr_create(matrix_ks_aux_fit_dft_kp(ispin, ic)%matrix, template=matrix_s_aux_fit_kp(1, 1)%matrix, &
                               name="KOHN-SHAM_MATRIX for ADMM")
-            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_dft_kp(ispin, ic)%matrix, admm_env%sab_aux_fit)
-            CALL dbcsr_set(matrix_ks_aux_fit_dft_kp(ispin, ic)%matrix, 0.0_dp)
+            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_dft_kp(ispin, ic)%matrix, admm_env%sab_aux_fit, pattern)
 
             ALLOCATE (matrix_ks_aux_fit_hfx_kp(ispin, ic)%matrix)
             CALL dbcsr_create(matrix_ks_aux_fit_hfx_kp(ispin, ic)%matrix, template=matrix_s_aux_fit_kp(1, 1)%matrix, &
                               name="KOHN-SHAM_MATRIX for ADMM")
-            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_hfx_kp(ispin, ic)%matrix, admm_env%sab_aux_fit)
-            CALL dbcsr_set(matrix_ks_aux_fit_hfx_kp(ispin, ic)%matrix, 0.0_dp)
+            CALL cp_dbcsr_alloc_block_from_nbl(matrix_ks_aux_fit_hfx_kp(ispin, ic)%matrix, admm_env%sab_aux_fit, pattern)
          END DO
       END DO
 
@@ -981,8 +963,7 @@ CONTAINS
                                                             nimages, nspins
       LOGICAL                                            :: do_adiabatic_rescaling, &
                                                             s_mstruct_changed, use_virial
-      REAL(dp)                                           :: eh1, ehfx, eold
-      REAL(dp), ALLOCATABLE, DIMENSION(:)                :: hf_energy
+      REAL(dp)                                           :: correction_factor, ehfx
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: matrix_ks_aux_fit_im, matrix_ks_im
       TYPE(dbcsr_p_type), DIMENSION(:, :), POINTER       :: matrix_h, matrix_ks_aux_fit_hfx_kp, &
                                                             matrix_ks_aux_fit_kp, matrix_ks_orb, &
@@ -1053,9 +1034,7 @@ CONTAINS
          END DO
       END DO
 
-      ALLOCATE (hf_energy(n_rep_hf))
-
-      eold = 0.0_dp
+      energy%ex = 0.0_dp
 
       DO irep = 1, n_rep_hf
 
@@ -1070,15 +1049,31 @@ CONTAINS
          ! Finally the real hfx calulation
          ehfx = 0.0_dp
 
-         IF (.NOT. x_data(irep, 1)%do_hfx_ri) THEN
-            CPABORT("Only RI-HFX is implemented for K-points")
+         IF (x_data(irep, 1)%do_hfx_ri) THEN
+            CALL hfx_ri_update_ks_kp(qs_env, x_data(irep, 1)%ri_data, matrix_ks_orb, ehfx, &
+                                     rho_ao_orb, s_mstruct_changed, nspins, &
+                                     x_data(irep, 1)%general_parameter%fraction)
+         ELSE IF (x_data(irep, 1)%do_hfx_ri_rs) THEN
+            CALL hfx_ri_rs_kp_update_ks(qs_env, x_data(irep, 1)%ri_rs_hfx, &
+                                        section_vals_get_subs_vals(hfx_sections, "RI_RS", &
+                                                                   i_rep_section=irep), &
+                                        x_data(irep, 1)%ri_rs_first_geometry, matrix_ks_orb, &
+                                        rho_ao_orb, ehfx, s_mstruct_changed, &
+                                        x_data(irep, 1)%general_parameter%fraction, &
+                                        x_data(irep, 1)%potential_parameter, calculate_forces, use_virial)
+         ELSE
+            correction_factor = 0.0_dp
+            IF (x_data(irep, 1)%screening_parameter%do_initial_p_screening) THEN
+               CALL section_vals_val_get(section_vals_get_subs_vals(hfx_sections, "SCREENING", i_rep_section=irep), &
+                                         "P_SCREEN_CORRECTION_FACTOR", r_val=correction_factor)
+            END IF
+            CALL four_center_exchange_kp(qs_env, x_data(irep, :), rho_ao_orb, matrix_ks_orb, ehfx, &
+                                         correction_factor, hfx_sections, calculate_forces)
          END IF
 
-         CALL hfx_ri_update_ks_kp(qs_env, x_data(irep, 1)%ri_data, matrix_ks_orb, ehfx, &
-                                  rho_ao_orb, s_mstruct_changed, nspins, &
-                                  x_data(irep, 1)%general_parameter%fraction)
+         energy%ex = energy%ex + ehfx
 
-         IF (calculate_forces) THEN
+         IF (calculate_forces .AND. x_data(irep, 1)%do_hfx_ri) THEN
             !Scale auxiliary density matrix for ADMMP (see Merlot2014) with gsi(ispin) to scale force
             IF (dft_control%do_admm) THEN
                CALL scale_dm(qs_env, rho_ao_orb, scale_back=.FALSE.)
@@ -1094,14 +1089,9 @@ CONTAINS
          END IF
 
          CALL pw_env_get(pw_env, auxbas_pw_pool=auxbas_pw_pool, poisson_env=poisson_env)
-         eh1 = ehfx - eold
-         CALL pw_hfx(qs_env, eh1, hfx_sections, poisson_env, auxbas_pw_pool, irep)
-         eold = ehfx
+         CALL pw_hfx(qs_env, ehfx, hfx_sections, poisson_env, auxbas_pw_pool, irep)
 
       END DO
-
-      ! *** Set the total HFX energy
-      energy%ex = ehfx
 
       ! *** Add Core-Hamiltonian-Matrix ***
       DO ispin = 1, nspins
@@ -1181,7 +1171,7 @@ CONTAINS
       TYPE(qs_rho_type), POINTER                         :: rho_orb
       TYPE(rt_prop_type), POINTER                        :: rtp
       TYPE(section_vals_type), POINTER                   :: adiabatic_rescaling_section, &
-                                                            hfx_sections, input
+                                                            hfx_ri_rs_section, hfx_sections, input
       TYPE(virial_type), POINTER                         :: virial
 
       CALL timeset(routineN, handle)
@@ -1275,13 +1265,26 @@ CONTAINS
                                   mo_array, rho_ao_orb, &
                                   s_mstruct_changed, nspins, &
                                   x_data(irep, 1)%general_parameter%fraction)
-            IF (dft_control%do_admm) THEN
-               !for ADMMS, we need the exchange matrix k(d) for both spins
-               DO ispin = 1, nspins
-                  CALL dbcsr_copy(matrix_ks_aux_fit_hfx(ispin)%matrix, matrix_ks_orb(ispin, 1)%matrix, &
-                                  name="HF exch. part of matrix_ks_aux_fit for ADMMS")
-               END DO
+
+         ELSE IF (x_data(irep, 1)%do_hfx_ri_rs_gamma) THEN
+
+            ! RI-RS HFX of a molecule or at the Γ-point: exchange matrix and energy
+            IF (calculate_forces) THEN
+               CPABORT("Forces and stress of DFT%XC%HF%RI_RS without k-points are not implemented")
             END IF
+            IF (qs_env%run_rtp .AND. qs_upf_inverse_scf_active(qs_env%ks_env)) THEN
+               CPABORT("Real-time TDDFT with USPP or PAW is not implemented with DFT%XC%HF%RI_RS")
+            END IF
+            IF (do_adiabatic_rescaling) THEN
+               CPABORT("DFT%XC%HF%RI_RS is not implemented with DFT%XC%ADIABATIC_RESCALING")
+            END IF
+            hfx_ri_rs_section => section_vals_get_subs_vals(hfx_sections, "RI_RS", &
+                                                            i_rep_section=irep)
+            CALL hfx_ri_rs_gamma_update_ks(qs_env, x_data(irep, 1)%ri_rs_hfx_gamma, hfx_ri_rs_section, &
+                                           x_data(irep, 1)%ri_rs_first_geometry, &
+                                           matrix_ks_orb, rho_ao_orb, ehfx, s_mstruct_changed, &
+                                           x_data(irep, 1)%general_parameter%fraction, &
+                                           x_data(irep, 1)%potential_parameter)
 
          ELSE
 
@@ -1290,6 +1293,15 @@ CONTAINS
                                           para_env, s_mstruct_changed, irep, distribute_fock_matrix, &
                                           ispin=ispin)
                ehfx = ehfx + eh1
+            END DO
+         END IF
+
+         IF ((x_data(irep, 1)%do_hfx_ri .OR. x_data(irep, 1)%do_hfx_ri_rs_gamma) .AND. &
+             dft_control%do_admm) THEN
+            !for ADMMS, we need the exchange matrix k(d) for both spins
+            DO ispin = 1, nspins
+               CALL dbcsr_copy(matrix_ks_aux_fit_hfx(ispin)%matrix, matrix_ks_orb(ispin, 1)%matrix, &
+                               name="HF exch. part of matrix_ks_aux_fit for ADMMS")
             END DO
          END IF
 
@@ -1363,6 +1375,15 @@ CONTAINS
                                      name="HF exch. part of matrix_ks_aux_fit for ADMMS")
                   END DO
                END IF
+
+            ELSE IF (x_data(irep, 1)%do_hfx_ri_rs_gamma) THEN
+
+               ! RI-RS HFX of the imaginary (antisymmetric) part of the density matrix
+               CALL hfx_ri_rs_gamma_update_ks(qs_env, x_data(irep, 1)%ri_rs_hfx_gamma, hfx_ri_rs_section, &
+                                              x_data(irep, 1)%ri_rs_first_geometry, &
+                                              matrix_ks_orb, rho_ao_orb, ehfxrt, .FALSE., &
+                                              x_data(irep, 1)%general_parameter%fraction, &
+                                              x_data(irep, 1)%potential_parameter)
 
             ELSE
                DO ispin = 1, mspin

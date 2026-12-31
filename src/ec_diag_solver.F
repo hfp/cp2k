@@ -216,6 +216,7 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'ec_diag_solver_kp'
 
       INTEGER                                            :: handle, i, ispin, nsize
+      LOGICAL                                            :: relax_multiplicity_failed
       TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
       TYPE(cp_fm_struct_type), POINTER                   :: fm_struct
       TYPE(cp_fm_type), DIMENSION(:), POINTER            :: fmwork
@@ -241,7 +242,13 @@ CONTAINS
       ! Diagonalization
       CALL diag_kp_basic(matrix_ks, matrix_s, ec_env%kpoints, fmwork)
       ! MO occupations
-      CALL kpoint_set_mo_occupation(ec_env%kpoints, ec_env%smear)
+      CALL kpoint_set_mo_occupation(ec_env%kpoints, ec_env%smear, &
+                                    relax_multiplicity_failed=relax_multiplicity_failed)
+      IF (relax_multiplicity_failed) THEN
+         CALL cp_abort(__LOCATION__, &
+                       "RELAX_MULTIPLICITY: degenerate orbitals, no common level of both spins gives "// &
+                       "the right number of electrons. Use ENERGY_CORRECTION%ELECTRONIC_TEMPERATURE.")
+      END IF
       ! density matrices
       CALL kpoint_density_matrices(ec_env%kpoints)
       CALL kpoint_density_matrices(ec_env%kpoints, .TRUE.)
@@ -253,7 +260,7 @@ CONTAINS
                                     ec_env%sab_orb, fmwork, overlap_rs=matrix_s)
 
       ec_env%ekTS = 0.0_dp
-      mos => ec_env%kpoints%kp_env(1)%kpoint_env%mos
+      mos => ec_env%kpoints%kp_env(1)%mos
       DO ispin = 1, SIZE(mos)
          ec_env%ekTS = ec_env%ekTS + mos(ispin)%kTS
       END DO
@@ -377,7 +384,8 @@ CONTAINS
          p_rmpv => matrix_p(:, 1)
 
          CALL calculate_atomic_block_dm(p_rmpv, matrix_s(1, 1)%matrix, atomic_kind_set, qs_kind_set, &
-                                        nspins, nelectron_spin, iounit, para_env)
+                                        nspins, nelectron_spin, iounit, para_env, &
+                                        qs_env%rel_control)
 
       CASE (ec_ot_gs)
 

@@ -90,8 +90,6 @@ CONTAINS
       CALL section_vals_val_get(mp2_section, "SCALE_S", r_val=mp2_env%scale_S)
       CALL section_vals_val_get(mp2_section, "SCALE_T", r_val=mp2_env%scale_T)
       CALL section_vals_val_get(mp2_section, "GROUP_SIZE", i_val=mp2_env%mp2_num_proc)
-      CALL section_vals_val_get(mp2_section, "E_GAP", r_val=mp2_env%e_gap)
-      CALL section_vals_val_get(mp2_section, "E_RANGE", r_val=mp2_env%e_range)
 
       CALL section_vals_val_get(mp2_section, "MP2%_SECTION_PARAMETERS_", l_val=do_mp2)
       CALL section_vals_val_get(mp2_section, "MP2%BIG_SEND", l_val=mp2_env%direct_canonical%big_send)
@@ -473,7 +471,7 @@ CONTAINS
          CASE (mp2_ri_optimize_basis)
             WRITE (unit_nr, '(T2,A)') "MP2| Optimize RI auxiliary basis"
          CASE (ri_rs_rpa_method)
-            WRITE (unit_nr, '(T2,A)') "RI-RS-RPA| using real-space RI with k-point sampling"
+            WRITE (unit_nr, '(T2,A)') "RI-RS-RPA| using the real-space resolution of the identity"
          CASE DEFAULT
             CPABORT("Unknown MP2 method")
          END SELECT
