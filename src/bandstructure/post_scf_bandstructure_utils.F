@@ -121,18 +121,19 @@ MODULE post_scf_bandstructure_utils
                                               mo_set_type
    USE qs_neighbor_list_types,          ONLY: neighbor_list_set_p_type
    USE ri_rs_api,                       ONLY: full_k_mesh_of_scf
-   USE rpa_gw_im_time_util,             ONLY: compute_weight_re_im,&
-                                              get_atom_index_from_basis_function_index
+   USE rpa_gw_im_time_util,             ONLY: get_atom_index_from_basis_function_index
    USE scf_control_types,               ONLY: scf_control_type
    USE smearing_utils,                  ONLY: Smearkp,&
                                               fermi_dirac_occupation
    USE soc_pseudopotential_methods,     ONLY: V_SOC_xyz_from_pseudopotential,&
-                                              remove_soc_from_high_empty_levels
+                                              apply_soc_energy_window
    USE soc_pseudopotential_utils,       ONLY: add_cfm_submat,&
                                               cfm_add_on_diag,&
                                               create_cfm_double,&
                                               get_cfm_submat
    USE string_utilities,                ONLY: uppercase
+   USE task_list_methods,               ONLY: generate_qs_task_list
+   USE task_list_types,                 ONLY: allocate_task_list
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -168,6 +169,8 @@ CONTAINS
       CHARACTER(LEN=*), PARAMETER :: routineN = 'create_and_init_bs_env'
 
       INTEGER                                            :: handle
+      TYPE(dft_control_type), POINTER                    :: dft_control
+      TYPE(qs_ks_env_type), POINTER                      :: ks_env
 
       CALL timeset(routineN, handle)
 
@@ -181,6 +184,17 @@ CONTAINS
       CALL get_parameters_from_qs_env(qs_env, bs_env)
 
       CALL set_heuristic_parameters(bs_env)
+
+      IF (bs_env%do_ldos) THEN
+         ! Grid tasks of the full orbitals for add_to_LDOS_2d, independent of the task lists of the SCF.
+         ! Generated before GW replaces the orbital radii of the SCF (init_interaction_radii);
+         ! the real-space grids are those of the SCF, so their ranks are not reordered.
+         CALL get_qs_env(qs_env, ks_env=ks_env, dft_control=dft_control)
+         CALL allocate_task_list(bs_env%task_list_LDOS)
+         CALL generate_qs_task_list(ks_env, bs_env%task_list_LDOS, basis_type="ORB", &
+                                    reorder_rs_grid_ranks=.FALSE., skip_load_balance_distributed= &
+                                    dft_control%qs_control%skip_load_balance_distributed)
+      END IF
 
       SELECT CASE (bs_env%gw_implementation)
       CASE (tensor_Gamma, tensor_Gamma_static_cohsex, ri_rs_Gamma, &
@@ -314,6 +328,11 @@ CONTAINS
 
       CALL section_vals_val_get(soc_sec, "SOC_DIAG_OCC", r_val=bs_env%soc_diag_occ)
       CALL section_vals_val_get(soc_sec, "SOC_DIAG_VIRT", r_val=bs_env%soc_diag_virt)
+      ! SOC_DIAG_OCC/VIRT take precedence over SOC_WINDOW_OCC/VIRT
+      IF (bs_env%soc_diag_occ > 0.0_dp .OR. bs_env%soc_diag_virt > 0.0_dp) THEN
+         bs_env%soc_window_occ = -1.0_dp
+         bs_env%soc_window_virt = -1.0_dp
+      END IF
 
       CALL section_vals_val_get(soc_sec, "PRINT_SPIN_TEXTURE", l_val=bs_env%do_spin_texture)
       bs_env%do_spin_texture = bs_env%do_spin_texture .AND. bs_env%do_soc
@@ -1274,8 +1293,8 @@ CONTAINS
                                              tensor_Gamma, static_cohsex)
          END IF
       ELSE IF (dft_control%nimages > 1) THEN
-         ! add_to_LDOS_2d collocates a single-cell density matrix with the task list of the SCF, which has
-         ! the cell images of the k-point calculation
+         ! add_to_LDOS_2d collocates a single-cell density matrix, the task list has the cell images of the
+         ! k-point calculation
          IF (bs_env%do_ldos) THEN
             CALL cp_abort(__LOCATION__, &
                           "LDOS is not implemented for k-point calculations; use a Gamma-only supercell or "// &
@@ -1554,9 +1573,6 @@ CONTAINS
          band_edges_scf%DBG = 1000.0_dp
       END IF
 
-      ! centre of the SOC energy window: mid-gap of the alpha and beta levels together
-      bs_env%e_mid_gap_alpha_beta = 0.5_dp*(band_edges_scf_guess%VBM + band_edges_scf_guess%CBM)
-
       E_min = band_edges_scf_guess%VBM - 0.5_dp*energy_window_DOS
       E_max = band_edges_scf_guess%CBM + 0.5_dp*energy_window_DOS
 
@@ -1777,11 +1793,12 @@ CONTAINS
                CALL compute_proj_mo_on_kind(proj_mo_on_kind, kind_of_row, cfm_mos_ikp(ispin), &
                                             cfm_s_ikp, bs_env%cfm_work_mo)
                CALL add_to_DOS_PDOS(DOS_scf, PDOS_scf, eigenval, ikp, bs_env, n_E, E_min, &
-                                    proj_mo_on_kind)
+                                    bs_env%spin_degeneracy, proj_mo_on_kind)
 
                IF (bs_env%do_gw) THEN
                   CALL add_to_DOS_PDOS(DOS_GW, PDOS_GW, bs_env%eigenval_GW(:, ikp, ispin), &
-                                       ikp, bs_env, n_E, E_min, proj_mo_on_kind)
+                                       ikp, bs_env, n_E, E_min, bs_env%spin_degeneracy, &
+                                       proj_mo_on_kind)
                END IF
             END IF
 
@@ -1827,6 +1844,13 @@ CONTAINS
 
             ! compute DFT+SOC eigenvalues; based on these, compute band edges, DOS and LDOS
             CALL project_soc(qs_env, bs_env, ikp, cfm_mos_ikp, soc_mo, scf_window, first_window, gw_window)
+            IF (bs_env%soc_window_occ > 0.0_dp .OR. bs_env%soc_window_virt > 0.0_dp) THEN
+               CALL apply_soc_energy_window(soc_mo, [bs_env%eigenval_scf(:, ikp, 1), &
+                                                     bs_env%eigenval_scf(:, ikp, bs_env%n_spin)], &
+                                            band_edges_scf_guess%VBM, band_edges_scf_guess%CBM, &
+                                            bs_env%soc_window_occ, bs_env%soc_window_virt, &
+                                            bs_env%soc_window_smearing)
+            END IF
             CALL SOC_ev(bs_env, ikp, bs_env%eigenval_scf, scf_window, soc_mo, E_min, DOS_scf_SOC, PDOS_scf_SOC, &
                         band_edges_scf_SOC, eigenval_spinor, cfm_mos_ikp, cfm_spinor_wf_ikp)
             eigenval_spinor_all_scf(:, ikp, 1) = eigenval_spinor
@@ -1998,14 +2022,14 @@ CONTAINS
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'print_LDOS_main'
 
-      INTEGER :: handle, i_x, i_x_bin, i_x_end, i_x_end_bin, i_x_end_glob, i_x_start, &
-         i_x_start_bin, i_x_start_glob, i_y, i_y_bin, i_y_end, i_y_end_bin, i_y_end_glob, &
-         i_y_start, i_y_start_bin, i_y_start_glob, n_E
-      INTEGER, ALLOCATABLE, DIMENSION(:, :)              :: n_sum_for_bins
+      INTEGER :: handle, i_x, i_x_bin, i_x_end, i_x_end_glob, i_x_start, i_x_start_glob, i_y, &
+         i_y_bin, i_y_end, i_y_end_glob, i_y_start, i_y_start_glob, n_E
+      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: n_sum_for_bins
       INTEGER, DIMENSION(2)                              :: bin_mesh
-      LOGICAL                                            :: do_xy_bins
+      LOGICAL, DIMENSION(2)                              :: without_bins
       REAL(KIND=dp)                                      :: E_min, energy_step, energy_window
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: LDOS_2d_bins
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: LDOS_bins
+      REAL(KIND=dp), DIMENSION(2)                        :: position_in_bin
 
       CALL timeset(routineN, handle)
 
@@ -2015,73 +2039,60 @@ CONTAINS
       energy_step = bs_env%energy_step_DOS
       E_min = band_edges%VBM - 0.5_dp*energy_window
 
-      bin_mesh(1:2) = bs_env%bin_mesh(1:2)
-      do_xy_bins = (bin_mesh(1) > 0 .AND. bin_mesh(2) > 0)
-
       i_x_start = LBOUND(LDOS_2d, 1)
       i_x_end = UBOUND(LDOS_2d, 1)
       i_y_start = LBOUND(LDOS_2d, 2)
       i_y_end = UBOUND(LDOS_2d, 2)
 
-      IF (do_xy_bins) THEN
-         i_x_start_bin = 1
-         i_x_end_bin = bin_mesh(1)
-         i_y_start_bin = 1
-         i_y_end_bin = bin_mesh(2)
-      ELSE
-         i_x_start_bin = i_x_start
-         i_x_end_bin = i_x_end
-         i_y_start_bin = i_y_start
-         i_y_end_bin = i_y_end
-      END IF
+      i_x_start_glob = i_x_start
+      i_x_end_glob = i_x_end
+      i_y_start_glob = i_y_start
+      i_y_end_glob = i_y_end
 
-      ALLOCATE (LDOS_2d_bins(i_x_start_bin:i_x_end_bin, i_y_start_bin:i_y_end_bin, n_E))
-      LDOS_2d_bins(:, :, :) = 0.0_dp
+      CALL bs_env%para_env%min(i_x_start_glob)
+      CALL bs_env%para_env%max(i_x_end_glob)
+      CALL bs_env%para_env%min(i_y_start_glob)
+      CALL bs_env%para_env%max(i_y_end_glob)
 
-      IF (do_xy_bins) THEN
+      ! without bins (BIN_MESH -1 -1), every grid point is a bin; the first grid point is at the origin
+      without_bins(1:2) = bs_env%bin_mesh(1:2) <= 0
+      bin_mesh(1:2) = MERGE([i_x_end_glob - i_x_start_glob + 1, i_y_end_glob - i_y_start_glob + 1], &
+                            bs_env%bin_mesh(1:2), without_bins(1:2))
+      position_in_bin(1:2) = MERGE(0.0_dp, 0.5_dp, without_bins(1:2))
 
-         i_x_start_glob = i_x_start
-         i_x_end_glob = i_x_end
-         i_y_start_glob = i_y_start
-         i_y_end_glob = i_y_end
+      ! without bins, the user asks for all grid points: no limit for the number of files
+      IF (ALL(without_bins) .OR. bin_mesh(1)*bin_mesh(2) < bs_env%n_bins_max_for_printing) THEN
 
-         CALL bs_env%para_env%min(i_x_start_glob)
-         CALL bs_env%para_env%max(i_x_end_glob)
-         CALL bs_env%para_env%min(i_y_start_glob)
-         CALL bs_env%para_env%max(i_y_end_glob)
+         ALLOCATE (LDOS_bins(bin_mesh(1), n_E), n_sum_for_bins(bin_mesh(1)))
 
-         ALLOCATE (n_sum_for_bins(bin_mesh(1), bin_mesh(2)), SOURCE=0)
-
-         ! transform interval [i_x_start, i_x_end] to [1, bin_mesh(1)] (and same for y)
-         DO i_y = i_y_start, i_y_end
-            DO i_x = i_x_start, i_x_end
-               i_x_bin = bin_mesh(1)*(i_x - i_x_start_glob)/(i_x_end_glob - i_x_start_glob + 1) + 1
-               i_y_bin = bin_mesh(2)*(i_y - i_y_start_glob)/(i_y_end_glob - i_y_start_glob + 1) + 1
-               LDOS_2d_bins(i_x_bin, i_y_bin, :) = LDOS_2d_bins(i_x_bin, i_y_bin, :) + &
-                                                   LDOS_2d(i_x, i_y, :)
-               n_sum_for_bins(i_x_bin, i_y_bin) = n_sum_for_bins(i_x_bin, i_y_bin) + 1
-            END DO
-         END DO
-
-         CALL bs_env%para_env%sum(LDOS_2d_bins)
-         CALL bs_env%para_env%sum(n_sum_for_bins)
-
-         ! divide by number of terms in the sum so we have the average LDOS(x,y,E)
+         ! one row of bins after the other: LDOS(x,y,E) of the whole cell is never stored on one MPI process
          DO i_y_bin = 1, bin_mesh(2)
-            DO i_x_bin = 1, bin_mesh(1)
-               LDOS_2d_bins(i_x_bin, i_y_bin, :) = LDOS_2d_bins(i_x_bin, i_y_bin, :)/ &
-                                                   REAL(n_sum_for_bins(i_x_bin, i_y_bin), KIND=dp)
+
+            LDOS_bins(:, :) = 0.0_dp
+            n_sum_for_bins(:) = 0
+
+            ! transform interval [i_x_start_glob, i_x_end_glob] to [1, bin_mesh(1)] (and same for y)
+            DO i_y = i_y_start, i_y_end
+               IF (bin_mesh(2)*(i_y - i_y_start_glob)/(i_y_end_glob - i_y_start_glob + 1) + 1 /= i_y_bin) CYCLE
+               DO i_x = i_x_start, i_x_end
+                  i_x_bin = bin_mesh(1)*(i_x - i_x_start_glob)/(i_x_end_glob - i_x_start_glob + 1) + 1
+                  LDOS_bins(i_x_bin, :) = LDOS_bins(i_x_bin, :) + LDOS_2d(i_x, i_y, :)
+                  n_sum_for_bins(i_x_bin) = n_sum_for_bins(i_x_bin) + 1
+               END DO
             END DO
+
+            CALL bs_env%para_env%sum(LDOS_bins)
+            CALL bs_env%para_env%sum(n_sum_for_bins)
+
+            ! divide by number of terms in the sum so we have the average LDOS(x,y,E)
+            DO i_x_bin = 1, bin_mesh(1)
+               LDOS_bins(i_x_bin, :) = LDOS_bins(i_x_bin, :)/REAL(n_sum_for_bins(i_x_bin), KIND=dp)
+            END DO
+
+            CALL print_LDOS_bins(LDOS_bins, i_y_bin, bin_mesh, position_in_bin, bs_env, E_min, scf_gw_soc)
+
          END DO
 
-      ELSE
-
-         LDOS_2d_bins(:, :, :) = LDOS_2d(:, :, :)
-
-      END IF
-
-      IF (bin_mesh(1)*bin_mesh(2) < bs_env%n_bins_max_for_printing) THEN
-         CALL print_LDOS_2d_bins(LDOS_2d_bins, bs_env, E_min, scf_gw_soc)
       ELSE
          CALL cp_warn(__LOCATION__, &
                       "The number of bins for the LDOS is too large. Decrease BIN_MESH.")
@@ -2092,122 +2103,66 @@ CONTAINS
    END SUBROUTINE print_LDOS_main
 
 ! **************************************************************************************************
-!> \brief ...
-!> \param LDOS_2d_bins ...
+!> \brief Writes the LDOS of one row of bins, one file per bin with the position in the file name
+!> \param LDOS_bins LDOS(x,E) of the row
+!> \param i_y_bin index of the row
+!> \param bin_mesh number of bins in x and y
+!> \param position_in_bin position of a file in its bin: 0 is the start of the bin, 0.5 its centre
 !> \param bs_env ...
 !> \param E_min ...
 !> \param scf_gw_soc ...
 ! **************************************************************************************************
-   SUBROUTINE print_LDOS_2d_bins(LDOS_2d_bins, bs_env, E_min, scf_gw_soc)
-      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :, :)     :: LDOS_2d_bins
+   SUBROUTINE print_LDOS_bins(LDOS_bins, i_y_bin, bin_mesh, position_in_bin, bs_env, E_min, scf_gw_soc)
+      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: LDOS_bins
+      INTEGER, INTENT(IN)                                :: i_y_bin
+      INTEGER, DIMENSION(2), INTENT(IN)                  :: bin_mesh
+      REAL(KIND=dp), DIMENSION(2), INTENT(IN)            :: position_in_bin
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
-      REAL(KIND=dp)                                      :: E_min
-      CHARACTER(LEN=*)                                   :: scf_gw_soc
+      REAL(KIND=dp), INTENT(IN)                          :: E_min
+      CHARACTER(LEN=*), INTENT(IN)                       :: scf_gw_soc
 
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'print_LDOS_2d_bins'
+      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'print_LDOS_bins'
 
-      CHARACTER(LEN=18)                                  :: print_format
-      CHARACTER(LEN=4)                                   :: print_format_1, print_format_2
       CHARACTER(LEN=default_string_length)               :: fname
-      INTEGER                                            :: handle, i_E, i_x, i_x_end, i_x_start, &
-                                                            i_y, i_y_end, i_y_start, iunit, n_E, &
-                                                            n_x, n_y
+      INTEGER                                            :: handle, i_E, i_x_bin, iunit
       REAL(KIND=dp)                                      :: energy
       REAL(KIND=dp), DIMENSION(3)                        :: coord, idx
 
       CALL timeset(routineN, handle)
 
-      i_x_start = LBOUND(LDOS_2d_bins, 1)
-      i_x_end = UBOUND(LDOS_2d_bins, 1)
-      i_y_start = LBOUND(LDOS_2d_bins, 2)
-      i_y_end = UBOUND(LDOS_2d_bins, 2)
-      n_E = SIZE(LDOS_2d_bins, 3)
-
-      n_x = i_x_end - i_x_start + 1
-      n_y = i_y_end - i_y_start + 1
-
       IF (bs_env%para_env%is_source()) THEN
 
-         DO i_y = i_y_start, i_y_end
-            DO i_x = i_x_start, i_x_end
+         DO i_x_bin = 1, bin_mesh(1)
 
-               idx(1) = (REAL(i_x, KIND=dp) - 0.5_dp)/REAL(n_x, KIND=dp)
-               idx(2) = (REAL(i_y, KIND=dp) - 0.5_dp)/REAL(n_y, KIND=dp)
-               idx(3) = 0.0_dp
-               coord(1:3) = MATMUL(bs_env%hmat, idx)
+            idx(1:2) = (REAL([i_x_bin, i_y_bin] - 1, KIND=dp) + position_in_bin(1:2))/REAL(bin_mesh(1:2), KIND=dp)
+            idx(3) = 0.0_dp
+            coord(1:3) = MATMUL(bs_env%hmat, idx)
 
-               CALL get_print_format(coord(1), print_format_1)
-               CALL get_print_format(coord(2), print_format_2)
+            fname = "LDOS_"//scf_gw_soc// &
+                    "_at_x_"//TRIM(ADJUSTL(cp_to_string(coord(1)*angstrom, "(F12.2)")))// &
+                    "_A_and_y_"//TRIM(ADJUSTL(cp_to_string(coord(2)*angstrom, "(F12.2)")))//"_A"
 
-               print_format = "(3A,"//print_format_1//",A,"//print_format_2//",A)"
+            CALL open_file(TRIM(fname), unit_number=iunit, file_status="REPLACE", &
+                           file_action="WRITE")
 
-               WRITE (fname, print_format) "LDOS_", scf_gw_soc, &
-                  "_at_x_", coord(1)*angstrom, '_A_and_y_', coord(2)*angstrom, '_A'
+            WRITE (iunit, "(2A)") "        Energy E (eV)    average LDOS(x,y,E) (1/(eV*Å^2), ", &
+               "integrated over z, averaged inside bin)"
 
-               CALL open_file(TRIM(fname), unit_number=iunit, file_status="REPLACE", &
-                              file_action="WRITE")
-
-               WRITE (iunit, "(2A)") "        Energy E (eV)    average LDOS(x,y,E) (1/(eV*Å^2), ", &
-                  "integrated over z, averaged inside bin)"
-
-               DO i_E = 1, n_E
-                  energy = E_min + i_E*bs_env%energy_step_DOS
-                  WRITE (iunit, "(2F17.3)") energy*evolt, &
-                     LDOS_2d_bins(i_x, i_y, i_E)* &
-                     bs_env%unit_ldos_int_z_inv_Ang2_eV
-               END DO
-
-               CALL close_file(iunit)
-
+            DO i_E = 1, SIZE(LDOS_bins, 2)
+               energy = E_min + i_E*bs_env%energy_step_DOS
+               WRITE (iunit, "(2F17.3)") energy*evolt, &
+                  LDOS_bins(i_x_bin, i_E)*bs_env%unit_ldos_int_z_inv_Ang2_eV
             END DO
+
+            CALL close_file(iunit)
+
          END DO
 
       END IF
 
       CALL timestop(handle)
 
-   END SUBROUTINE print_LDOS_2d_bins
-
-! **************************************************************************************************
-!> \brief ...
-!> \param coord ...
-!> \param print_format ...
-! **************************************************************************************************
-   SUBROUTINE get_print_format(coord, print_format)
-      REAL(KIND=dp)                                      :: coord
-      CHARACTER(LEN=4)                                   :: print_format
-
-      CHARACTER(LEN=*), PARAMETER                        :: routineN = 'get_print_format'
-
-      INTEGER                                            :: handle
-
-      CALL timeset(routineN, handle)
-
-      IF (coord < -10000/angstrom) THEN
-         print_format = "F9.2"
-      ELSE IF (coord < -1000/angstrom) THEN
-         print_format = "F8.2"
-      ELSE IF (coord < -100/angstrom) THEN
-         print_format = "F7.2"
-      ELSE IF (coord < -10/angstrom) THEN
-         print_format = "F6.2"
-      ELSE IF (coord < -1/angstrom) THEN
-         print_format = "F5.2"
-      ELSE IF (coord < 10/angstrom) THEN
-         print_format = "F4.2"
-      ELSE IF (coord < 100/angstrom) THEN
-         print_format = "F5.2"
-      ELSE IF (coord < 1000/angstrom) THEN
-         print_format = "F6.2"
-      ELSE IF (coord < 10000/angstrom) THEN
-         print_format = "F7.2"
-      ELSE
-         print_format = "F8.2"
-      END IF
-
-      CALL timestop(handle)
-
-   END SUBROUTINE get_print_format
+   END SUBROUTINE print_LDOS_bins
 
 ! **************************************************************************************************
 !> \brief Select the scalar orbitals retained for one second-variational SOC spectrum.
@@ -2338,7 +2293,7 @@ CONTAINS
 !> \param ikp band or DOS k-point
 !> \param eigenval_no_SOC scalar band energies
 !> \param window spin-resolved ranges and offset in the shared projection
-!> \param soc_mo unmodified SOC projection at k
+!> \param soc_mo SOC projection at k after apply_soc_energy_window
 !> \param E_min lower limit of the DOS grid
 !> \param DOS density of states
 !> \param PDOS projected density of states
@@ -2391,12 +2346,6 @@ CONTAINS
          first = window%first(i)
          energies(1 + (i - 1)*m:i*m) = eigenval_no_SOC(first:first + m - 1, ikp, MIN(i, bs_env%n_spin))
       END DO
-      ! SOC_DIAG takes precedence over SOC_WINDOW even when its window spans all states.
-      IF (bs_env%soc_diag_occ <= 0.0_dp .AND. bs_env%soc_diag_virt <= 0.0_dp .AND. &
-          (bs_env%soc_window_occ > 0.0_dp .OR. bs_env%soc_window_virt > 0.0_dp)) THEN
-         CALL remove_soc_from_high_empty_levels(h, bs_env%soc_window_virt, bs_env%soc_window_smearing, &
-                                                energies, bs_env%e_mid_gap_alpha_beta)
-      END IF
       CALL cfm_add_on_diag(h, energies)
       CALL cp_cfm_create(vec, h%matrix_struct)
       CALL cp_cfm_heevd(h, vec, energies)
@@ -2416,7 +2365,8 @@ CONTAINS
       END IF
 
       IF (bs_env%do_dos_pdos .AND. ikp <= bs_env%nkp_only_DOS) THEN
-         CALL add_to_DOS_PDOS(DOS, PDOS, eigenval_spinor, ikp, bs_env, SIZE(DOS), E_min)
+         ! each spinor holds one electron
+         CALL add_to_DOS_PDOS(DOS, PDOS, eigenval_spinor, ikp, bs_env, SIZE(DOS), E_min, 1.0_dp)
       END IF
       homo = bs_env%n_occ(1) + bs_env%n_occ(bs_env%n_spin)
       band_edges%VBM = MAX(band_edges%VBM, eigenval_spinor(homo))
@@ -2570,9 +2520,11 @@ CONTAINS
 !> \param bs_env ...
 !> \param n_E ...
 !> \param E_min ...
+!> \param spin_degeneracy number of electrons per state: 2 (closed shell), 1 (open shell or spinor)
 !> \param proj_mo_on_kind orbital weights by atom kind, omitted for spinor DOS
 ! **************************************************************************************************
-   SUBROUTINE add_to_DOS_PDOS(DOS, PDOS, eigenval, ikp, bs_env, n_E, E_min, proj_mo_on_kind)
+   SUBROUTINE add_to_DOS_PDOS(DOS, PDOS, eigenval, ikp, bs_env, n_E, E_min, spin_degeneracy, &
+                              proj_mo_on_kind)
 
       REAL(KIND=dp), DIMENSION(:)                        :: DOS
       REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: PDOS
@@ -2581,6 +2533,7 @@ CONTAINS
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
       INTEGER                                            :: n_E
       REAL(KIND=dp)                                      :: E_min
+      REAL(KIND=dp), INTENT(IN)                          :: spin_degeneracy
       REAL(dp), INTENT(IN), OPTIONAL                     :: proj_mo_on_kind(:, :)
 
       CHARACTER(LEN=*), PARAMETER                        :: routineN = 'add_to_DOS_PDOS'
@@ -2598,8 +2551,7 @@ CONTAINS
       nkind = 0
       IF (PRESENT(proj_mo_on_kind)) nkind = SIZE(proj_mo_on_kind, 2)
 
-      ! normalize to closed-shell / open-shell
-      wkp = bs_env%kpoints_DOS%wkp(ikp)*bs_env%spin_degeneracy
+      wkp = bs_env%kpoints_DOS%wkp(ikp)*spin_degeneracy
       DO i_E = 1, n_E
          energy = E_min + i_E*energy_step_DOS
          DO i_mo = 1, n_mo
@@ -2651,8 +2603,9 @@ CONTAINS
       REAL(KIND=dp)                                      :: broadening, E_max, E_min, &
                                                             E_total_window, energy, energy_step, &
                                                             energy_window, spin_degeneracy, weight
-      TYPE(cp_cfm_type)                                  :: cfm_weighted_dm_ikp, cfm_work
-      TYPE(cp_fm_type)                                   :: fm_non_spinor, fm_weighted_dm_MIC
+      TYPE(cp_cfm_type)                                  :: cfm_weighted_dm_ikp, &
+                                                            cfm_weighted_phases, cfm_work
+      TYPE(cp_fm_type)                                   :: fm_non_spinor, fm_weighted_dm_MIC, fm_wkp
       TYPE(dbcsr_p_type), DIMENSION(:), POINTER          :: weighted_dm_MIC
       TYPE(dft_control_type), POINTER                    :: dft_control
       TYPE(pw_c1d_gs_type)                               :: rho_g
@@ -2721,6 +2674,13 @@ CONTAINS
          CALL cp_fm_create(fm_non_spinor, cfm_non_spinor%matrix_struct)
       END IF
 
+      ! w_k exp(2πi k·R_µν) with the cells R_µν used for S(k) and H(k). With the same phases for the density
+      ! matrix, P_µν = Σ_k w_k Re[exp(-2πi k·R_µν) P_µν(k)], the LDOS integrated over the cell is the DOS.
+      CALL cp_fm_create(fm_wkp, bs_env%fm_s_Gamma%matrix_struct)
+      CALL cp_fm_set_all(fm_wkp, bs_env%kpoints_DOS%wkp(ikp))
+      CALL cfm_ikp_from_fm_Gamma(cfm_weighted_phases, fm_wkp, ikp, qs_env, bs_env%kpoints_DOS, "ORB")
+      CALL cp_fm_release(fm_wkp)
+
       CALL cp_cfm_get_info(matrix=cfm_mos_ikp, &
                            ncol_global=n_mo, &
                            ncol_local=ncol_local, &
@@ -2770,23 +2730,18 @@ CONTAINS
 
                ! contribution from up,up to fm_non_spinor
                CALL get_cfm_submat(cfm_non_spinor, cfm_weighted_dm_ikp, 1, 1)
-               CALL cp_fm_set_all(fm_non_spinor, 0.0_dp)
-               CALL MIC_contribution_from_ikp(qs_env, fm_non_spinor, &
-                                              cfm_non_spinor, ikp, bs_env%kpoints_DOS, &
-                                              "ORB", bs_env%kpoints_DOS%wkp(ikp))
+               fm_non_spinor%local_data(:, :) = &
+                  REAL(CONJG(cfm_weighted_phases%local_data)*cfm_non_spinor%local_data, KIND=dp)
 
                ! add contribution from down,down to fm_non_spinor
-               CALL get_cfm_submat(cfm_non_spinor, cfm_weighted_dm_ikp, n_mo/2, n_mo/2)
-               CALL MIC_contribution_from_ikp(qs_env, fm_non_spinor, &
-                                              cfm_non_spinor, ikp, bs_env%kpoints_DOS, &
-                                              "ORB", bs_env%kpoints_DOS%wkp(ikp))
+               CALL get_cfm_submat(cfm_non_spinor, cfm_weighted_dm_ikp, n_mo/2 + 1, n_mo/2 + 1)
+               fm_non_spinor%local_data(:, :) = fm_non_spinor%local_data(:, :) + &
+                                                REAL(CONJG(cfm_weighted_phases%local_data)*cfm_non_spinor%local_data, KIND=dp)
                CALL copy_fm_to_dbcsr(fm_non_spinor, weighted_dm_MIC(1)%matrix, &
                                      keep_sparsity=.FALSE.)
             ELSE
-               CALL cp_fm_set_all(fm_weighted_dm_MIC, 0.0_dp)
-               CALL MIC_contribution_from_ikp(qs_env, fm_weighted_dm_MIC, &
-                                              cfm_weighted_dm_ikp, ikp, bs_env%kpoints_DOS, &
-                                              "ORB", bs_env%kpoints_DOS%wkp(ikp))
+               fm_weighted_dm_MIC%local_data(:, :) = &
+                  REAL(CONJG(cfm_weighted_phases%local_data)*cfm_weighted_dm_ikp%local_data, KIND=dp)
                CALL copy_fm_to_dbcsr(fm_weighted_dm_MIC, weighted_dm_MIC(1)%matrix, &
                                      keep_sparsity=.FALSE.)
             END IF
@@ -2796,7 +2751,8 @@ CONTAINS
             CALL calculate_rho_elec(matrix_p_kp=weighted_dm_MIC, &
                                     rho=LDOS_3d, &
                                     rho_gspace=rho_g, &
-                                    ks_env=ks_env)
+                                    ks_env=ks_env, &
+                                    task_list_external=bs_env%task_list_LDOS)
 
             DO i_z = i_z_start, i_z_end
                LDOS_2d(:, :, i_E) = LDOS_2d(:, :, i_E) + LDOS_3d%array(:, :, i_z)
@@ -2814,6 +2770,7 @@ CONTAINS
 
       CALL cp_cfm_release(cfm_work)
       CALL cp_cfm_release(cfm_weighted_dm_ikp)
+      CALL cp_cfm_release(cfm_weighted_phases)
 
       CALL cp_fm_release(fm_weighted_dm_MIC)
 
@@ -3228,108 +3185,6 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE cfm_ikp_from_fm_Gamma
-
-! **************************************************************************************************
-!> \brief Minimum-image contribution of one k point to a real-space matrix,
-!>          A^MIC_µν += w_k Σ_R^MIC Re[e^(ik·R) A_µν(k)]
-!> \param qs_env ...
-!> \param fm_W_MIC_freq_j A^MIC, accumulated
-!> \param cfm_W_ikp_freq_j A(k)
-!> \param ikp index of k in kpoints
-!> \param kpoints ...
-!> \param basis_type ...
-!> \param wkp_ext k-point weight w_k
-! **************************************************************************************************
-   SUBROUTINE MIC_contribution_from_ikp(qs_env, fm_W_MIC_freq_j, &
-                                        cfm_W_ikp_freq_j, ikp, kpoints, basis_type, wkp_ext)
-      TYPE(qs_environment_type), POINTER                 :: qs_env
-      TYPE(cp_fm_type)                                   :: fm_W_MIC_freq_j
-      TYPE(cp_cfm_type)                                  :: cfm_W_ikp_freq_j
-      INTEGER, INTENT(IN)                                :: ikp
-      TYPE(kpoint_type), POINTER                         :: kpoints
-      CHARACTER(LEN=*)                                   :: basis_type
-      REAL(KIND=dp), INTENT(IN)                          :: wkp_ext
-
-      CHARACTER(LEN=*), PARAMETER :: routineN = 'MIC_contribution_from_ikp'
-
-      INTEGER                                            :: handle, i_bf, iatom, iatom_old, irow, &
-                                                            j_bf, jatom, jatom_old, jcol, n_bf, &
-                                                            ncol_local, nrow_local, num_cells
-      INTEGER, ALLOCATABLE, DIMENSION(:)                 :: atom_from_bf_index
-      INTEGER, DIMENSION(:), POINTER                     :: col_indices, row_indices
-      INTEGER, DIMENSION(:, :), POINTER                  :: index_to_cell
-      REAL(KIND=dp)                                      :: contribution, phase_im, phase_re
-      REAL(KIND=dp), DIMENSION(3, 3)                     :: hmat
-      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: xkp
-      TYPE(cell_type), POINTER                           :: cell
-      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
-
-      CALL timeset(routineN, handle)
-
-      ! get number of basis functions (bf) for different basis sets
-      IF (basis_type == "ORB") THEN
-         n_bf = qs_env%bs_env%n_ao
-      ELSE IF (basis_type == "RI_AUX") THEN
-         n_bf = qs_env%bs_env%n_RI
-      ELSE
-         CPABORT("Only ORB and RI_AUX basis implemented.")
-      END IF
-
-      ALLOCATE (atom_from_bf_index(n_bf))
-      CALL get_atom_index_from_basis_function_index(qs_env, atom_from_bf_index, n_bf, basis_type)
-
-      NULLIFY (cell, particle_set)
-      CALL get_qs_env(qs_env, cell=cell, particle_set=particle_set)
-      CALL get_cell(cell=cell, h=hmat)
-
-      CALL cp_cfm_get_info(matrix=cfm_W_ikp_freq_j, &
-                           nrow_local=nrow_local, &
-                           ncol_local=ncol_local, &
-                           row_indices=row_indices, &
-                           col_indices=col_indices)
-
-      CALL get_kpoint_info(kpoints, xkp=xkp)
-      index_to_cell => kpoints%index_to_cell
-      num_cells = SIZE(index_to_cell, 2)
-
-      iatom_old = 0
-      jatom_old = 0
-
-      DO jcol = 1, ncol_local
-         DO irow = 1, nrow_local
-
-            i_bf = row_indices(irow)
-            j_bf = col_indices(jcol)
-
-            iatom = atom_from_bf_index(i_bf)
-            jatom = atom_from_bf_index(j_bf)
-
-            ! Minimum-image phase of the atom pair for unit weight, cached per atom pair:
-            !   phase_re + i phase_im = (1/n) sum_{R equidistant} exp(2 pi i k.R) ,
-            !   A^MIC_µν += w_k * [phase_re Re A_µν(k) + phase_im Im A_µν(k)] .
-            IF (iatom /= iatom_old .OR. jatom /= jatom_old) THEN
-
-               CALL compute_weight_re_im(phase_re, phase_im, &
-                                         num_cells, iatom, jatom, xkp(1:3, ikp), 1.0_dp, &
-                                         cell, index_to_cell, hmat, particle_set)
-
-               iatom_old = iatom
-               jatom_old = jatom
-
-            END IF
-
-            contribution = wkp_ext*(phase_re*REAL(cfm_W_ikp_freq_j%local_data(irow, jcol)) + &
-                                    phase_im*AIMAG(cfm_W_ikp_freq_j%local_data(irow, jcol)))
-
-            fm_W_MIC_freq_j%local_data(irow, jcol) = fm_W_MIC_freq_j%local_data(irow, jcol) &
-                                                     + contribution
-
-         END DO
-      END DO
-
-      CALL timestop(handle)
-
-   END SUBROUTINE MIC_contribution_from_ikp
 
 ! **************************************************************************************************
 !> \brief ...

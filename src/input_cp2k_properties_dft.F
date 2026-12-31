@@ -2785,10 +2785,11 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="SOC_WINDOW_OCC", &
-                          description="Apply SOC only for states with eigenvalues below VBM "// &
+                          description="Apply SOC only for occupied states with SCF eigenvalues "// &
                           "in the interval $[\varepsilon_\mathrm{VBM}-E_\mathrm{window\_occ}, \ "// &
                           "\varepsilon_\mathrm{VBM}]$. "// &
-                          "to use for large systems to prevent numerical instabilities.", &
+                          "Useful for large systems to prevent numerical instabilities. "// &
+                          "Default -1: all occupied states.", &
                           usage="SOC_WINDOW_OCC 5.0", &
                           default_r_val=-1.0_dp, &
                           unit_str="eV")
@@ -2796,10 +2797,11 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="SOC_WINDOW_VIRT", &
-                          description="Apply SOC only for states with eigenvalues above CBM "// &
+                          description="Apply SOC only for empty states with SCF eigenvalues "// &
                           "in the interval $[\varepsilon_\mathrm{CBM},\ "// &
-                          "\varepsilon_\mathrm{CBM}+E_\mathrm{window\_virt}]$, "// &
-                          "to use for large systems to prevent numerical instabilities.", &
+                          "\varepsilon_\mathrm{CBM}+E_\mathrm{window\_virt}]$. "// &
+                          "Useful for large systems to prevent numerical instabilities. "// &
+                          "Default -1: all empty states.", &
                           usage="SOC_WINDOW_VIRT 5.0", &
                           default_r_val=-1.0_dp, &
                           unit_str="eV")
@@ -2997,8 +2999,9 @@ CONTAINS
       CALL keyword_create( &
          keyword, __LOCATION__, name="BIN_MESH", &
          description="Mesh of size n x m for binning the space coordinates x and y of "// &
-         "the LDOS $\rho(x,y,E)$. If -1, no binning is performed and the "// &
-         "fine x, y resolution of the electron density from SCF is used.", &
+         "the LDOS $\rho(x,y,E)$. If n or m is -1, no binning is "// &
+         "performed in this direction and the fine resolution of the electron density "// &
+         "from SCF is used.", &
          usage="BIN_MESH  n m", &
          n_var=2, type_of_var=integer_t, default_i_vals=[10, 10])
       CALL section_add_keyword(section, keyword)
