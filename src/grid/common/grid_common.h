@@ -7,7 +7,9 @@
 #ifndef GRID_COMMON_H
 #define GRID_COMMON_H
 
+#if !defined(__OPENCL_VERSION__)
 #include <math.h>
+#endif
 
 #define GRID_STRINGIFY(SYMBOL) #SYMBOL
 
