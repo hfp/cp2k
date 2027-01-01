@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -1313,7 +1313,7 @@ CONTAINS
       END DO
       ALLOCATE (kind_a(2*maxat))
 
-      ! Load informations about the simulation cell
+      ! Load information about the simulation cell
       CALL get_cell(cell=cell, periodic=periodic, deth=deth)
 
       ! Loop over all atomic kind pairs

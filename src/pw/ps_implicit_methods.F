@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -1091,7 +1091,7 @@ CONTAINS
 !> \param pw_pool_orig original pw grid
 !> \param dct_pw_grid DCT (extended) grid
 !> \param green green functions for FFT based inverse Laplacian
-!> \param poisson_params paramaters of the poisson_env
+!> \param poisson_params parameters of the poisson_env
 !> \param ps_implicit_env the implicit_env that stores the blocks
 !> \par History
 !>       10.2014 created [Hossein Bani-Hashemian]

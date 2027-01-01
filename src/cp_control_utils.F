@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -1129,7 +1129,7 @@ CONTAINS
       qs_control%eps_ppl = 1.0E-2_dp
       !
       qs_control%gapw_control%eps_cpc = value
-      ! expexted error in the density
+      ! expected error in the density
       qs_control%eps_rho_gspace = value
       qs_control%eps_rho_rspace = value
       ! error in the gradient, can be the sqrt of the error in the energy, ignored if map_consistent

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -91,7 +91,7 @@ MODULE pw_poisson_types
                                                PS_IMPLICIT = 1400
 
 ! **************************************************************************************************
-!> \brief parameters for the poisson solver independet of input_section
+!> \brief parameters for the poisson solver independent of input_section
 !> \author Ole Schuett
 ! **************************************************************************************************
    TYPE pw_poisson_parameter_type
@@ -140,7 +140,7 @@ MODULE pw_poisson_types
    END TYPE pw_poisson_type
 
 ! **************************************************************************************************
-!> \brief contains all the informations needed by the fft based poisson solvers
+!> \brief contains all the information needed by the fft based poisson solvers
 !> \author JGH,Teo,fawzi
 ! **************************************************************************************************
    TYPE greens_fn_type
@@ -196,7 +196,7 @@ CONTAINS
 
       !CPASSERT(cell%orthorhombic)
       DO i = 1, 3
-         abc(i) = cell_hmat(i, i)
+         abc(i) = ABS(cell_hmat(i, i))
       END DO
       dim = COUNT(poisson_params%periodic == 1)
 

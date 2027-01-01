@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -1308,7 +1308,7 @@ CONTAINS
                                    r_vals_ptr=real_msg_gather)
 
          ! NULLIFY, but do not DEALLOCATE! - a new pointer to this array is silently
-         ! assigned in section_vals_val_set - this memeory will be used later on!
+         ! assigned in section_vals_val_set - this memory will be used later on!
          ! "The val becomes the owner of the array" - from section_vals_val_set docu
          NULLIFY (real_msg_gather)
 
@@ -1347,7 +1347,7 @@ CONTAINS
                                       r_vals_ptr=real_msg_gather)
 
             ! NULLIFY, but do not DEALLOCATE! - a new pointer to this array is silently
-            ! assigned in section_vals_val_set - this memeory will be used later on!
+            ! assigned in section_vals_val_set - this memory will be used later on!
             ! "The val becomes the owner of the array" - from section_vals_val_set docu
             NULLIFY (real_msg_gather)
          END IF

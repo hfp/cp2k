@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
 /*  CP2K: A general program to perform molecular dynamics simulations         */
-/*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
+/*  Copyright 2000-2027 CP2K developers group <https://cp2k.org>              */
 /*                                                                            */
 /*  SPDX-License-Identifier: BSD-3-Clause                                     */
 /*----------------------------------------------------------------------------*/
@@ -277,7 +277,7 @@ compute_cube_properties(const T radius, const T *const __restrict__ dh_,
   cubecenter.y = std::floor(rp1.y);
   cubecenter.z = std::floor(rp1.z);
 
-  /* seting up the cube parameters */
+  /* setting up the cube parameters */
 
   if (orthorhombic_) {
 

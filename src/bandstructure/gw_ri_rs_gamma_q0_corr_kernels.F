@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -869,7 +869,7 @@ CONTAINS
 
       n_atom = SIZE(particles)
       CALL q0_corr_slab_axes(cell%perd, i_par, i_normal)
-      l_z = cell%hmat(i_normal, i_normal)
+      l_z = ABS(cell%hmat(i_normal, i_normal))
       DO iatom = 1, n_atom
          d = particles(iatom)%r(i_normal) - particles(1)%r(i_normal)
          d = d - l_z*ANINT(d/l_z)

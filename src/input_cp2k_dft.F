@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -283,7 +283,9 @@ CONTAINS
                           description="For slab calculations with asymmetric geometries, activate the correction of "// &
                           "the electrostatic potential with "// &
                           "by compensating for the surface dipole. Implemented only for slabs with normal "// &
-                          "parallel to one Cartesian axis. The normal direction is given by the keyword SURF_DIP_DIR", &
+                          "parallel to one Cartesian axis. The normal direction is given by the keyword SURF_DIP_DIR. "// &
+                          "The dipole moment of a charged slab depends on the position of the plane where the "// &
+                          "correction is applied: set SURF_DIP_POS to keep this plane fixed when atoms move.", &
                           usage="SURF_DIP", &
                           default_l_val=.FALSE., &
                           lone_keyword_l_val=.TRUE., &
@@ -307,7 +309,7 @@ CONTAINS
                           name="SURF_DIP_POS", &
                           description="This keyword assigns an user defined position in Angstroms "// &
                           "in the direction normal to the surface (given by SURF_DIP_DIR). "// &
-                          "The default value is -1.0_dp which appplies the correction at a position "// &
+                          "The default value is -1.0_dp which applies the correction at a position "// &
                           "that has minimum electron density on the grid.", &
                           usage="SURF_DIP_POS -1.0_dp", &
                           default_r_val=-1.0_dp)
@@ -1670,7 +1672,7 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="ASPC_ORDER", &
-                          description="Speciefies how many steps will be used for extrapolation. "// &
+                          description="Specifies how many steps will be used for extrapolation. "// &
                           "One will be always used which is means X(t+dt)=X(t)", &
                           usage="ASPC_ORDER 3", &
                           default_i_val=3)
@@ -1711,7 +1713,7 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="SC_CHECK_START", &
-                          description="Speciefies how many iteration steps will be done without "// &
+                          description="Specifies how many iteration steps will be done without "// &
                           "a check for self consistency. Can save some time in big calculations.", &
                           usage="SC_CHECK_START 3", &
                           default_i_val=0)
@@ -1813,7 +1815,7 @@ CONTAINS
 
       CALL keyword_create(keyword, __LOCATION__, name="VELOCITY_GAUGE", &
                           description="Perform propagation in the velocity gauge using the explicit vector potential"// &
-                          " only a constant vector potential as of now (corresonding to a delta-pulse)."// &
+                          " only a constant vector potential as of now (corresponding to a delta-pulse)."// &
                           " uses DELTA_PULSE_SCALE and DELTA_PULSE_DIRECTION to define the vector potential", &
                           usage="VELOCITY_GAUGE T", &
                           default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
@@ -2024,7 +2026,7 @@ CONTAINS
       CALL section_add_subsection(print_section, print_key)
       CALL section_release(print_key)
 
-      ! Marek : Add print option for ASCII density files - DEVELPMENT ONLY?
+      ! Marek : Add print option for ASCII density files - DEVELOPMENT ONLY?
       CALL cp_print_key_section_create(print_key, __LOCATION__, "DENSITY_MATRIX", &
                                        description="Prints the density matrix at iterations in clear text to a file", &
                                        print_level=high_print_level, common_iter_levels=0, &

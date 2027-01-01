@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -643,7 +643,7 @@ CONTAINS
                                 last_cgf, last_sgf, n, gcc, maxco, maxl, maxpgf, maxsgf_set, maxshell, maxso, nco_sum, &
                                 npgf_sum, nshell_sum, maxder, short_kind_radius, npgf_seg_sum, ccon)
 
-      ! Get informations about a Gaussian-type orbital (GTO) basis set.
+      ! Get information about a Gaussian-type orbital (GTO) basis set.
 
       ! - Creation (10.01.2002,MK)
 

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -701,10 +701,10 @@ CONTAINS
          CALL zcopy(SIZE(source%local_data), source%local_data(1, 1), 1, destination%local_data(1, 1), 1)
       ELSE
          IF (source%matrix_struct%nrow_global /= destination%matrix_struct%nrow_global) THEN
-            CPABORT("cannot copy between full matrixes of differen sizes")
+            CPABORT("cannot copy between full matrixes of different sizes")
          END IF
          IF (source%matrix_struct%ncol_global /= destination%matrix_struct%ncol_global) THEN
-            CPABORT("cannot copy between full matrixes of differen sizes")
+            CPABORT("cannot copy between full matrixes of different sizes")
          END IF
 #if defined(__parallel)
          CALL pzcopy(source%matrix_struct%nrow_global* &

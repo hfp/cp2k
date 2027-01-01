@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -3256,7 +3256,7 @@ CONTAINS
    END SUBROUTINE qs_scf_rho_update
 
 ! **************************************************************************************************
-!> \brief Performs the necessary steps before leaving innner scf loop
+!> \brief Performs the necessary steps before leaving inner scf loop
 !> \param scf_env ...
 !> \param qs_env ...
 !> \param diis_step ...

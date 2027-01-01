@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -760,7 +760,7 @@ CONTAINS
    END SUBROUTINE check_gw_input
 
 ! **************************************************************************************************
-!> \brief Determine memory per processor available for low-sclaing tensor GW routines.
+!> \brief Determine memory per processor available for low-scaling tensor GW routines.
 !>
 !>        MEMORY_PER_PROC = -1 (the default) : Automatically detect available memory from the system.
 !>        MEMORY_PER_PROC > 0.0 : Override with user-defined value (in GB).
@@ -1666,7 +1666,7 @@ CONTAINS
          ELSE IF (ALL(bs_env%nkp_grid_chi_eps_W_input(1:3) == -1)) THEN
             nkp_grid(1:3) = 4*bs_env%kpoints_scf_desymm%nkp_grid(1:3)
          ELSE
-            CPABORT("An error occured when setting up the k-mesh for W.")
+            CPABORT("An error occurred when setting up the k-mesh for W.")
          END IF
          DO i_dim = 1, 3
             SELECT CASE (periodic(i_dim))

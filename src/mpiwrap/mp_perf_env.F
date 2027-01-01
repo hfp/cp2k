@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -231,7 +231,7 @@ CONTAINS
    END SUBROUTINE describe_mp_perf_env
 
 ! **************************************************************************************************
-!> \brief adds the performance informations of one call with 32-bit byte count
+!> \brief adds the performance information of one call with 32-bit byte count
 !> \param perf_id ...
 !> \param count ...
 !> \param msg_size ...
@@ -249,7 +249,7 @@ CONTAINS
    END SUBROUTINE add_perf_i4
 
 ! **************************************************************************************************
-!> \brief adds the performance informations of one call with 64-bit byte count
+!> \brief adds the performance information of one call with 64-bit byte count
 !> \param perf_id ...
 !> \param count ...
 !> \param msg_size ...

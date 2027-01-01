@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -588,7 +588,7 @@ CONTAINS
          CASE DEFAULT
             CALL cp_abort(__LOCATION__, &
                           "Only 0, 1, 2, 3 are supported as the "// &
-                          "polynomial order value in accuarte XC integration.")
+                          "polynomial order value in accurate XC integration.")
          END SELECT
       END DO
 
@@ -800,7 +800,7 @@ CONTAINS
             END IF
          END IF
 
-         ! romove the nlcc densities
+         ! remove the nlcc densities
          IF (ASSOCIATED(rho_nlcc) .AND. order <= 1) THEN
             factor = -1.0_dp
             DO ispin = 1, nspins

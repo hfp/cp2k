@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -491,12 +491,12 @@ MODULE hfx_types
 
 ! **************************************************************************************************
 !> \brief stores some data used in construction of Kohn-Sham matrix
-!> \param potential_parameter stores information on the potential (1/r, erfc(wr)/r
+!> \param potential_parameter stores information on the potential 1/r, erfc(wr)/r
 !> \param screening_parameter stores screening infos such as epsilon
 !> \param memory_parameter stores infos on memory used for in-core calculations
 !> \param periodic_parameter stores information on how to apply pbc
 !> \param load_balance_parameter contains infos for Monte Carlo simulated annealing
-!> \param general_paramter at the moment stores the fraction of HF amount to be included
+!> \param general_parameter at the moment stores the fraction of HF amount to be included
 !> \param maxval_container stores the maxvals in compressed form
 !> \param maxval_cache cache for maxvals in decompressed form
 !> \param integral_containers 64 containers for compressed integrals
@@ -2570,7 +2570,7 @@ CONTAINS
       DO i = 1, SIZE(x_data%neighbor_cells)
          R_max_stress = MAX(R_max_stress, MAXVAL(ABS(x_data%neighbor_cells(i)%cell_r(:))))
       END DO
-      R_max_stress = R_max_stress + ABS(MAXVAL(cell%hmat(:, :)))
+      R_max_stress = R_max_stress + MAXVAL(ABS(cell%hmat(:, :)))
       x_data%periodic_parameter%R_max_stress = R_max_stress
       x_data%neighbor_cell_hmat = cell%hmat
 

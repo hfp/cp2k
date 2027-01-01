@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -277,7 +277,7 @@ CONTAINS
             IF (use_virial) THEN
                virial%pv_ppl = virial%pv_ppl + my_virial_a*rho_rspace%pw_grid%dvol
                virial%pv_virial = virial%pv_virial + my_virial_a*rho_rspace%pw_grid%dvol
-               CPABORT("Virial not debuged for CORE_PPL")
+               CPABORT("Virial not debugged for CORE_PPL")
             END IF
          END DO
 

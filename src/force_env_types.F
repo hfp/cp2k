@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -313,7 +313,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief returns various attributes about the force environment
-!> \param force_env the force environment you what informations about
+!> \param force_env the force environment you what information about
 !> \param in_use ...
 !> \param fist_env ...
 !> \param qs_env ...

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -412,7 +412,7 @@ CONTAINS
    END SUBROUTINE fist_env_set
 
 ! **************************************************************************************************
-!> \brief allocates and intitializes a fist_env
+!> \brief allocates and initializes a fist_env
 !> \param fist_env the object to create
 !> \param para_env the parallel environment for the qs_env
 !> \par History

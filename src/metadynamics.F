@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -367,7 +367,7 @@ CONTAINS
             ELSE
                CALL metadyn_forces(force_env, vel)
             END IF
-            !    *** Write down COVAR informations
+            !    *** Write down COVAR information
             CALL metadyn_write_colvar(force_env)
          END IF
       END IF
@@ -378,7 +378,7 @@ CONTAINS
 
 ! **************************************************************************************************
 !> \brief add forces to the subsys due to the metadynamics run
-!>      possibly modifies the velocites (if reflective walls are applied)
+!>      possibly modifies the velocities (if reflective walls are applied)
 !> \param force_env ...
 !> \param vel ...
 !> \par History

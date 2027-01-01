@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -121,7 +121,7 @@ CONTAINS
       CALL section_release(subsection)
 
       !
-      ! uncomment these lines when nlcg is officialy supported in cp2k
+      ! uncomment these lines when nlcg is officially supported in cp2k
       !
 #if defined(__SIRIUS_NLCG)
       CALL create_sirius_section(subsection, 'nlcg')

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -335,7 +335,7 @@ MODULE cp_control_types
       REAL(KIND=dp)                        :: ksrb = 0.0_dp, esrb = 0.0_dp, gscal = 0.0_dp
       REAL(KIND=dp)                        :: c1srb = 0.0_dp, c2srb = 0.0_dp, shift = 0.0_dp
       !
-      ! EN shift in EEQ (molecular=1 or crystaline=2)
+      ! EN shift in EEQ (molecular=1 or crystalline=2)
       INTEGER                              :: enshift_type = 1
       TYPE(eeq_solver_type)                :: eeq_sparam ! parameters for EEQ solver
       TYPE(xtb_reference_cli_type)          :: reference_cli

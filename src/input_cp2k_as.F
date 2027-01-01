@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -471,7 +471,7 @@ CONTAINS
       CALL keyword_release(keyword)
 
       CALL keyword_create(keyword, __LOCATION__, name="PERIODICITY", &
-                          description="Periodicity used for operators in ERI calclulation.", &
+                          description="Periodicity used for operators in ERI calculation.", &
                           usage="PERIODICITY 1 1 1", n_var=-1, default_i_vals=[0, 0, 0], &
                           type_of_var=integer_t)
       CALL section_add_keyword(section, keyword)

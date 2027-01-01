@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -103,7 +103,7 @@ CONTAINS
                                    i_val=proj_mo%ref_nlumo)
          IF (proj_mo%ref_nlumo < 0) CPABORT("REF_ADD_LUMO must not be negative.")
 
-         ! Relevent only in EMD
+         ! Relevant only in EMD
          IF (.NOT. rtp_control%fixed_ions) THEN
             CALL section_vals_val_get(proj_mo_section, "PROPAGATE_REF", i_rep_section=i_rep, &
                                       l_val=proj_mo%propagate_ref)

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -233,7 +233,7 @@ CONTAINS
 ! still things remain basically the same, since there are no constraints between the different qs_ot_env
 ! we only should take care that the various scalar products are taken over the full vectors.
 ! all the information needed and collected can be stored in the fist qs_ot_env only
-! (indicating that the data type for the gradient/position and minization should be separated)
+! (indicating that the data type for the gradient/position and minimization should be separated)
 !
 ! **************************************************************************************************
 !> \brief ...

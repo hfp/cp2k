@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -371,7 +371,7 @@ CONTAINS
             CALL cp_fm_set_all(psi1(ispin), 0.0_dp)
          END DO
          !
-         ! The correction is state depedent a loop over the states is necessary
+         ! The correction is state dependent a loop over the states is necessary
          max_nbr_center = MAXVAL(nbr_center(1:nspins))
          max_states = MAXVAL(nstates(1:nspins))
          !
@@ -693,7 +693,7 @@ CONTAINS
 
       IF (output_unit > 0) THEN
          WRITE (output_unit, "(/,T20,A,/)") "*** Start current Calculation ***"
-         WRITE (output_unit, "(T10,A,/)") "Inizialization of the current environment"
+         WRITE (output_unit, "(T10,A,/)") "Initialization of the current environment"
       END IF
 
       CALL current_env_cleanup(current_env)
@@ -716,10 +716,11 @@ CONTAINS
          current_env%gauge_name = "R_AND_STEP_FUNCTION"
       CASE (current_gauge_atom)
          current_env%gauge_name = "ATOM"
-         IF (.NOT. cell%orthorhombic) THEN
+         IF (.NOT. cell%orthorhombic .OR. &
+             ANY([cell%hmat(1, 1), cell%hmat(2, 2), cell%hmat(3, 3)] < 0.0_dp)) THEN
             CALL cp_abort(__LOCATION__, &
                           "The induced current with GAUGE ATOM is implemented only for orthorhombic cells with "// &
-                          "A, B, C along x, y, z. Use GAUGE R_AND_STEP_FUNCTION for other cells.")
+                          "A, B, C along +x, +y, +z. Use GAUGE R_AND_STEP_FUNCTION for other cells.")
          END IF
       CASE DEFAULT
          CPABORT("Unknown gauge, try again...")
@@ -770,7 +771,7 @@ CONTAINS
       CALL section_vals_val_get(current_section, "FORCE_NO_FULL", l_val=force_no_full)
       IF (force_no_full) current_env%full = .FALSE.
       !
-      ! Check if restat also psi0 should be restarted
+      ! Check if restart also psi0 should be restarted
       !IF(current_env%restart_current .AND. scf_control%density_guess/=restart_guess)THEN
       !   CPABORT("restart_nmr requires density_guess=restart")
       !ENDIF

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -1183,7 +1183,7 @@ CONTAINS
    END SUBROUTINE calculate_rho_single_gaussian
 
 ! **************************************************************************************************
-!> \brief computes the image charge density on the grid (including coeffcients)
+!> \brief computes the image charge density on the grid (including coefficients)
 !> \param rho_metal image charge density
 !> \param coeff expansion coefficients of the image charge density, i.e.
 !>        rho_metal=sum_a c_a*g_a

@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -409,7 +409,7 @@ CONTAINS
       CALL dbcsr_init_lib(para_env%get_handle(), io)
       CALL init_fft(FFT_LIBRARY_BACKEND_DEFAULT, alltoall=.FALSE., pool_limit=4, wisdom_file='', &
                     plan_style=FFT_LIBRARY_FFTW_MODE_ESTIMATE, status=status)
-      IF (status /= 0) CPABORT("FFT initalization step failed")
+      IF (status /= 0) CPABORT("FFT initialization step failed")
       nr = para_env%num_pe
       nc = 1
       DO i = 1, command_argument_count()

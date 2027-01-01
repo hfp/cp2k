@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -112,7 +112,7 @@ CONTAINS
                           (myid /= pint_run) .AND. &
                           (myid /= ehrenfest))
 
-      ! Go on updatig the force_env_section
+      ! Go on updating the force_env_section
       force_env_sections => section_vals_get_subs_vals(root_section, "FORCE_EVAL")
       CALL multiple_fe_list(force_env_sections, root_section, i_force_eval, nforce_eval)
       ! The update of the input MUST be realized only on the main force_eval

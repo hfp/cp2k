@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -2003,7 +2003,7 @@ CONTAINS
       CPASSERT(.NOT. ASSOCIATED(section))
       NULLIFY (keyword)
       CALL section_create(section, __LOCATION__, TRIM(header), &
-                          description="Speficy bonds (via atom kinds) for fine tuning of 1-2 "// &
+                          description="Specify bonds (via atom kinds) for fine tuning of 1-2 "// &
                           "exclusion lists. If this section is not present the 1-2 exclusion is "// &
                           "applied to all bond kinds. When this section is present the 1-2 exclusion "// &
                           "is applied ONLY to the bonds defined herein. This section allows ONLY fine tuning of 1-2 "// &

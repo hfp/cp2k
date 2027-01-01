@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -403,7 +403,7 @@ CONTAINS
             ALLOCATE (stride(3))
             stride = [2, 2, 2]
             mpi_io = .TRUE.
-            ! Note PROGRAM_RUN_INFO section neeeds to be active!
+            ! Note PROGRAM_RUN_INFO section needs to be active!
             unit_nr = cp_print_key_unit_nr(logger, cdft_constraint_section, "PROGRAM_RUN_INFO", &
                                            middle_name="BECKE_CAVITY", &
                                            extension=".cube", file_position="REWIND", &
@@ -1246,7 +1246,7 @@ CONTAINS
                                         middle_name=middle_name, &
                                         extension=".cube", file_position="REWIND", &
                                         log_filename=.FALSE., mpi_io=mpi_io)
-         ! Note PROGRAM_RUN_INFO section neeeds to be active!
+         ! Note PROGRAM_RUN_INFO section needs to be active!
          IF (para_env%is_source() .AND. unit_nr < 1) THEN
             CALL cp_abort(__LOCATION__, &
                           "Please turn on PROGRAM_RUN_INFO to print CDFT weight function.")

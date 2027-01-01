@@ -1,6 +1,6 @@
 /*----------------------------------------------------------------------------*/
 /*  CP2K: A general program to perform molecular dynamics simulations         */
-/*  Copyright 2000-2026 CP2K developers group <https://cp2k.org>              */
+/*  Copyright 2000-2027 CP2K developers group <https://cp2k.org>              */
 /*                                                                            */
 /*  SPDX-License-Identifier: BSD-3-Clause                                     */
 /*----------------------------------------------------------------------------*/
@@ -533,7 +533,7 @@ static inline void __attribute__((always_inline)) general_ci_to_grid(
   for (int istart = ismin; istart <= ismax; istart++) {
     const int istop = imin(ismax, istart + sections_i[istart - index_min[0]]);
     if (map_i[istart - index_min[0]] < 0) {
-      istart = istop; // skip over out-of-bounds indicies
+      istart = istop; // skip over out-of-bounds indices
       continue;
     }
 
@@ -714,7 +714,7 @@ static inline void __attribute__((always_inline)) general_cij_to_grid(
   for (int j = jsmin; j <= jsmax; j++) {
     const int jg = map_j[j - index_min[1]];
     if (jg < 0) {
-      j += sections_j[j - index_min[1]]; // skip over out-of-bounds indicies
+      j += sections_j[j - index_min[1]]; // skip over out-of-bounds indices
       continue;
     }
 
@@ -801,7 +801,7 @@ general_precompute_mapping(const int index_min, const int index_max,
                            const int shift_local, const int npts_global,
                            const int bounds[2], int map[], int sections[]) {
 
-  // Precompute mapping from continous grid indices to pbc wraped.
+  // Precompute mapping from continuous grid indices to pbc wraped.
   bool has_valid = false;
   for (int k = index_min; k <= index_max; k++) {
     const int kg = modulo(k - shift_local, npts_global);
@@ -939,7 +939,7 @@ static inline void __attribute__((always_inline)) general_cijk_kloop_low(
   for (int k = index_min[2]; k <= index_max[2]; k++) {
     const int kg = map_k[k - index_min[2]];
     if (kg < 0) {
-      k += sections_k[k - index_min[2]]; // skip over out-of-bounds indicies
+      k += sections_k[k - index_min[2]]; // skip over out-of-bounds indices
       continue;
     }
 

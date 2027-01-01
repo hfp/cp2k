@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -583,8 +583,13 @@ CONTAINS
       ! setup dct_pw_grid (an extended pw_grid) for Discrete Cosine Transformation (DCT)
       IF ((poisson_params%ps_implicit_params%boundary_condition == NEUMANN_BC) .OR. &
           (poisson_params%ps_implicit_params%boundary_condition == MIXED_BC)) THEN
+         IF (.NOT. cell%orthorhombic) THEN
+            CALL cp_abort(__LOCATION__, &
+                          "Neumann boundary conditions of the implicit Poisson solver are implemented "// &
+                          "only for cell vectors A, B, C along x, y, z.")
+         END IF
          CALL setup_dct_pw_grids(pw_env%poisson_env%pw_pools(pw_env%poisson_env%pw_level)%pool%pw_grid, &
-                                 my_cell%hmat, poisson_params%ps_implicit_params%neumann_directions, &
+                                 cell%hmat, poisson_params%ps_implicit_params%neumann_directions, &
                                  pw_env%poisson_env%dct_pw_grid)
       END IF
       ! setup real space grid for finite difference derivatives of dielectric constant function
@@ -1062,7 +1067,7 @@ CONTAINS
 !> \param print_section ...
 !> \author 03-2005 Teodoro Laino [teo]
 !> \note
-!>      move somewere else?
+!>      move somewhere else?
 ! **************************************************************************************************
    SUBROUTINE setup_super_ref_grid(super_ref_pw_grid, mt_super_ref_pw_grid, &
                                    xc_super_ref_pw_grid, cutilev, grid_span, spherical, &

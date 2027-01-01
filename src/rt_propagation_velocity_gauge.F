@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -352,7 +352,7 @@ CONTAINS
          maxl = MAX(maxlppnl, maxlgto)
          CALL init_orbital_pointers(maxl + 1)
 
-         ! initalize sab_int types to store the integrals
+         ! initialize sab_int types to store the integrals
          NULLIFY (sap_int)
          ALLOCATE (sap_int(nkind*nkind))
 
@@ -569,7 +569,7 @@ CONTAINS
          maxl = MAX(maxlppnl, maxlgto)
          CALL init_orbital_pointers(maxl + 1)
 
-         ! initalize sab_int types to store the integrals
+         ! initialize sab_int types to store the integrals
          NULLIFY (sap_int)
          ALLOCATE (sap_int(nkind*nkind))
 
@@ -1081,7 +1081,7 @@ CONTAINS
          maxl = MAX(maxlppnl, maxlgto)
          CALL init_orbital_pointers(maxl + 1)
 
-         ! initalize sab_int types to store the integrals
+         ! initialize sab_int types to store the integrals
          ALLOCATE (sap_int(nkind*nkind))
 
          ! get basis set

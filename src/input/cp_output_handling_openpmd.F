@@ -1,13 +1,13 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
 
 ! **************************************************************************************************
 !> \brief routines to handle the output, The idea is to remove the
-!>      decision of wheter to output and what to output from the code
+!>      decision of whether to output and what to output from the code
 !>      that does the output, and centralize it here.
 !> \note
 !>      These were originally together with the log handling routines,

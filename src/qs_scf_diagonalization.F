@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -687,7 +687,7 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Kpoint diagonalization routine
 !>        Transforms matrices to kpoint, distributes kpoint groups, performs
-!>        general diagonalization (no storgae of overlap decomposition), stores
+!>        general diagonalization (no storage of overlap decomposition), stores
 !>        MOs, calculates occupation numbers, calculates density matrices
 !>        in kpoint representation, transforms density matrices to real space
 !> \param matrix_ks    Kohn-sham matrices (RS indices, global)
@@ -1589,7 +1589,7 @@ CONTAINS
 ! **************************************************************************************************
 !> \brief Kpoint diagonalization routine
 !>        Transforms matrices to kpoint, distributes kpoint groups, performs
-!>        general diagonalization (no storgae of overlap decomposition), stores
+!>        general diagonalization (no storage of overlap decomposition), stores
 !>        MOs, calculates occupation numbers, calculates density matrices
 !>        in kpoint representation, transforms density matrices to real space
 !> \param matrix_ks    Kohn-sham matrices (RS indices, global)

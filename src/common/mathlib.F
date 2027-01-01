@@ -1,6 +1,6 @@
 !--------------------------------------------------------------------------------------------------!
 !   CP2K: A general program to perform molecular dynamics simulations                              !
-!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
+!   Copyright 2000-2027 CP2K developers group <https://cp2k.org>                                   !
 !                                                                                                  !
 !   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
 !--------------------------------------------------------------------------------------------------!
@@ -159,7 +159,7 @@ CONTAINS
 
       CPASSERT(b > a)
       IF (x < a .OR. x > b) THEN
-         ! outside switching intervall
+         ! outside switching interval
          IF (order > 0) THEN
             ! derivatives are 0
             fx = 0.0_dp
@@ -1386,7 +1386,7 @@ CONTAINS
 !>      Ei(x) = Int(exp(-x*t)/t,t=1..infinity)  x>0
 !> \param x ...
 !> \return ...
-!> \author JGH (adapted from Numerical recipies)
+!> \author JGH (adapted from Numerical recipes)
 ! **************************************************************************************************
    FUNCTION ei(x)
       REAL(dp)                                           :: x, ei
